@@ -116,6 +116,11 @@ def estimate(prior, evidence, tables, *, independent=()):
         if len({(e.profile, e.reported) for e in groups[g]}) != 1:
             return result | {"reason": "conflicting-common-origin", "unsupported_groups": [g]}
 
+    # Pairwise conditional independence is not joint conditional independence.
+    # With three or more groups this fixture has no joint error model.
+    if len(names) > 2:
+        return result | {"reason": "joint-independence-not-modeled", "unsupported_groups": names}
+
     unproven = [list(pair) for pair in combinations(names, 2) if pair not in certified]
     if unproven:
         return result | {"reason": "unproven-conditional-independence",
@@ -185,6 +190,9 @@ def fixture():
             "same_origin_copy_once": estimate(half, [a, copy, copy], tables),
             "two_labels_are_not_independence": estimate(half, [a, b], tables),
             "certified_independent_pair": estimate(half, [a, b], tables, independent=[("panel-a", "panel-b")]),
+            "pairwise_is_not_joint": estimate(half, [a, b, deny], tables,
+                                               independent=[("panel-a", "panel-b"), ("panel-a", "panel-c"),
+                                                            ("panel-b", "panel-c")]),
             "certified_independent_rebuttal": estimate(half, [a, deny], tables,
                                                        independent=[("panel-a", "panel-c")]),
             "unknown_relationship": estimate(half, [a, Report("unclear", None, "broad", "yes")], tables),

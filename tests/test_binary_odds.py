@@ -1,6 +1,7 @@
 """Conformance tests for the isolated synthetic binary-odds comparison."""
 from fractions import Fraction
 import json
+from itertools import combinations, product
 import math
 from pathlib import Path
 import random
@@ -71,18 +72,29 @@ class BinaryOdds(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "report identity reused"):
             lab.estimate(HALF, [A, lab.Report("a", "same-chain", "good", "no")], TABLES)
 
-    def test_independence_is_pairwise_and_certified_rebuttal_can_lower_odds(self):
-        no = lab.estimate(HALF, [A, B, C], TABLES,
-                          independent=[("same-chain", "other-chain"), ("other-chain", "third-chain")])
-        self.assertEqual(no["unproven_independence"], [["same-chain", "third-chain"]])
+    def test_independent_pair_can_update_and_certified_rebuttal_can_lower_odds(self):
+        no = lab.estimate(HALF, [A, B], TABLES)
+        self.assertEqual(no["unproven_independence"], [["other-chain", "same-chain"]])
         self.assertIsNone(no["combined_likelihood_ratio"])
-        yes = lab.estimate(HALF, [A, B, C], TABLES,
-                           independent=[("same-chain", "other-chain"), ("other-chain", "third-chain"),
-                                        ("same-chain", "third-chain")])
-        self.assertEqual(yes["combined_likelihood_ratio"], "49/3")
-        self.assertEqual(yes["posterior_exact"], "49/52")
         self.assertEqual(self.cases["certified_independent_pair"]["posterior_exact"], "21/22")
         self.assertEqual(self.cases["certified_independent_rebuttal"]["posterior_exact"], "7/12")
+
+    def test_pairwise_independence_does_not_establish_joint_independence(self):
+        # XOR and its negation have the same independent 2D marginals under
+        # each truth condition. They disagree on the joint triple (1, 1, 1).
+        data = [[(x, y, x ^ y ^ truth) for x, y in product(range(2), repeat=2)]
+                for truth in (0, 1)]
+        for rows in data:
+            for i, j in combinations(range(3), 2):
+                self.assertEqual({(r[i], r[j]) for r in rows}, set(product(range(2), repeat=2)))
+        self.assertNotIn((1, 1, 1), data[0])
+        self.assertIn((1, 1, 1), data[1])
+        self.assertEqual(self.cases["pairwise_is_not_joint"]["reason"], "joint-independence-not-modeled")
+        self.assertIsNone(self.cases["pairwise_is_not_joint"]["posterior_exact"])
+        result = lab.estimate(HALF, [A, B, C], TABLES,
+                              independent=[("same-chain", "other-chain"), ("other-chain", "third-chain"),
+                                           ("same-chain", "third-chain")])
+        self.assertIsNone(result["combined_likelihood_ratio"])
 
     def test_no_prior_missing_class_zero_cells_or_partial_calibration_withhold(self):
         for name, reason in (("no_prior", "no-justified-prior"),
