@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import hashlib
 from pathlib import Path
 import os
 import sqlite3
 
-from .ledger import empty, package, replay, unpackage
-from .wire import canonical, decode, digest, encode, require
+from .ledger import Ledger, empty, replay, unpackage
+from .wire import FORMAT, canonical, decode, digest, encode, require
 
 META_SQL = """CREATE TABLE metadata(
     only_row INTEGER PRIMARY KEY CHECK(only_row = 1),
@@ -44,21 +45,45 @@ def _insert(conn, entry):
     )
 
 
-def _read(conn):
+def _read_verified(conn):
+    """Validate all objects and receipts before returning any usable snapshot."""
     meta = conn.execute("SELECT format,level,published,sha256 FROM metadata WHERE only_row=1").fetchone()
     require(meta is not None, "database is not a published snapshot")
     fmt, level, published, checksum = meta
+    require(fmt == FORMAT, "unsupported protocol")
     s = {"format": fmt, "level": level}
+    p = Ledger(level)
+    manifest = hashlib.sha256(b'{"format":' + encode(fmt) + b',"level":' + encode(level))
     history = []
-    for n, oid, req, ack in conn.execute("SELECT version,operation_id,request,receipt FROM operations ORDER BY version"):
+    rows = conn.execute("SELECT version,operation_id,request,receipt FROM operations ORDER BY version")
+    for n, oid, req, ack in rows:
         require(n == len(history) + 1, "operation sequence gap")
         req, ack = canonical(decode(req), "mutation"), canonical(decode(ack), "receipt")
         require(oid == req["operation_id"], "stored operation ID mismatch")
+        expected, request_bytes, receipt_bytes = p._append(req)
+        require(expected == ack, "missing or changed operation receipt")
+        # Exactly the same canonical JSON as encode(s), streamed instead of
+        # serializing the complete snapshot a second time. Bytes were produced
+        # by replay above, never accepted directly from the SQL rows.
+        manifest.update(b',' if history else b',"history":[')
+        manifest.update(b'{"request":')
+        manifest.update(request_bytes)
+        manifest.update(b',"receipt":')
+        manifest.update(receipt_bytes)
+        manifest.update(b'}')
         history.append({"request": req, "receipt": ack})
     if history:
         s["history"] = history
-    require(published == len(history) and checksum == digest(s), "database manifest mismatch")
-    return s, replay(s)
+        manifest.update(b']')
+    manifest.update(b'}')
+    verified = manifest.hexdigest()
+    require(published == len(history) and checksum == verified, "database manifest mismatch")
+    return s, p, verified
+
+
+def _read(conn):
+    s, p, _ = _read_verified(conn)
+    return s, p
 
 
 def initialize(path, level="private", *, snapshot=None):
@@ -98,9 +123,9 @@ def commit(path, request):
 
 
 def export(path):
-    snapshot, _ = load(path)
-    # _read verified the same chain in one read transaction.
-    return encode({"snapshot": snapshot, "sha256": digest(snapshot)})
+    with connection(path) as conn:
+        snapshot, _, checksum = _read_verified(conn)
+    return encode({"snapshot": snapshot, "sha256": checksum})
 
 
 def restore(path, payload):
