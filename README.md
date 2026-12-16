@@ -62,5 +62,6 @@ python3 dist/memorystrata.pyz demo
 恢复只接受新路径。`demo --git` 额外要求 Git 2.28+，用真实的 Markdown/Git → SQLite → 新 Git 跑同样的输入。`git-restore`/`git-export` 方便检查物理副本；Git 只用于可选迁移，不是普通 CLI 的运行依赖。`.pyz` 是一个方便携带的源码包，**仍需要 Python**，也不是独立原生应用。
 
 - [协议、故障模式及验证方法](docs/preview.md)
+- [预览 v1 可执行契约：字段、状态、文件粒度与兼容性](docs/preview-contract-v1.md)
 - [语言与兼容性对照](docs/compatibility.md)
 - [Go 与 Python 使用的同一份可携带样例](memorystrata/data/late-v3.json)
