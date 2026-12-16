@@ -38,6 +38,12 @@ python3 -m memorystrata scan --db strata-demo/source.sqlite --after 5 --through 
 
 启动一份新空账本：`python3 -m memorystrata init --db new.sqlite`。用 `apply --from 请求.json` 一次提交证据、已审查判断或扫描进度。协议示例见下方。不要直接编辑 SQLite 文件；`status` 只看发布数量与收件/扫描进度。
 
+## 试验密级和作用域
+
+`python3 -m memorystrata isolation-demo` 用两份合成 SQLite 文件验收：越域拒绝、需要高密时不使用旧值、撤权后同一会话不能继续读、单独恢复低密不会让旧值复活。Windows 可改用 `py -3`。
+
+这只是**可信应用内的只读演示**，没有隔离同一系统用户的文件访问。普通命令仍只供受信的本机操作员使用。[验收矩阵与明确不保障的边界](docs/isolation.md)。
+
 ## 导出、恢复和便携运行
 
 ```sh
