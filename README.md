@@ -1,1 +1,56 @@
 # MemoryStrata
+
+本地运行的可回溯记忆账本。首个预览把证据、判断和人工裁决分开，并能回答两个不同的问题：**某天实际是什么状态**，以及**当时已经知道什么**。
+
+目前只适合合成材料或一次性测试库。它不读聊天记录、不调用模型、不上传任何内容；还没有生产权限隔离，**不要放真实记忆或凭据**。
+
+## 一分钟运行
+
+需要有标准库 `sqlite3` 的 Python 3.11 或更高版本。普通演示不需要 Git、pip、数据库服务器或网络。下载仓库 ZIP 并解压，或克隆到本地后，在仓库目录运行：
+
+```powershell
+# Windows（使用 Python Launcher；若没有 py，改用已安装的 python）
+py -3 -m memorystrata doctor
+py -3 -m memorystrata demo --out strata-demo
+```
+
+```sh
+# macOS / Linux
+python3 -m memorystrata doctor
+python3 -m memorystrata demo --out strata-demo
+```
+
+`strata-demo` 必须不存在。省略 `--out` 就使用并清理临时目录。看到 `day_6_known_then: A` 和 `day_6_read_later: B` 意味着迟到原件没有抹掉旧认知；另外可看到勘误、争议、到达缺口和去重回执。输出均为 JSON。
+
+## 试查、看依据和重试
+
+以下用 `python3` 示范；Windows 换成 `py -3`。演示保留了第 8 个版本的 `source.sqlite` 与一份真实可重放的合成请求。
+
+```sh
+python3 -m memorystrata query --db strata-demo/source.sqlite --scope launch --anchor launch.channel --valid-at 2031-03-06 --known-at 2031-03-06T10:00:00Z
+python3 -m memorystrata query --db strata-demo/source.sqlite --scope launch --anchor launch.channel --valid-at 2031-03-06 --version 7
+python3 -m memorystrata evidence --db strata-demo/source.sqlite --id b --revision 1
+python3 -m memorystrata apply --db strata-demo/source.sqlite --from strata-demo/retry-o-3.json
+python3 -m memorystrata scan --db strata-demo/source.sqlite --after 5 --through 8
+```
+
+依次可见 A、B、B 的原件定位和人工复核、第 3 版原回执（数据库不追加版本）、第 6 至 8 版的变更。删掉当前认知截止条件查询最新发布会返回 `pending`：第 102 份原件仍未消化，不能用旧值代答。
+
+启动一份新空账本：`python3 -m memorystrata init --db new.sqlite`。用 `apply --from 请求.json` 一次提交证据、已审查判断或扫描进度。协议示例见下方。不要直接编辑 SQLite 文件；`status` 只看发布数量与收件/扫描进度。
+
+## 导出、恢复和便携运行
+
+```sh
+python3 -m memorystrata export --db strata-demo/source.sqlite --out snapshot.json
+python3 -m memorystrata restore --from snapshot.json --db restored.sqlite
+python3 -m memorystrata demo --git
+python3 -m unittest discover -s tests -v
+python3 tools/build_zipapp.py dist/memorystrata.pyz
+python3 dist/memorystrata.pyz demo
+```
+
+恢复只接受新路径。`demo --git` 额外要求 Git 2.28+，用真实的 Markdown/Git → SQLite → 新 Git 跑同样的输入。`git-restore`/`git-export` 方便检查物理副本；Git 只用于可选迁移，不是普通 CLI 的运行依赖。`.pyz` 是一个方便携带的源码包，**仍需要 Python**，也不是独立原生应用。
+
+- [协议、故障模式及验证方法](docs/preview.md)
+- [语言与兼容性对照](docs/compatibility.md)
+- [Go 与 Python 使用的同一份可携带样例](memorystrata/data/late-v3.json)
