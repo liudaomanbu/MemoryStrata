@@ -44,6 +44,10 @@ python3 -m memorystrata scan --db strata-demo/source.sqlite --after 5 --through 
 
 这只是**可信应用内的只读演示**，没有隔离同一系统用户的文件访问。普通命令仍只供受信的本机操作员使用。[验收矩阵与明确不保障的边界](docs/isolation.md)。
 
+## 试验 Markdown 手工更正
+
+`python3 -m memorystrata manual demo` 用独立的合成 Git 裸库验证：先编辑草稿，再审核候选并确认。保存草稿不会直接改事实；更正会追加版本并保留原认知和原回执。Windows 可用 `py -3` 替代，另外需要 Git 2.28+。[如何自己编辑、审核、回退](docs/manual-markdown.md)。
+
 ## 导出、恢复和便携运行
 
 ```sh

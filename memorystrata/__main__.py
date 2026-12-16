@@ -48,6 +48,28 @@ def parser():
             sub.add_argument("--from", type=Path, dest="input", required=True)
         if name == "export":
             sub.add_argument("--out", type=Path, required=True)
+    manual = cmds.add_parser("manual", help="review and publish a synthetic Markdown correction")
+    commands = manual.add_subparsers(dest="manual_command", required=True)
+    for action in ("init", "demo"):
+        lab = commands.add_parser(action)
+        lab.add_argument("--out", type=Path, required=action=="init")
+    for action in ("stage", "review", "apply", "query"):
+        sub = commands.add_parser(action)
+        sub.add_argument("--repo", type=Path, required=True)
+        sub.add_argument("--scope", required=True)
+        if action!="query":
+            sub.add_argument("--work", type=Path, required=True)
+        if action=="stage":
+            sub.add_argument("--record", required=True)
+            sub.add_argument("--at", required=True, help="synthetic UTC publication time")
+        if action=="apply":
+            sub.add_argument("--approve", required=True, help="exact approval digest from review")
+        if action=="query":
+            sub.add_argument("--anchor", required=True)
+            sub.add_argument("--valid-at", required=True)
+            cutoff = sub.add_mutually_exclusive_group()
+            cutoff.add_argument("--version", type=int)
+            cutoff.add_argument("--known-at")
     for name in ("git-restore", "git-export"):
         sub = cmds.add_parser(name, help="optional immutable Markdown/Git migration bridge")
         sub.add_argument("--repo", type=Path, required=True)
@@ -88,6 +110,26 @@ def _run(args):
             return demo.run(args.out, git=args.git)
         with TemporaryDirectory(prefix="memorystrata-demo-") as tmp:
             return demo.run(tmp, git=args.git)
+    if cmd == "manual":
+        from . import manual
+        action = args.manual_command
+        if action in {"init", "demo"}:
+            if args.out:
+                args.out.mkdir(mode=0o700)
+                if action=="init":
+                    manual.init_lab(args.out)
+                    return {"authoritative": "published.git", "scope": "synthetic-only"}
+                return manual.run(args.out)
+            with TemporaryDirectory(prefix="strata-manual-") as tmp:
+                return manual.run(tmp)
+        if action=="stage":
+            return manual.stage(args.repo, args.work, record_id=args.record, scope=args.scope, published_at=args.at)
+        if action=="review":
+            return manual.review(args.repo, args.work, scope=args.scope)
+        if action=="apply":
+            return manual.apply(args.repo, args.work, scope=args.scope, approve=args.approve)
+        return manual.query(args.repo, scope=args.scope, anchor=args.anchor, valid_at=args.valid_at,
+                            version=args.version, known_at=args.known_at)
     if cmd == "isolation-demo":
         from . import isolation_demo
         if args.out:
