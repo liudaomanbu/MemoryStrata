@@ -73,3 +73,4 @@ python3 dist/memorystrata.pyz demo
 - [预览 v1 可执行契约：字段、状态、文件粒度与兼容性](docs/preview-contract-v1.md)
 - [语言与兼容性对照](docs/compatibility.md)
 - [Go 与 Python 使用的同一份可携带样例](memorystrata/data/late-v3.json)
+- [合成分层贝叶斯小样本共享回放](docs/hierarchical-replay.md)
