@@ -1,6 +1,7 @@
 """Cross-platform entry-point and persistence acceptance tests."""
 from base64 import b64decode
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from copy import deepcopy
 from importlib.resources import files
 from pathlib import Path
@@ -65,7 +66,9 @@ class Preview(unittest.TestCase):
         with self.assertRaisesRegex(Invalid, "receipt"):
             storage.restore(self.root / "lost.sqlite", forged_outer)
         self.assertFalse((self.root / "lost.sqlite").exists())
-        with sqlite3.connect(self.db) as conn:
+        # sqlite3's context manager commits/rolls back but does not close.
+        # On Windows the open handle prevents TemporaryDirectory cleanup.
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute("UPDATE operations SET receipt=? WHERE version=3", (b'{}',))
         with self.assertRaises(Invalid):
             storage.export(self.db)
