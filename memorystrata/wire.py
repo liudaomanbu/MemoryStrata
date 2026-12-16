@@ -208,13 +208,13 @@ def canonical(x, shape):
     return out
 
 
-def receipt(m, version, previous, affected):
+def receipt(operation_id, version, previous, affected, payload_sha256):
     return canonical(
         {
-            "operation_id": m["operation_id"],
+            "operation_id": operation_id,
             "version": version,
             "previous_receipt_sha256": previous,
-            "payload_sha256": digest(m),
+            "payload_sha256": payload_sha256,
             "affected": sorted(affected),
         },
         "receipt",

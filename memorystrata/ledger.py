@@ -150,6 +150,12 @@ class Ledger:
 
     def append(self, m):
         """Internal replay. Discard this projection if validation fails."""
+        ack, _, _ = self._append(m)
+        return ack
+
+    def _append(self, m):
+        # Return the exact canonical bytes whose hashes enter the chain. The
+        # SQLite reader reuses them for the enclosing manifest, not raw blobs.
         if m["base"] != self.version:
             raise Stale("base version is stale")
         t = instant(m["published_at"])
@@ -189,10 +195,12 @@ class Ledger:
             target = d["target"]["id"], d["target"]["revision"]
             require(target[0] in seen and self.records.get(target, {}).get("decision") == d["id"], "orphan decision")
         require(affected, "empty operation")
-        ack = receipt(m, self.version + 1, self.previous, affected)
-        self.version, self.previous, self.last = ack["version"], digest(ack), t
+        request_bytes = encode(m)
+        ack = receipt(m["operation_id"], self.version + 1, self.previous, affected, sha(request_bytes))
+        receipt_bytes = encode(ack)
+        self.version, self.previous, self.last = ack["version"], sha(receipt_bytes), t
         self.receipts[m["operation_id"]] = ack
-        return ack
+        return ack, request_bytes, receipt_bytes
 
     def progress(self):
         return {
