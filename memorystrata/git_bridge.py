@@ -1,0 +1,181 @@
+"""Optional real Markdown/Git importer/exporter. No Git required for SQLite."""
+from __future__ import annotations
+
+from base64 import b64encode
+from io import BytesIO
+from pathlib import Path
+import os
+import re
+import subprocess
+import tarfile
+from tempfile import TemporaryDirectory
+
+from .ledger import attachment, empty, package, unpackage
+from .wire import Invalid, canonical, decode, encode, require, sha
+
+REF = "refs/heads/published"
+MAX_TREE_BYTES = 64 * 1024 * 1024
+
+
+def _git(path, *args, data=None, index=None, init=False):
+    system = ("PATH", "SYSTEMROOT", "WINDIR", "TMPDIR", "TEMP", "TMP")
+    env = {key: os.environ[key] for key in system if key in os.environ}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+               GIT_ATTR_NOSYSTEM="1", GIT_NO_REPLACE_OBJECTS="1", GIT_TERMINAL_PROMPT="0")
+    if index is not None:
+        env["GIT_INDEX_FILE"] = str(index)
+    cfg = ["git", "-c", "core.hooksPath=" + os.devnull,
+           "-c", "core.attributesFile=" + os.devnull, "-c", "commit.gpgsign=false",
+           "-c", "user.name=MemoryStrata", "-c", "user.email=synthetic@example.invalid"]
+    if not init:
+        cfg.append("--git-dir=" + str(Path(path).resolve()))
+    try:
+        return subprocess.run(cfg + list(args), input=data, env=env, capture_output=True, check=True,
+                              timeout=60).stdout
+    except FileNotFoundError as exc:
+        raise Invalid("Git 2.28+ required only for the Markdown/Git bridge") from exc
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        raise Invalid(f"Git operation failed: {args[0]}") from exc
+
+
+def _files(s):
+    out = {}
+    for c in s.get("history", []):
+        op, ack = c["request"], c["receipt"]
+        header = {"request": {k: v for k, v in op.items() if k not in {"sources","records","decisions"}}, "receipt": ack}
+        entry = {"header": header}
+        for src in op.get("sources", []):
+            sid, digest = src["receipt_id"], src["sha256"]
+            entry.setdefault("sources", []).append(sid)
+            out[f"objects/{digest}.bin"] = attachment(src)
+            meta = {k: v for k, v in src.items() if k != "bytes"}
+            out[f"raw/{sid}.json"] = encode(meta) + b"\n"
+        for d in op.get("decisions", []):
+            did = d["id"]
+            entry.setdefault("decisions", []).append(did)
+            out[f"decisions/{did}.json"] = encode(d) + b"\n"
+        for r in op.get("records", []):
+            rid, rev = r["id"], r["revision"]
+            entry.setdefault("records", []).append({"id": rid, "revision": rev})
+            area = "inbox" if r["status"] == "candidate" else "facts"
+            meta = {k: v for k, v in r.items() if k != "body"}
+            out[f"scopes/{r['scope']}/{area}/{rid}/r{rev:06}.md"] = b"---\n" + encode(meta) + b"\n---\n" + r["body"].encode()
+        out[f"manifest/{ack['version']:06}.json"] = encode(entry) + b"\n"
+    out["manifest/header.json"] = encode({
+        "format": s["format"], "level": s["level"], "version": len(s.get("history", [])), "package_sha256": sha(package(s)),
+    }) + b"\n"
+    return out
+
+
+def import_git(path, payload):
+    """Restore a fully self-contained snapshot into a fresh bare repository."""
+    s = unpackage(payload)
+    root = Path(path).resolve()
+    # Reject a symlink even if its final target doesn't exist.
+    Path(path).mkdir(mode=0o700)
+    _git(root, "init", "--quiet", "--bare", "--initial-branch=published", "--template=", str(root), init=True)
+    with TemporaryDirectory(prefix="strata-index-") as work:
+        index = Path(work).resolve() / "index"
+        entries = []
+        for name, data in sorted(_files(s).items()):
+            oid = _git(root, "hash-object", "-w", "--stdin", data=data).strip()
+            entries.append(b"100644 " + oid + b"\t" + name.encode() + b"\0")
+        _git(root, "update-index", "-z", "--index-info", data=b"".join(entries), index=index)
+        tree = _git(root, "write-tree", index=index).strip().decode("ascii")
+        commit = _git(root, "commit-tree", tree, "-m", "Restore synthetic portable snapshot").strip().decode("ascii")
+        require(_read(root, commit) == package(s), "git readback differs")
+        _git(root, "update-ref", REF, commit, "")
+    return commit
+
+
+def _take(files, name):
+    require(name in files, "missing referenced Git object")
+    return files.pop(name)
+
+
+def _parse(files):
+    h = decode(_take(files, "manifest/header.json"))
+    require(type(h) is dict and set(h) == {"format", "level", "version", "package_sha256"}, "bad Git manifest")
+    try:
+        count = int(h["version"])
+    except (ValueError, TypeError) as exc:
+        raise Invalid("bad Git version") from exc
+    require(0 <= count <= len(files), "invalid Git version")
+    records = {}
+    for name in list(files):
+        if not name.startswith("scopes/") or not name.endswith(".md"):
+            continue
+        data = files.pop(name)
+        require(data.startswith(b"---\n"), "missing Markdown front matter")
+        meta, delim, body = data[4:].partition(b"\n---\n")
+        require(delim, "truncated Markdown metadata")
+        r = decode(meta)
+        require(type(r) is dict and "body" not in r, "duplicated Markdown body")
+        r["body"] = body.decode("utf-8")
+        r = canonical(r, "record")
+        area = "inbox" if r["status"] == "candidate" else "facts"
+        require(name.startswith(f"scopes/{r['scope']}/{area}/"), "Markdown scope or candidate area mismatch")
+        key = r["id"], r["revision"]
+        require(key not in records, "duplicate Markdown identity")
+        records[key] = r
+    s = empty(h["level"])
+    require(s["format"] == h["format"], "unsupported Git format")
+    blobs = set()
+    for i in range(1, count + 1):
+        entry = decode(_take(files, f"manifest/{i:06}.json"))
+        require(type(entry) is dict and "header" in entry and entry.keys() <= {"header","records","sources","decisions"}, "Git operation envelope")
+        c = entry["header"]
+        require(type(c) is dict and set(c) == {"request","receipt"} and type(c["request"]) is dict, "Git operation header")
+        op = c["request"]
+        require(not (op.keys() & {"sources","records","decisions"}), "duplicate inline Markdown data")
+        for sid in entry.get("sources", []):
+            src = decode(_take(files, f"raw/{sid}.json"))
+            require(type(src) is dict and src.get("receipt_id") == sid and "bytes" not in src, "Git source metadata")
+            name = f"objects/{src.get('sha256')}.bin"
+            require(name in files, "missing raw bytes")
+            src["bytes"] = b64encode(files[name]).decode()
+            blobs.add(name)
+            op.setdefault("sources", []).append(src)
+        for did in entry.get("decisions", []):
+            d = decode(_take(files, f"decisions/{did}.json"))
+            require(type(d) is dict and d.get("id") == did, "Git decision identity mismatch")
+            op.setdefault("decisions", []).append(d)
+        for ref in entry.get("records", []):
+            link = canonical(ref, "link")
+            key = link["id"], link["revision"]
+            require(key in records, "missing Markdown version")
+            op.setdefault("records", []).append(records.pop(key))
+        s.setdefault("history", []).append(c)
+    for name in blobs:
+        files.pop(name)
+    require(not records and not files, "unreferenced Git data")
+    payload = package(s)
+    require(sha(payload) == h["package_sha256"], "Git manifest digest mismatch")
+    return payload
+
+
+def _read(path, oid):
+    require(re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", oid), "invalid Git object identity")
+    raw = _git(path, "archive", "--format=tar", oid + "^{tree}")
+    require(len(raw) <= MAX_TREE_BYTES, "Git tree too large for this experiment")
+    files = {}
+    try:
+        # Do not extract paths or honor symlinks, permissions, or devices.
+        with tarfile.open(fileobj=BytesIO(raw), mode="r:") as archive:
+            for m in archive:
+                if m.isdir():
+                    continue
+                require(m.isfile() and m.name not in files, "unexpected Git tree member")
+                member = archive.extractfile(m)
+                require(member is not None, "unreadable Git member")
+                files[m.name] = member.read()
+        return _parse(files)
+    except (UnicodeError, KeyError, ValueError, TypeError, tarfile.TarError) as exc:
+        if isinstance(exc, Invalid):
+            raise
+        raise Invalid("unreadable Markdown/Git snapshot") from exc
+
+
+def export_git(path):
+    oid = _git(path, "rev-parse", "--verify", REF).strip().decode("ascii")
+    return _read(path, oid)
