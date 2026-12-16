@@ -52,6 +52,8 @@ python3 -m memorystrata scan --db strata-demo/source.sqlite --after 5 --through 
 
 `python3 tools/replay_reliability.py --summary` 比较来源写对与 AI 读对的两套独立核验，不写入账本，也不选正式参数。[方法与实测覆盖](docs/reliability-replay.md)。
 
+`python3 tools/replay_binary_odds.py --summary` 对照总体正确率相同但误报率不同的两个合成来源，演示何时可以更新二元命题赔率、何时保留未知。[反例与复测方法](docs/binary-odds-replay.md)。
+
 ## 导出、恢复和便携运行
 
 ```sh
