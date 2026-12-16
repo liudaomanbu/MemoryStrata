@@ -67,6 +67,23 @@ def _files(s):
     return out
 
 
+def _stage(root, snapshot, parent=None):
+    # Build a new, unreachable tree in an isolated index. Readers continue
+    # to pin their current ref even while another process stages its tree.
+    with TemporaryDirectory(prefix="strata-index-") as work:
+        index = Path(work).resolve() / "index"
+        entries = []
+        for name, data in sorted(_files(snapshot).items()):
+            oid = _git(root, "hash-object", "-w", "--stdin", data=data).strip()
+            entries.append(b"100644 " + oid + b"\t" + name.encode() + b"\0")
+        _git(root, "update-index", "-z", "--index-info", data=b"".join(entries), index=index)
+        tree = _git(root, "write-tree", index=index).strip().decode("ascii")
+        parents = ("-p", parent) if parent else ()
+        commit = _git(root, "commit-tree", tree, *parents, "-m", "Publish synthetic portable snapshot").strip().decode("ascii")
+    require(_read(root, commit) == package(snapshot), "git readback differs")
+    return commit
+
+
 def import_git(path, payload):
     """Restore a fully self-contained snapshot into a fresh bare repository."""
     s = unpackage(payload)
@@ -74,19 +91,23 @@ def import_git(path, payload):
     # Reject a symlink even if its final target doesn't exist.
     Path(path).mkdir(mode=0o700)
     _git(root, "init", "--quiet", "--bare", "--initial-branch=published", "--template=", str(root), init=True)
-    with TemporaryDirectory(prefix="strata-index-") as work:
-        index = Path(work).resolve() / "index"
-        entries = []
-        for name, data in sorted(_files(s).items()):
-            oid = _git(root, "hash-object", "-w", "--stdin", data=data).strip()
-            entries.append(b"100644 " + oid + b"\t" + name.encode() + b"\0")
-        _git(root, "update-index", "-z", "--index-info", data=b"".join(entries), index=index)
-        tree = _git(root, "write-tree", index=index).strip().decode("ascii")
-        commit = _git(root, "commit-tree", tree, "-m", "Restore synthetic portable snapshot").strip().decode("ascii")
-        require(_read(root, commit) == package(s), "git readback differs")
-        _git(root, "update-ref", REF, commit, "")
+    commit = _stage(root, s)
+    _git(root, "update-ref", REF, commit, "")
     return commit
 
+
+def pinned_git(path):
+    """Read one physically pinned verified view and its local ref token."""
+    oid = _git(path, "rev-parse", "--verify", REF).strip().decode("ascii")
+    return oid, _read(path, oid)
+
+
+def _publish_git(path, snapshot, expected):
+    require(re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", expected), "invalid expected Git commit")
+    commit = _stage(path, snapshot, expected)
+    # A lock failure or a different reference leaves old readers untouched.
+    _git(path, "update-ref", REF, commit, expected)
+    return commit
 
 def _take(files, name):
     require(name in files, "missing referenced Git object")
@@ -177,5 +198,4 @@ def _read(path, oid):
 
 
 def export_git(path):
-    oid = _git(path, "rev-parse", "--verify", REF).strip().decode("ascii")
-    return _read(path, oid)
+    return pinned_git(path)[1]
