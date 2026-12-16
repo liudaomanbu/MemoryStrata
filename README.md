@@ -48,6 +48,10 @@ python3 -m memorystrata scan --db strata-demo/source.sqlite --after 5 --through 
 
 `python3 -m memorystrata manual demo` 用独立的合成 Git 裸库验证：先编辑草稿，再审核候选并确认。保存草稿不会直接改事实；更正会追加版本并保留原认知和原回执。Windows 可用 `py -3` 替代，另外需要 Git 2.28+。[如何自己编辑、审核、回退](docs/manual-markdown.md)。
 
+## 离线合成可靠性实验
+
+`python3 tools/replay_reliability.py --summary` 比较来源写对与 AI 读对的两套独立核验，不写入账本，也不选正式参数。[方法与实测覆盖](docs/reliability-replay.md)。
+
 ## 导出、恢复和便携运行
 
 ```sh
