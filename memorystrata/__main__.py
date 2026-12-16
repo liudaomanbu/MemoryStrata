@@ -21,6 +21,8 @@ def parser():
     d = cmds.add_parser("demo", help="run the synthetic acceptance scenario")
     d.add_argument("--out", type=Path, help="keep databases in a new directory")
     d.add_argument("--git", action="store_true", help="also exercise real Markdown/Git")
+    isolation = cmds.add_parser("isolation-demo", help="run synthetic application-boundary tests; no OS isolation")
+    isolation.add_argument("--out", type=Path, help="keep only synthetic artifacts in a new directory")
     new = cmds.add_parser("init", help="create a new, empty SQLite ledger")
     new.add_argument("--db", type=Path, required=True)
     new.add_argument("--level", choices=["private","sensitive"], default="private")
@@ -86,6 +88,13 @@ def _run(args):
             return demo.run(args.out, git=args.git)
         with TemporaryDirectory(prefix="memorystrata-demo-") as tmp:
             return demo.run(tmp, git=args.git)
+    if cmd == "isolation-demo":
+        from . import isolation_demo
+        if args.out:
+            args.out.mkdir(mode=0o700)
+            return isolation_demo.run(args.out)
+        with TemporaryDirectory(prefix="strata-isolation-") as tmp:
+            return isolation_demo.run(tmp)
     if cmd in {"git-restore", "git-export"}:
         from . import git_bridge
         if cmd == "git-restore":
