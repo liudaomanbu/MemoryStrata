@@ -1,0 +1,10 @@
+# Local synthetic demo output and compiled commands
+/strata-demo/
+/strata-check
+/strata-check.exe
+*.test
+*.sqlite
+*.sqlite-*
+*-source.git/
+*-return.git/
+coverage.out

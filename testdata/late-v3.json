@@ -1,0 +1,219 @@
+{
+  "snapshot": {
+    "format": "memorystrata.p12/1",
+    "level": "private",
+    "history": [
+      {
+        "request": {
+          "operation_id": "o-1",
+          "base": 0,
+          "level": "private",
+          "published_at": "2031-03-01T10:00:00Z",
+          "policy": "synthetic-v1",
+          "sources": [
+            {
+              "receipt_id": "r-a",
+              "seq": 1,
+              "origin": "dispatch",
+              "edition": "v1",
+              "issued": "unknown",
+              "received": "2031-03-01T10:00:00Z",
+              "sha256": "8027ab286d0c481fd4d05024905de599b36511272e416d2ccb4cc128080dbd1a",
+              "bytes": "c3ludGhldGljAHItYQrmoLfmnKwNCv8="
+            }
+          ],
+          "records": [
+            {
+              "id": "a",
+              "revision": 1,
+              "kind": "state",
+              "level": "private",
+              "scope": "launch",
+              "anchor": "launch.channel",
+              "valid_from": "2031-03-01",
+              "timezone": "Asia/Shanghai",
+              "value": "A",
+              "status": "accepted",
+              "confidence": 0.91,
+              "created_at": "2031-03-01T10:00:00Z",
+              "updated_at": "2031-03-01T10:00:00Z",
+              "author": "fixture",
+              "evidence": [
+                {
+                  "source": "r-a",
+                  "fragment": "page-1",
+                  "event_group": "event-r-a",
+                  "direction": "for",
+                  "grade": "direct"
+                }
+              ],
+              "body": "Synthetic transition a.\n"
+            }
+          ],
+          "scan_to": 1
+        },
+        "receipt": {
+          "operation_id": "o-1",
+          "version": 1,
+          "previous_receipt_sha256": "",
+          "payload_sha256": "785b8b4eeb6042838a69dfba4778899e5e21b16e44c7f4662d4ba156a0e84236",
+          "affected": [
+            "record:a@1",
+            "scan",
+            "source:r-a"
+          ]
+        }
+      },
+      {
+        "request": {
+          "operation_id": "o-2",
+          "base": 1,
+          "level": "private",
+          "published_at": "2031-03-08T10:00:00Z",
+          "policy": "synthetic-v1",
+          "sources": [
+            {
+              "receipt_id": "r-c",
+              "seq": 2,
+              "origin": "dispatch",
+              "edition": "v1",
+              "issued": "unknown",
+              "received": "2031-03-08T10:00:00Z",
+              "sha256": "b63bee1fdad2eb05e942b15d65b2ca466a7c4015eef48ef27d036f6c01fa29a8",
+              "bytes": "c3ludGhldGljAHItYwrmoLfmnKwNCv8="
+            }
+          ],
+          "records": [
+            {
+              "id": "c",
+              "revision": 1,
+              "kind": "state",
+              "level": "private",
+              "scope": "launch",
+              "anchor": "launch.channel",
+              "valid_from": "2031-03-08",
+              "timezone": "Asia/Shanghai",
+              "value": "C",
+              "status": "accepted",
+              "confidence": 0.91,
+              "created_at": "2031-03-08T10:00:00Z",
+              "updated_at": "2031-03-08T10:00:00Z",
+              "author": "fixture",
+              "evidence": [
+                {
+                  "source": "r-c",
+                  "fragment": "page-1",
+                  "event_group": "event-r-c",
+                  "direction": "for",
+                  "grade": "direct"
+                }
+              ],
+              "body": "Synthetic transition c.\n"
+            }
+          ],
+          "scan_to": 2
+        },
+        "receipt": {
+          "operation_id": "o-2",
+          "version": 2,
+          "previous_receipt_sha256": "dfb7b5ee42bd89a33f6f2a1d2de37492f15092d67b521d93613b02ff3c1fb2e2",
+          "payload_sha256": "fa7ddfe4ad9a4a4d180220a59565d436af70bbdc8c61ddeb1b63c4268c363786",
+          "affected": [
+            "record:c@1",
+            "scan",
+            "source:r-c"
+          ]
+        }
+      },
+      {
+        "request": {
+          "operation_id": "o-3",
+          "base": 2,
+          "level": "private",
+          "published_at": "2031-03-10T10:00:00Z",
+          "policy": "synthetic-v1",
+          "sources": [
+            {
+              "receipt_id": "r-b",
+              "seq": 3,
+              "origin": "dispatch",
+              "edition": "v1",
+              "issued": "unknown",
+              "received": "2031-03-10T10:00:00Z",
+              "sha256": "91847a6ea6e9f66064c278b0b060c234669aa457916f042edf642c80d15fc3c8",
+              "bytes": "c3ludGhldGljAHItYgrmoLfmnKwNCv8="
+            }
+          ],
+          "records": [
+            {
+              "id": "b",
+              "revision": 1,
+              "kind": "state",
+              "level": "private",
+              "scope": "launch",
+              "anchor": "launch.channel",
+              "valid_from": "2031-03-05",
+              "timezone": "Asia/Shanghai",
+              "value": "B",
+              "status": "accepted",
+              "confidence": 0.17,
+              "created_at": "2031-03-10T10:00:00Z",
+              "updated_at": "2031-03-10T10:00:00Z",
+              "author": "fixture",
+              "decision": "confirm-b",
+              "evidence": [
+                {
+                  "source": "r-b",
+                  "fragment": "page-1",
+                  "event_group": "event-r-b",
+                  "direction": "for",
+                  "grade": "direct"
+                }
+              ],
+              "body": "人工复核：原件迟到。\r\n\r\n---\nKeep body whitespace.  \n",
+              "extensions": {
+                "future": {
+                  "counter": 9007199254740993,
+                  "tags": [
+                    "白盒",
+                    null,
+                    false
+                  ]
+                }
+              }
+            }
+          ],
+          "decisions": [
+            {
+              "id": "confirm-b",
+              "target": {
+                "id": "b",
+                "revision": 1
+              },
+              "reviewed": [
+                "r-b"
+              ],
+              "reviewer": "synthetic-reviewer",
+              "at": "2031-03-10T10:00:00Z",
+              "reason": "Reviewed the listed synthetic reports."
+            }
+          ],
+          "scan_to": 3
+        },
+        "receipt": {
+          "operation_id": "o-3",
+          "version": 3,
+          "previous_receipt_sha256": "a8c9ea733ae93e8c7ea666cc276949b726811ad6bec3de7f312e573bd3f64b72",
+          "payload_sha256": "44e4896830e9ab48c63ad2d87dc48f761b2768eaee929e9afece1c77e358fcd1",
+          "affected": [
+            "decision:confirm-b",
+            "record:b@1",
+            "scan",
+            "source:r-b"
+          ]
+        }
+      }
+    ]
+  },
+  "sha256": "dff86f2e0d39d91e8b3a8c4251d834063fff239e63a0dd8f5c6c03d5b0f99ef3"
+}
