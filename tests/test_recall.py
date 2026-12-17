@@ -78,6 +78,11 @@ class RecallTests(unittest.TestCase):
         result = self.nav.reflect(self.user, "unit", DAY, ["file", "alarm"])
         self.assertEqual(result, {"status": "disputed", "warnings": ["alarm"]})
 
+    def test_newlines_in_required_text_count_as_separate_lines(self):
+        self.low.commit(key("break", "first\rsecond\u2028three\r\n四"))
+        self.assertEqual(self.show(lines=3, required=["break"]), {"status": "budget_exceeded"})
+        self.assertEqual(self.show(lines=4, required=["break"])["items"][0]["anchor"], "break")
+
     def test_no_feedback_loop(self):
         signals = [event("signal-"+str(i), "signal", anchor="file", interaction="turn",
                          stage=tag, reference=3)

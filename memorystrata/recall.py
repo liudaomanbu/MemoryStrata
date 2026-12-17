@@ -88,13 +88,17 @@ def attention(book, scope, anchor, asof, half_life=None):
     return {"counts": dict(counters), "unique": len(used), "heat": heat}
 
 
+def _lines(row):
+    return 1 + sum(len((v+"x").splitlines())-1 for v in row.values() if type(v) is str)
+
+
 def _trim(rows, line_limit, budget):
     # UTF-8 byte count is a conservative budget for byte-fallback tokenizers,
     # not a guarantee for every host tokenizer or surrounding protocol.
     output = []
     lines = 0
     for row in rows:
-        count = 1 + sum(v.count("\n") for v in row.values() if type(v) is str)
+        count = _lines(row)
         if lines+count <= line_limit and len(stable(output+[row])) <= budget:
             output.append(row)
             lines += count
@@ -171,15 +175,43 @@ class Navigator:
 
     def reflect(self, session, scope, valid_at, anchors, *, budget=8192):
         """Compile explicit base citations; there is no view-as-source API."""
-        require(names(anchors) and anchors, "named atomic inputs required")
-        found = self.recall(session, scope, valid_at, required=anchors, lines=1000, budget=budget)
-        if found.get("status") != "selected":
-            return found
-        by_key = {row["anchor"]: row for row in found["items"]}
-        items = [by_key[k] for k in anchors]
-        if any(row["status"] != "ready" for row in items):
-            return {"status": "disputed", "warnings": [r["anchor"] for r in items if r["status"] != "ready"]}
-        return {"status": "compiled", "citations": items, "digest": sha(stable(items))}
+        require(name(scope) and date_ok(valid_at) and names(anchors) and anchors
+                and type(budget) is int and 2 <= budget <= 1048576, "named atomic inputs required")
+        # A broad recall returns extra facts and marks them delivered. Select
+        # only explicit dependencies, in one generation, before changing taint.
+        g = self.gate
+        with g.lock:
+            if not g._live(session, scope):
+                return DENIED.copy()
+            try:
+                books, stamp = g._snapshot()
+                rows, levels, warnings = [], {}, []
+                for key in anchors:
+                    answer, level = g._resolve(session, books, scope, key, valid_at)
+                    if answer["status"] not in ("ready", "disputed"):
+                        return answer
+                    row = {"anchor": key, **answer}
+                    if rank(screen(row)) > rank(level):
+                        return PENDING.copy()
+                    levels[key] = level
+                    if answer["status"] == "disputed":
+                        warnings.append(key)
+                    else:
+                        rows.append(row)
+                if not g._current(stamp) or not g._live(session, scope):
+                    return PENDING.copy()
+                if warnings:
+                    if len(stable(warnings)) > budget:
+                        return {"status": "budget_exceeded"}
+                    session.taint = highest(session.taint, *(levels[k] for k in warnings))
+                    return {"status": "disputed", "warnings": warnings}
+                if sum(map(_lines, rows)) > 1000 or len(stable(rows)) > budget:
+                    return {"status": "budget_exceeded"}
+                response = {"status": "compiled", "citations": rows, "digest": sha(stable(rows))}
+                session.taint = highest(session.taint, *levels.values())
+                return response
+            except (Invalid, OSError):
+                return PENDING.copy()
 
 
 def _urgency(c):
