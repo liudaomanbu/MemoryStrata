@@ -86,7 +86,48 @@ def _project(book, event, changed, head):
                       "scan_to": head.version+1, "records": records, "decisions": decisions}, "mutation")
 
 
+def same_submission(event, recorded):
+    """Allow the original request to retry a server-enriched review."""
+    if event.get("op") == "review" and recorded.get("op") == "review":
+        recorded = deepcopy(recorded)
+        if isinstance(event.get("data"), dict) and "attestation" not in event["data"]:
+            recorded["data"].pop("attestation", None)
+    return stable(event) == stable(recorded)
+
+
+def attestation(book, event, level):
+    """Capture the exact review boundary; never accept a caller's summary."""
+    d = event["data"]
+    exact(d, "actor anchor when reviewed choose reason", "attestation")
+    scope, anchor, when = event["scope"], d["anchor"], d["when"]
+    key = scope, anchor, when
+    require(name(scope) and name(anchor) and type(when) is str and key in book.cards, "invalid review slot")
+    previous = book.effective(key)
+    sources = []
+    for c in sorted(book.by_key[key], key=lambda item: item["id"]):
+        raw = book.raw[c["receipt"]]
+        sources.append({
+            "claim": {k: v for k, v in c.items() if k != "key"},
+            "active": c["id"] in previous["active"],
+            "origin": raw["origin"], "edition": raw["edition"],
+            "issued": raw.get("issued", "unknown"),
+            "received": book.events[c["receipt"]]["at"],
+            "source_sha256": sha(stable(book.events[c["receipt"]])),
+            "attachment_sha256": raw.get("attachment", {}).get("sha256"),
+        })
+    chosen = next((row["claim"] for row in sources if row["claim"]["id"] == d["choose"]), None)
+    return {"format": "decision-1", "level": level, "scope": scope, "anchor": anchor,
+            "effective": when, "timezone": book.zones[scope, anchor], "recorded": event["at"],
+            "by": d["actor"], "reason": d["reason"], "selected": chosen,
+            "sources": sources, "previous": previous["review"], "prior_state": previous["status"],
+            "prior_value": previous.get("value"), "parameters": previous["parameters"],
+            "conflicts": previous["causes"], "reviewed_version": book.version}
+
+
 def _append(snapshot, head, book, event):
+    if event.get("op") == "review" and isinstance(event.get("data"), dict) and "attestation" in event["data"]:
+        require(stable(event["data"]["attestation"]) == stable(attestation(book, event, head.level)),
+                "review receipt does not match the reviewed version")
     require(rank(screen(event)) <= rank(head.level), "requires a higher partition")
     if event.get("op") == "capture" and isinstance(event.get("data"), dict) and "attachment" in event["data"]:
         require(head.level == "sensitive" and event["data"].get("authority") is True,
@@ -151,13 +192,17 @@ class Journal:
             require(type(event) is dict and name(event.get("id")), "event identity")
             uid = event["id"]
             if uid in book.events:
-                if stable(event) != stable(book.events[uid]):
+                if not same_submission(event, book.events[uid]):
                     raise Reuse("event changed on retry")
                 replies.append(head.receipts[uid])
                 continue
             if expected is not None and (type(expected) is not int or expected != old):
                 raise Stale("refresh the project base before committing")
-            replies.append(_append(snapshot, head, book, parse(stable(event))))
+            event = parse(stable(event))
+            if event.get("op") == "review" and isinstance(event.get("data"), dict):
+                if "attestation" not in event["data"]:
+                    event["data"]["attestation"] = attestation(book, event, head.level)
+            replies.append(_append(snapshot, head, book, event))
         if old == head.version:
             return replies
         require(book.cards == book.rerun(), "affected-key mismatch")
@@ -171,7 +216,7 @@ class Journal:
             for item in events:
                 if item["id"] not in winner.events:
                     raise Stale("published project base changed") from None
-                if stable(item) != stable(winner.events[item["id"]]):
+                if not same_submission(item, winner.events[item["id"]]):
                     raise Reuse("event identity used concurrently") from None
             return [new.receipts[item["id"]] for item in events]
         return replies
