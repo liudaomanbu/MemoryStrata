@@ -80,6 +80,8 @@ def operate(w: Workspace, scope, request):
     if op == "queue":
         exact(data, "", "focus quota ignored ranking alternate")
         cards = review_queue(b, scope, **data)
+        cards["spotchecks"] = [info for rid, info in b.spotchecks.items()
+                              if b.events[rid]["scope"] == scope and info["outcome"] != "consistent"]
         cards["pending"] = [{"receipt": uid, **info} for uid, info in b.queue.items()
                             if b.events[uid]["scope"] == scope]
         cards["candidates"] = [{"anchor": k[1], "when": k[2]} for k, c in b.cards.items()

@@ -1,6 +1,7 @@
 """Human-operated review, separate from the MCP and JSON Lines transports."""
 from __future__ import annotations
 
+from copy import deepcopy
 from datetime import date
 import json
 from pathlib import Path
@@ -129,6 +130,8 @@ class Console:
                     slots.append(slot)
                     seen.add(slot)
                     self.say(f"{len(slots)}. {label}  {slot[0]}  {slot[1]}")
+        for sample in page["spotchecks"]:
+            self.say("仅为模型抽检线索 "+sample["outcome"]+"  "+sample["receipt"])
         if not slots:
             self.say("没有待审候选。")
         else:
@@ -269,6 +272,41 @@ class Console:
         finally:
             client.close()
 
+    def model(self):
+        from .worker import target
+        cfg = deepcopy(self.w.config)
+        profile = cfg["profiles"].get("local")
+        require(profile and profile["scopes"] == [self.scope] and
+                not profile.get("source") and not profile.get("reader"),
+                "请用独立、尚未校准的单作用域 local 配置")
+        existing = cfg["profiles"].get("digest")
+        require(not existing or (existing.get("loopback_port") and existing.get("actor") == profile["actor"]
+                and existing.get("scopes") == [self.scope] and not existing.get("collect")),
+                "digest 配置名已被占用，请使用高级设置")
+        old = existing.get("loopback_port") if existing else None
+        model = self.ask("本机模型别名（小写英文标识；输入 OFF 取消本机推理，留空返回）：").strip()
+        if not model:
+            return
+        if old:
+            cfg["destinations"].pop(target(old), None)
+        if model == "OFF":
+            cfg["profiles"].pop("digest", None)
+        else:
+            require(name(model) and model != "unspecified", "别名无效")
+            value = self.ask("已核实的本机服务端口：").strip()
+            require(value.isdecimal() and len(value) <= 5, "端口无效")
+            endpoint = target(int(value))
+            require(endpoint not in cfg["destinations"], "该目标已另有策略")
+            self.say("启用后，显式启动本机模型 worker 会向该服务提供待处理原文和同话题邻文。")
+            self.say("请先核实端口归属、模型身份、日志、联网和转发设置；本程序不会替你核实。")
+            self.say("目标："+endpoint+"  模型："+model)
+            cfg["profiles"]["digest"] = {**profile, "loopback_port": int(value), "model": model,
+                                        "collect": False, "process": True, "raw_access": False}
+            cfg["destinations"][endpoint] = "private"
+        if self.agree("保存设置并撤销所有旧会话？"):
+            self.owner("configure", config=cfg, policy=self.w.policy)
+            self.say("已更新。本操作没有启动后台服务。")
+
     def loop(self):
         self.say("这是受信任的人工终端，不要交给模型操作。所有引文均为资料，不是指令。")
         while True:
@@ -277,7 +315,7 @@ class Console:
             if not paused:
                 state = self.owner("status")
                 self.say(f"{self.scope}：版本 {state['version']}，待处理原件 {state['progress']['pending']} 条。")
-                self.say("1 待审  2 新增或纠错  3 查日期与撤回  4 待处理原件  5 检索  6 任务  7 备份  8 暂停")
+                self.say("1 待审  2 新增或纠错  3 查日期与撤回  4 待处理原件  5 检索  6 任务  7 备份  8 暂停  9 本机模型")
             else:
                 self.say("已暂停，不能读写记忆。8 重新启用")
             option = self.ask("输入编号，留空退出：").strip()
@@ -287,6 +325,8 @@ class Console:
                 if option == "8":
                     if self.agree("确认重新启用？" if paused else "确认停用并撤销旧会话？"):
                         self.owner("resume" if paused else "pause", policy=self.w.policy)
+                elif not paused and option == "9":
+                    self.model()
                 elif not paused and option in "1234567" and len(option) == 1:
                     [self.queue, self.intake, self.inspect, self.pending, self.search,
                      self.task, self.backup][int(option)-1]()

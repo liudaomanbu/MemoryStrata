@@ -35,6 +35,7 @@ class Profile:
     source: str | None = None
     reader: str | None = None
     edition: str = "v1"
+    loopback_port: int | None = None
 
     def __post_init__(self):
         require(all(name(x) for x in (self.actor, self.model, self.environment)) and
@@ -42,6 +43,8 @@ class Profile:
         require(all(type(x) is bool for x in (self.collect, self.process, self.raw_access)), "profile roles")
         require(name(self.edition) and all(v is None or name(v) for v in (self.source, self.reader)),
                 "invalid collection group")
+        require(self.loopback_port is None or (type(self.loopback_port) is int and
+                1024 <= self.loopback_port <= 65535 and self.model != "unspecified"), "invalid model binding")
         for level in (self.clearance, self.model_limit, self.environment_limit, self.automatic):
             rank(level)
 
@@ -258,12 +261,12 @@ class Broker:
             except (OSError, Invalid):
                 return PENDING.copy()
 
-    def collect(self, session, scope, external_id, content, *, targets=None, edition="v1"):
+    def collect(self, session, scope, external_id, content, *, targets=None, edition="v1", context=None):
         """Untrusted collection cannot choose credentials, rank or provenance."""
         with self.lock:
             if not (name(scope) and self._live(session, scope) and session.profile.collect
                     and name(external_id) and name(edition) and text(content) and len(content) <= 65536
-                    and (targets is None or names(targets))):
+                    and (targets is None or names(targets)) and (context is None or name(context))):
                 return DENIED.copy()
             try:
                 level = highest(self.defaults[scope], session.taint, screen(content), screen(targets or []))
@@ -274,6 +277,8 @@ class Broker:
                 uid = "r-" + sha(stable([actor, scope, external_id, edition]))[:52]
                 data = {"origin": actor, "edition": edition, "text": content,
                         "targets": targets or [], "trace": uid}
+                if context is not None:
+                    data["context"] = context
                 if edition == session.profile.edition:
                     for key in ("source", "reader"):
                         group = getattr(session.profile, key)

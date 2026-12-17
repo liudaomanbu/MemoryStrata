@@ -19,6 +19,7 @@ def register(commands):
         ("send", "one scoped JSON request on stdin; no owner actions"),
         ("serve", "scoped JSON Lines session on stdin/stdout"),
         ("mcp", "scoped MCP tools on stdin/stdout"),
+        ("worker", "digest the private queue, structured-only unless a local endpoint is approved"),
         ("admin", "trusted owner only: one JSON action on stdin"),
         ("console", "trusted owner only: interactive review and workspace controls"),
         ("restore", "trusted owner only: restore to a new paused workspace"),
@@ -31,7 +32,15 @@ def register(commands):
             p.add_argument("--admitted", action="store_true", help="restricted environment independently verified")
             continue
         p.add_argument("--scope", default="project")
-        if verb in ("send", "serve", "mcp"):
+        if verb == "worker":
+            p.add_argument("--once", action="store_true")
+            p.add_argument("--interval", type=int, default=10)
+            p.add_argument("--batch", type=int, default=5)
+            p.add_argument("--budget", type=int, help="maximum attempts; required for a continuous model run")
+            p.add_argument("--timeout", type=int, default=60)
+            p.add_argument("--sample", type=int, default=0, help="extra checks per idle round")
+            p.add_argument("--local-port", type=int, help="previously approved loopback model port")
+        if verb in ("send", "serve", "mcp", "worker"):
             p.add_argument("--profile", default="local")
         if verb in ("admin", "send"):
             p.add_argument("--from", dest="input", type=Path, help="explicit JSON request file instead of stdin")
@@ -65,6 +74,9 @@ def run(args):
         if args.verb == "admin":
             return operate(w, args.scope, request(args.input, 48*1024*1024))
         c = Client(w, args.scope, args.profile)
+        if args.verb == "worker":
+            from .worker import run as run_worker
+            return run_worker(c, args)
         if args.verb == "send":
             try:
                 require(c.session.profile.limit != "sensitive", "sensitive requests need a stateful broker")
