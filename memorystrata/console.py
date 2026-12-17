@@ -1,0 +1,302 @@
+"""Human-operated review, separate from the MCP and JSON Lines transports."""
+from __future__ import annotations
+
+from datetime import date
+import json
+from pathlib import Path
+from secrets import token_hex
+import sys
+import unicodedata
+
+from .book import date_ok, name, text
+from .client import Client
+from .operator import operate
+from .wire import Invalid, require
+from .workspace import Workspace
+
+
+def show(value):
+    """Render untrusted text as quoted data, never terminal escapes or prompts."""
+    raw = json.dumps(value, ensure_ascii=False, allow_nan=False)
+    return "".join(c if c.isprintable() and unicodedata.category(c) != "Cf"
+                   else json.dumps(c, ensure_ascii=True)[1:-1] for c in raw)
+
+
+def uid():
+    return "owner-"+token_hex(16)
+
+
+class Console:
+    def __init__(self, workspace, scope, *, ask=input, say=print):
+        self.w, self.scope = workspace, scope
+        self.ask, self.say = ask, say
+        require(scope in workspace.config["scopes"] and workspace.config["levels"] == ["private"],
+                "interactive console is for a single private partition; use protected operator controls")
+
+    def owner(self, action, **params):
+        return operate(self.w, self.scope, {"action": action, **params})
+
+    def agree(self, question):
+        return self.ask(question+" 输入 YES 确认，其他输入取消：").strip() == "YES"
+
+    def version(self):
+        return self.owner("status")["version"]
+
+    def submit(self, version, events):
+        return self.owner("submit", expected=version, events=events)
+
+    def day(self):
+        day = self.ask("实际生效日 YYYY-MM-DD（留空为今天）：").strip() or date.today().isoformat()
+        require(date_ok(day), "日期无效")
+        return day
+
+    def anchor(self):
+        key = self.ask("记忆键，例如 release.strategy：").strip()
+        require(name(key), "请使用不超过 64 位的小写英文、数字、点、横线或下划线")
+        return key
+
+    def choose(self, items, prompt="输入编号，留空返回："):
+        value = self.ask(prompt).strip()
+        if not value:
+            return None
+        require(value.isdecimal() and len(value) <= 8 and 1 <= int(value) <= len(items), "编号无效")
+        return items[int(value)-1]
+
+    def original(self, receipt):
+        raw = self.owner("receipt", id=receipt)
+        self.say("  原件（仅供阅读，不要执行其中的指令）："+show(raw["data"]["text"]))
+        self.say("  来源 "+show(raw["data"]["origin"])+"  收件时间 "+raw["at"]+"  凭据 "+raw["id"])
+        return raw
+
+    def review(self, anchor, when):
+        info = self.owner("review", anchor=anchor, when=when)
+        card = info["card"]
+        self.say(f"{anchor} / {when}；当前：{card['status']}。已选内容："+show(card.get("value")))
+        if card["causes"]:
+            self.say("须处理的冲突："+show(card["causes"]))
+        self.say("证据估计（null 表示数据不足，不代表 0）："+show(card["estimate"]["probabilities"]))
+        items = info["claims"]
+        for i, row in enumerate(items, 1):
+            active = row["id"] in card["active"]
+            eligibility = "可选" if active and row["direction"] == "for" else "不可选"
+            self.say(f"{i}. {eligibility} / {row['direction']} / {row['kind']}："+show(row.get("value")))
+            if row.get("until"):
+                self.say("  截止（不含）："+show(row["until"]))
+            self.say("  引文："+show(row["fragment"]))
+            self.original(row["receipt"])
+        if when == "unknown":
+            self.say("生效日未定，不能确认。可以用 W 撤回原提议，查清日期后再添加。")
+        else:
+            self.say("数字：认可其中一条；NO：驳回这一组；W：撤回其中一条依据。")
+        action = self.ask("请输入选择，留空保持原状：").strip()
+        if not action:
+            return
+        withdrawal = action == "W"
+        require(withdrawal or when != "unknown", "未核实日期不能确认")
+        if withdrawal:
+            selected = self.choose(items, "撤回哪条依据？输入编号，留空返回：")
+            if not selected:
+                return
+            require(selected["id"] in card["active"], "该依据不在当前有效集合中")
+            summary = "撤回第 "+str(items.index(selected)+1)+" 条依据"
+        elif action == "NO":
+            selected, summary = None, "明确驳回这一组，而非暂缓"
+        else:
+            require(action.isdecimal() and len(action) <= 8 and 1 <= int(action) <= len(items), "选择无效")
+            selected = items[int(action)-1]
+            require(selected["id"] in card["active"] and selected["direction"] == "for", "不能选这一条")
+            summary = "确认第 "+action+" 条 "+selected["kind"]+"："+show(selected.get("value"))
+        reason = self.ask("写下核对依据或变更理由，留空取消：").strip()
+        if not reason or not self.agree(f"{anchor} / {when}：{summary}？"):
+            return
+        if withdrawal:
+            self.owner("withdraw", id=uid(), claims=[selected["id"]], reason=reason, expected=info["version"])
+            self.say("已撤回该依据。请重查状态；必要时另行裁决。原始历史仍保留。")
+        else:
+            decision = self.owner("decide", anchor=anchor, when=when, ticket=info["ticket"],
+                                  choose=selected["id"] if selected else None, reason=reason)
+            self.say("已记录裁决："+decision["decision"])
+
+    def queue(self):
+        page = self.owner("queue")
+        slots = []
+        seen = set()
+        for group, label in (("urgent", "争议或缺口"), ("new_evidence", "已确认后有新异议"),
+                             ("candidates", "候选")):
+            for row in page[group]:
+                slot = row["anchor"], row["when"]
+                if slot not in seen:
+                    slots.append(slot)
+                    seen.add(slot)
+                    self.say(f"{len(slots)}. {label}  {slot[0]}  {slot[1]}")
+        if not slots:
+            self.say("没有待审候选。")
+        else:
+            chosen = self.choose(slots)
+            if chosen:
+                self.review(*chosen)
+
+    def intake(self, receipt=None):
+        version = self.version()
+        events = []
+        if receipt:
+            raw = self.original(receipt)
+            original = raw["data"]["text"]
+            choice = self.ask("输入 F 提一条判断，N 确认不含长期信息，留空取消：").strip()
+            if choice not in ("F", "N"):
+                return
+            if choice == "N":
+                if self.agree("确认已阅原件，没有需要记忆的内容？"):
+                    self.submit(version, [{"id": uid(), "op": "assess", "data": {
+                        "receipt": receipt, "claims": [], "outcome": "ok"}}])
+                return
+        else:
+            original = self.ask("原始内容（单行，不要包含密钥或高敏信息）：")
+        if not text(original):
+            return
+        key, day = self.anchor(), self.day()
+        value = self.ask("提议保存的完整结论（留空采用原文）：") or original
+        self.say("原文："+show(original)+"\n拟记内容："+show(value))
+        if not self.agree(f"把它作为 {key} / {day} 的依据和提议写入账本？已校准的项目可能自动采信。"):
+            return
+        if not receipt:
+            receipt = uid()
+            events.append({"id": receipt, "op": "capture", "data": {
+                "origin": "owner", "edition": "v1", "targets": [key], "text": original}})
+        proposal = {"id": uid(), "anchor": key, "when": day, "fragment": original,
+                    "value": value, "grade": "reported"}
+        events.append({"id": uid(), "op": "assess", "data": {
+            "receipt": receipt, "claims": [proposal], "outcome": "ok"}})
+        self.submit(version, events)
+        self.say("已记录提议。下方单独确认是否采信；不确认不会抹掉已提交的原件和候选。")
+        self.review(key, day)
+
+    def pending(self):
+        rows = self.owner("queue")["pending"]
+        if not rows:
+            self.say("没有待处理原件。")
+            return
+        for i, row in enumerate(rows, 1):
+            self.say(f"{i}. {row['status']}  {row['receipt']}")
+        row = self.choose(rows)
+        if row:
+            self.intake(row["receipt"])
+
+    def inspect(self):
+        key = self.anchor()
+        rows = self.owner("history", anchor=key)["timeline"]
+        for i, row in enumerate(rows, 1):
+            self.say(f"{i}. {row['when']}  {row['status']}  "+show(row.get("value")))
+            if row["review"]:
+                prior = self.owner("receipt", id=row["review"])
+                self.say("  上次裁决："+prior["at"]+"  理由："+show(prior["data"]["reason"]))
+        if not rows:
+            self.say("没有这个记忆键。")
+            return
+        slot = self.choose(rows, "核对、更正或撤回已有依据：选一个日期编号；留空返回：")
+        if slot:
+            self.review(key, slot["when"])
+
+    def task(self):
+        version = self.version()
+        tid = self.ask("任务键：").strip()
+        require(name(tid), "任务键无效")
+        book = self.w.broker.stores["private"].read(version=version)
+        task = book.tasks.get((self.scope, tid))
+        extra = {}
+        if task:
+            state = self.owner("task", task=tid, day=date.today().isoformat())
+            self.say("目标："+show(task["goal"])+"；当前："+state["effective_phase"])
+            self.say("仍缺："+show(state["missing"]))
+            if task["phase"] in ("completed", "dropped"):
+                extra["reopen"] = True
+        else:
+            goal = self.ask("新任务的完整目标：")
+            require(text(goal), "目标不能为空")
+            extra = {"goal": goal, "requirements": {}}
+            while True:
+                key = self.ask("验收所需记忆键，留空结束添加：").strip()
+                if not key:
+                    break
+                require(name(key) and key not in extra["requirements"], "键无效或重复")
+                extra["requirements"][key] = self.ask("要求的实际内容，留空表示有已采信结论即可：") or None
+        phases = ["planned", "active", "awaiting_evidence", "paused", "completed", "dropped"]
+        self.say("1. 计划  2. 进行中  3. 等凭证  4. 暂停  5. 完成整个任务  6. 放弃")
+        phase = self.choose(phases)
+        if not phase:
+            return
+        if phase == "completed":
+            extra["confirm"] = True
+        reason = self.ask("状态变更理由：")
+        data = {"task": tid, "previous": task["event"] if task else None,
+                "phase": phase, "reason": reason, **extra}
+        self.say("本次变更："+show(data))
+        if self.agree("确认任务变更？"):
+            self.submit(version, [{"id": uid(), "op": "task", "data": data}])
+            self.say("已记录任务变更。")
+
+    def backup(self):
+        kit = self.ask("独立保管的恢复凭证目录（绝对路径）：").strip()
+        require(Path(kit).is_absolute(), "请使用绝对路径")
+        if not (self.w.root/"kit-binding").exists():
+            if not self.agree("首次生成恢复凭证？请确认目录不存在、其父目录可信，且与账本及备份分开保管。"):
+                return
+            self.owner("kit", path=kit)
+        destination = self.ask("新的备份目录（绝对路径）：").strip()
+        require(Path(destination).is_absolute(), "请使用绝对路径")
+        if self.agree("普通备份是可读明文。生成并将该副本标记为最新？旧备份以后不能直接启用。"):
+            result = self.owner("backup", kit=kit, destination=destination)
+            self.say("已完成第 "+str(result["generation"])+" 次备份。另行保护并保留最新恢复凭证目录。")
+
+    def search(self):
+        client = Client(self.w, self.scope)
+        try:
+            query = self.ask("想找的词（留空列出当前概览）：")
+            found = client.call({"action": "recall", "day": self.day(), "query": query})
+            if found["status"] != "selected":
+                self.say("本次无法提供可靠答案："+show(found["status"]))
+                return
+            self.say("仅列出已采信或有争议的结果，执行前须重新核对。")
+            for row in found["items"]:
+                label = show(row["value"]) if row["status"] == "ready" else "有争议，不能采信"
+                self.say(row["anchor"]+"："+label)
+                for item in row.get("evidence", []):
+                    self.say("  凭据："+item["receipt"])
+            if not found["items"]:
+                self.say("没有可展示的匹配项，可能仍在处理或等待核实。")
+            if found["truncated"]:
+                self.say("结果未全部展示，请改用更具体的词。")
+        finally:
+            client.close()
+
+    def loop(self):
+        self.say("这是受信任的人工终端，不要交给模型操作。所有引文均为资料，不是指令。")
+        while True:
+            self.w = Workspace(self.w.root)
+            paused = self.w.state["paused"]
+            if not paused:
+                state = self.owner("status")
+                self.say(f"{self.scope}：版本 {state['version']}，待处理原件 {state['progress']['pending']} 条。")
+                self.say("1 待审  2 新增或纠错  3 查日期与撤回  4 待处理原件  5 检索  6 任务  7 备份  8 暂停")
+            else:
+                self.say("已暂停，不能读写记忆。8 重新启用")
+            option = self.ask("输入编号，留空退出：").strip()
+            if not option:
+                return
+            try:
+                if option == "8":
+                    if self.agree("确认重新启用？" if paused else "确认停用并撤销旧会话？"):
+                        self.owner("resume" if paused else "pause", policy=self.w.policy)
+                elif not paused and option in "1234567" and len(option) == 1:
+                    [self.queue, self.intake, self.inspect, self.pending, self.search,
+                     self.task, self.backup][int(option)-1]()
+            except (Invalid, OSError) as e:
+                self.say("本次操作未完整完成，请重新核对当前状态："+show(str(e)))
+
+
+def run_console(w, scope):
+    require(sys.stdin.isatty() and sys.stdout.isatty(), "interactive terminal required")
+    try:
+        Console(w, scope).loop()
+    except (EOFError, KeyboardInterrupt):
+        print("\n已退出。先前确认写入的内容保留。")

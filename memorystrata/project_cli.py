@@ -20,6 +20,7 @@ def register(commands):
         ("serve", "scoped JSON Lines session on stdin/stdout"),
         ("mcp", "scoped MCP tools on stdin/stdout"),
         ("admin", "trusted owner only: one JSON action on stdin"),
+        ("console", "trusted owner only: interactive review and workspace controls"),
         ("restore", "trusted owner only: restore to a new paused workspace"),
     ):
         p = actions.add_parser(verb, help=description)
@@ -58,6 +59,9 @@ def run(args):
             return {"status": "initialized", "policy": w.policy,
                     "authority": "markdown-git", "scopes": sorted(w.config["scopes"])}
         w = Workspace(args.home)
+        if args.verb == "console":
+            from .console import run_console
+            return run_console(w, args.scope)
         if args.verb == "admin":
             return operate(w, args.scope, request(args.input, 48*1024*1024))
         c = Client(w, args.scope, args.profile)

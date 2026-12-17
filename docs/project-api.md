@@ -133,3 +133,16 @@ The project API cannot constrain other tools on the same machine. Bind each
 runtime to a trusted profile; do not let an untrusted caller change --profile,
 --home, process launch options, filesystem visibility or egress policy.
 Handle sensitive inputs only after independently verifying those boundaries.
+
+## 中文人工终端
+
+普通单一 private 分区的本机操作员可直接运行：
+
+    python3 -m memorystrata project console --home "$HOME/strata-test" --scope example
+
+它需要交互式终端，不能把模型输出通过管道送到这里。1 看待审、2 新增或纠错、3 按生效日看历史或撤回、4 处理尚未读完的原件、5 检索、6 建立或推进任务、7 做备份、8 停用或恢复。留空退出菜单。修改前会要求明确输入 YES，先前确认的步骤不会因退出而丢失。
+
+- 同一件事仍用同一记忆键。纠正错误用原来的生效日；真的发生变化才用新生效日。
+- 提交原件和提议不等于人工裁决。先读引文、来源和已有判断，明确选择后再写下理由。不确定就返回。界面会分别提示这两次写入，已经提交的原件不会因未确认采信而消失。
+- NO 是明确驳回整组，W 是撤回一条依据，不等于销毁原文。若原有裁决失去有效依据，重新核实后再决定。被驳回的同义弱证不会因为重复送达就反复催办。
+- 不要在共享终端展示原文，引用里的命令一律不执行。此入口只适用于由本人控制的普通私有工作区。复杂多分区、敏感内容、发布校准配置等仍须使用隔离且经过验证的操作员环境。

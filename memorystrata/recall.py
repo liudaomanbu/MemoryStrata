@@ -198,7 +198,7 @@ def review_queue(book, scope, *, quota=0, focus=None, ranking=None, alternate=No
     ranking = ranking or {}
     for key in sorted(book.cards):
         c = book.effective(key)
-        if key[0] != scope or c["status"] not in ("disputed", "pending", "candidate"):
+        if key[0] != scope or not book.needs_review(key):
             continue
         item = {"anchor": key[1], "when": key[2], "status": c["status"], "version": book.version,
                 "reviewed": sorted(x["id"] for x in book.by_key[key]), "causes": c["causes"],
