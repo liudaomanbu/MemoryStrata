@@ -23,6 +23,8 @@ def parser():
     p = argparse.ArgumentParser(prog="memorystrata", description=__doc__)
     p.add_argument("--version", action="version", version=__version__)
     cmds = p.add_subparsers(dest="command", required=True)
+    from . import project_cli
+    project_cli.register(cmds)
     cmds.add_parser("doctor", help="show runtime prerequisites and SQLite version")
     d = cmds.add_parser("demo", help="run the synthetic acceptance scenario")
     d.add_argument("--out", type=Path, help="keep databases in a new directory")
@@ -107,6 +109,9 @@ def write_file(path, data):
 
 def _run(args):
     cmd = args.command
+    if cmd == "project":
+        from . import project_cli
+        return project_cli.run(args)
     if cmd == "doctor":
         try:
             import sqlite3
@@ -207,6 +212,8 @@ def main(argv=None):
             if sqlite is not None and isinstance(error, sqlite.Error):
                 raise Invalid("invalid or inaccessible legacy SQLite ledger") from error
             raise
+        if result is None:
+            return 0
         sys.stdout.buffer.write(encode(result) + b"\n")
         return 0
     except (Invalid, OSError, ImportError) as exc:

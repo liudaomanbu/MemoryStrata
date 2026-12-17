@@ -1,8 +1,19 @@
 # MemoryStrata
 
-本地运行的可回溯记忆账本。首个预览把证据、判断和人工裁决分开，并能回答两个不同的问题：**某天实际是什么状态**，以及**当时已经知道什么**。
+本地项目记忆系统。把原文、候选判断、正式结论与人工裁决分开；既能查某天的实际状态，也能按当时已知的信息回看。可以由外部项目读写独立的记忆账本，不需要让它修改业务仓库。
 
-目前只适合合成材料或一次性测试库。它不读聊天记录、不调用模型、不上传任何内容；还没有生产权限隔离，**不要放真实记忆或凭据**。
+## 接入项目
+
+需要 **Python 3.11+ 和 Git 2.28+**。以下命令在代码仓库目录执行，Windows 把 `python3` 换成 `py -3`，并把路径换为自己的绝对路径。项目账号不要获得账本底层直读、管理或变更策略的权限。
+
+```sh
+python3 -m memorystrata project init --home "$HOME/strata-example" --scope example
+python3 -m memorystrata project serve --home "$HOME/strata-example" --scope example
+```
+
+普通客户端使用 `project serve`（逐行 JSON）、`project send`（单条）或 `project mcp`（标准输入输出工具）。另开受信终端使用 `project admin` 审阅候选、纠偏和管理。见[真实调用、人工确认与恢复](docs/project-api.md)。新库不会凭空给概率或阈值；未校准时先留候选，明确复核后能正式写入。
+
+**试用边界**：普通桌面只用已获准的低风险资料。没有自动读取聊天历史、默认模型服务或网络发送。同一账号如果可以直接读底层文件，应用内权限不能替代系统隔离。不要输入真实密钥；高密工作另需独立验证宿主隔离、权限、外发和恢复条件。见[访问边界](docs/access.md)、[备份与恢复](docs/recovery.md)。
 
 ## 默认账本：Markdown + Git
 

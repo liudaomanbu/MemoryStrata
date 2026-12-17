@@ -1,0 +1,135 @@
+# Project API (local trial)
+
+This is a real read/write memory interface. The host's business repository is
+not the memory repository. Inputs are only those the caller explicitly sends;
+the program does not scrape history, edit the upstream project, choose models
+or contact a provider. Do not give an agent the operator interface or a shell
+with direct access to owner files. Use lower-risk data on ordinary desktops.
+
+## Routing
+
+Use Python 3.11+ and Git 2.28+. Substitute `py -3` on Windows. Use absolute
+paths inside external clients. `python3 -m memorystrata` from the source root
+and `python3 /absolute/path/memorystrata.pyz` use the same commands.
+
+```sh
+python3 -m memorystrata project init --home "$HOME/strata-test" --scope example
+python3 -m memorystrata project serve --home "$HOME/strata-test" --scope example
+```
+
+`serve` takes one UTF-8 JSON object per line and writes one response per line.
+`send` reads one JSON object from stdin or `--from request.json`; use it only
+for an independent low-risk request because it starts a fresh session.
+`mcp` implements the stdio tool subset of the
+[MCP transport](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports),
+[lifecycle](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle)
+and [tools](https://modelcontextprotocol.io/specification/2025-11-25/server/tools)
+protocol. No HTTP server. Example generic client block (adapt to your host):
+
+```json
+{
+  "mcpServers": {
+    "memory": {
+      "command": "/absolute/path/to/python3",
+      "args": ["/absolute/path/memorystrata.pyz", "project", "mcp",
+               "--home", "/absolute/private/vault", "--scope", "example"]
+    }
+  }
+}
+```
+
+Client tools prefix each action below with `memory_`. Send just arguments
+to MCP; for JSON Lines include the action key as shown below. Supply stable
+identifiers: a lowercase letter or digit followed by up to 63 lowercase
+letters, digits, dots, underscores or dashes. Do not use free text as IDs.
+
+```jsonl
+{"action":"start","day":"2031-06-02","required":[],"lines":8,"budget":4096}
+{"action":"suggest","id":"msg-1","anchor":"release.strategy","text":"Use blue from June 1.","value":"blue","day":"2031-06-01"}
+{"action":"read","anchor":"release.strategy","day":"2031-06-02"}
+{"action":"recall","query":"blue","day":"2031-06-02"}
+{"action":"reflect","anchors":["release.strategy"],"day":"2031-06-02"}
+```
+
+A suggestion durably captures its text, then independently proposes a
+state. A checked group/policy may qualify it. Otherwise it is a candidate,
+not a fact. A missing prior or threshold does not invent a default score.
+A successful suggestion returns receipt and claim IDs. Identical retries
+use the same external ID and give the same IDs. A changed request needs a
+new ID. A ready answer has a pin: use `{"action":"check","pin":"…","day":"2031-06-02"}`
+in that same session before use. A changed generation, date, policy or
+authorization invalidates the pin. Re-read instead of guessing. A historical
+read with `known_at` (UTC) is not a current pin.
+
+For input not yet understood, separate collection and processing:
+
+```jsonl
+{"action":"capture","id":"msg-2","text":"Would a green rollout help?"}
+{"action":"pending","level":"private","limit":5}
+{"action":"assess","id":"read-2","level":"private","receipt":"REPLACE","outcome":"ok","claims":[]}
+```
+
+The last example records **no enduring fact** after inspection. Do not use it
+when unsure. Use degraded/rejected with a reason, retry condition and empty
+claims. To propose a grounded state, supply e.g.
+`{"id":"claim-1","anchor":"feature.mode","fragment":"Use blue","value":"blue","grade":"reported","when":"2031-06-01"}`
+inside claims. The fragment must actually occur in this receipt. Supported
+kinds: state, stop (no value), event and pattern. A day of unknown cannot
+automatically become effective. Direction is for or against. Do not send
+a score, authority, correction, policy or approval. A trusted host can call
+`process_once(client, level, extractor, limit=...)` from its own worker.
+The callback receives a scoped, explicitly untrusted input and returns only
+an assessment proposal. Failed calls stay queued. No built-in network or
+shell execution, and no background process is installed by default.
+
+The other actions are skill (name), tasks (level, day, optional task), source
+(level and receipt, only with explicit raw-text rights), and handoff (level,
+task, optional content and previous version). See [workspace](workspace.md).
+
+## Separate human/operator terminal
+
+Use `project admin --home PATH --scope example` with **one** JSON request
+from stdin or `--from PATH`. Do not forward a model-generated administration
+request blindly. The operator chooses IDs and association semantics.
+
+```jsonl
+{"action":"status"}
+{"action":"queue"}
+{"action":"review","anchor":"release.strategy","when":"2031-06-01"}
+{"action":"decide","anchor":"release.strategy","when":"2031-06-01","choose":"REPLACE_WITH_CLAIM_ID","ticket":"REPLACE_WITH_REVIEW_TICKET","reason":"Verified against the source"}
+{"action":"history","anchor":"release.strategy"}
+```
+
+Review shows the actual claims and their evidence coverage. Choose the
+claim ID after inspecting the original (receipt action with its id), or
+choose JSON null to reject the whole reviewed set. A stale ticket cannot
+approve a changed record. To correct, submit a new claim against the same
+key/day and review all evidence again. For a real subsequent change use the
+new effective day. To retract only one input use
+`{"action":"withdraw","id":"withdraw-1","claims":["claim-1"],"reason":"misread","expected":7}`
+with the current status version, then re-review if a human decision has lost
+its support. Both prior judgments and their effective timing remain auditable.
+
+Other owner controls:
+
+- config; configure with the complete reviewed config and current policy;
+  pause or resume with current policy. Never directly edit current.json.
+- submit with expected version and events, each {id,op,data}; server adds
+  publication time and scope. See [journal](journal.md) for source, decision,
+  audit and policy event shapes, and [workspace](workspace.md) for task states.
+  Use one input per online step. The owner must not promote unverified input
+  to authority just to obtain an answer. calibration with anchor returns
+  measured coverage for an explicitly published configuration.
+- index with profile and day builds a new disposable SQLite cache. Remove
+  the matching protected cache to rebuild; the ledger never depends on it.
+- kit with path; backup with kit and destination; then
+  `project restore --home NEW --archive ARCHIVE --kit KIT`. A verified restore
+  is intentionally paused. Review [recovery](recovery.md) before switching.
+- quarantine-plan with kit, scopes and target; quarantine additionally
+  requires the exact approval. This excludes **entire scopes** and retires
+  the original kit. It is not ordinary withdrawal.
+
+The project API cannot constrain other tools on the same machine. Bind each
+runtime to a trusted profile; do not let an untrusted caller change --profile,
+--home, process launch options, filesystem visibility or egress policy.
+Handle sensitive inputs only after independently verifying those boundaries.

@@ -1,0 +1,140 @@
+"""Trusted administrative entry point, separate from all session tools."""
+from __future__ import annotations
+
+from .book import exact, name, text
+from .journal import stable
+from .recall import Lexicon, Navigator, review_queue
+from .recovery import Kit
+from .security import utc
+from .tasks import status
+from .wire import Reuse, require, sha
+from .workspace import Workspace
+
+
+def _draft(w, book, level, scope, anchor, when):
+    key = scope, anchor, when
+    require(key in book.by_key, "no such review slot")
+    body = {"level": level, "scope": scope, "anchor": anchor, "when": when,
+            "version": book.version, "policy": w.policy, "card": book.cards[key],
+            "claims": [{k: v for k, v in c.items() if k != "key"}
+                       for c in sorted(book.by_key[key], key=lambda x: x["id"])]}
+    return {**body, "ticket": sha(stable(body))}
+
+
+def _stamp(book, scope, uid, op, data):
+    old = book.events.get(uid)
+    event = {"scope": scope, "id": uid, "op": op, "at": old["at"] if old else utc(), "data": data}
+    if old and stable(event) != stable(old):
+        raise Reuse("owner request changed on retry")
+    return event
+
+
+def operate(w: Workspace, scope, request):
+    """Operator only. Never pass an arbitrary client payload to this function."""
+    require(type(request) is dict and name(request.get("action")), "administrative action required")
+    op = request["action"]
+    data = {k: v for k, v in request.items() if k != "action"}
+    if op == "config":
+        exact(data, "")
+        return {"policy": w.policy, "paused": w.state["paused"], "config": w.config}
+    if op in ("configure", "pause", "resume"):
+        exact(data, "policy config" if op == "configure" else "policy")
+        require(data["policy"] == w.policy, "wrong policy version")
+        new = w.change(cfg=data["config"]) if op == "configure" else w.change(paused=op == "pause")
+        return {"policy": new.policy, "paused": new.state["paused"]}
+    if op == "kit":
+        exact(data, "path")
+        Kit.create(data["path"], w)
+        return {"status": "created"}
+    if op == "backup":
+        exact(data, "kit destination")
+        return Kit(data["kit"]).backup(w, data["destination"])
+    if op in ("quarantine-plan", "quarantine"):
+        exact(data, "kit scopes target"+(" approve" if op == "quarantine" else ""))
+        kit = Kit(data["kit"])
+        if op == "quarantine-plan":
+            return kit.plan(w, data["scopes"], data["target"])
+        return kit.isolate(w, data["scopes"], data["target"], data["approve"])
+    require(w.active() and scope in w.config["scopes"], "inactive workspace or scope")
+    level = data.pop("level", w.config["scopes"][scope])
+    require(level in w.paths, "unknown partition")
+    store = w.broker.stores[level]
+    b = store.read()
+    if op == "status":
+        exact(data, "")
+        return {"scope": scope, "level": level, "version": b.version, "policy": w.policy,
+                "policy_version": "project-v1", "authority": "markdown-git",
+                "progress": b.progress(), "tasks": sum(k[0] == scope for k in b.tasks)}
+    if op == "submit":
+        exact(data, "events expected")
+        require(type(data["events"]) is list and data["events"], "event list required")
+        events = []
+        for item in data["events"]:
+            exact(item, "id op data")
+            events.append(_stamp(b, scope, item["id"], item["op"], item["data"]))
+        return {"receipts": w.owner(level, events, expected=data["expected"])}
+    if op == "receipt":
+        exact(data, "id")
+        require(data["id"] in b.events and b.events[data["id"]]["scope"] == scope, "unknown source")
+        return b.events[data["id"]]
+    if op == "queue":
+        exact(data, "", "focus quota ignored ranking alternate")
+        cards = review_queue(b, scope, **data)
+        cards["pending"] = [{"receipt": uid, **info} for uid, info in b.queue.items()
+                            if b.events[uid]["scope"] == scope]
+        cards["candidates"] = [{"anchor": k[1], "when": k[2]} for k, c in b.cards.items()
+                               if k[0] == scope and c["status"] == "candidate"]
+        return cards
+    if op == "review":
+        exact(data, "anchor when")
+        return _draft(w, b, level, scope, **data)
+    if op == "decide":
+        exact(data, "anchor when ticket choose reason")
+        require(text(data["ticket"]) and text(data["reason"]), "confirmation required")
+        uid = "d-" + sha(stable([w.identity, level, scope, data["ticket"]]))[:52]
+        if uid in b.events:
+            used = b.events[uid]
+            require(used["op"] == "review" and all(
+                used["data"][k] == data[k] for k in ("anchor", "when", "choose", "reason")),
+                "ticket already used for another decision")
+            return {"status": "already_recorded", "decision": uid}
+        draft = _draft(w, b, level, scope, data["anchor"], data["when"])
+        require(data["ticket"] == draft["ticket"], "stale review ticket")
+        spec = {**{k: data[k] for k in ("anchor", "when", "choose", "reason")},
+                "actor": "owner", "reviewed": [c["id"] for c in draft["claims"]]}
+        event = _stamp(b, scope, uid, "review", spec)
+        w.owner(level, [event], expected=b.version)
+        return {"status": "recorded", "decision": uid}
+    if op == "withdraw":
+        exact(data, "id claims reason expected")
+        event = _stamp(b, scope, data["id"], "withdraw", {
+            "actor": "owner", "reason": data["reason"], "claims": data["claims"]})
+        return {"receipt": w.owner(level, [event], expected=data["expected"])[0]}
+    if op == "calibration":
+        exact(data, "anchor")
+        field = scope, data["anchor"]
+        require(field in b.models, "not calibrated")
+        return {"parameters": b.parameters[field], **b.models[field].report()}
+    if op == "history":
+        exact(data, "anchor", "version known_at")
+        cut = store.read(version=data.get("version"), known_at=data.get("known_at"))
+        key = scope, data["anchor"]
+        return {"version": cut.version, "timeline": [c for k, c in sorted(cut.cards.items()) if k[:2] == key],
+                "transitions": [t for t in cut.transitions if tuple(t["key"][:2]) == key]}
+    if op == "task":
+        exact(data, "task day")
+        return status(b, scope, data["task"], data["day"])
+    if op == "index":
+        exact(data, "profile day")
+        require(level != "sensitive", "restricted disk index not enabled")
+        session = w.issue(data["profile"])
+        try:
+            require(not (session.profile.automatic == "sensitive" and "sensitive" in w.paths),
+                    "do not build high-level disk indexes")
+            index = Lexicon(w.root/"cache"/(sha(stable([w.policy, data["profile"], scope]))+".sqlite"))
+            answer = Navigator(w.broker).recall(session, scope, data["day"], index=index, build=True)
+            require(answer["status"] == "selected" and index.path.is_file(), "new index unavailable")
+            return {"status": "built", "disposable": True}
+        finally:
+            w.broker.revoke(session)
+    raise ValueError("unsupported owner action")

@@ -32,11 +32,16 @@ class Profile:
     collect: bool = False
     process: bool = False
     raw_access: bool = False
+    source: str | None = None
+    reader: str | None = None
+    edition: str = "v1"
 
     def __post_init__(self):
         require(all(name(x) for x in (self.actor, self.model, self.environment)) and
                 type(self.scopes) is tuple and names(list(self.scopes)), "profile identity")
         require(all(type(x) is bool for x in (self.collect, self.process, self.raw_access)), "profile roles")
+        require(name(self.edition) and all(v is None or name(v) for v in (self.source, self.reader)),
+                "invalid collection group")
         for level in (self.clearance, self.model_limit, self.environment_limit, self.automatic):
             rank(level)
 
@@ -269,6 +274,11 @@ class Broker:
                 uid = "r-" + sha(stable([actor, scope, external_id, edition]))[:52]
                 data = {"origin": actor, "edition": edition, "text": content,
                         "targets": targets or [], "trace": uid}
+                if edition == session.profile.edition:
+                    for key in ("source", "reader"):
+                        group = getattr(session.profile, key)
+                        if group is not None:
+                            data[key] = group
                 return self._commit(session, scope, level, uid, "capture", data)
             except (Invalid, OSError, ValueError):
                 return DENIED.copy()
@@ -296,7 +306,10 @@ class Broker:
         require(not any(uid in other.events for k, other in books.items() if k != level),
                 "cannot replay between partitions")
         if op == "assess":
-            require(not b.raw.get(data.get("receipt"), {}).get("authority"), "checked input needs owner assessment")
+            raw = b.raw.get(data.get("receipt"))
+            require(raw and not raw.get("authority") and
+                    (session.profile.raw_access or session.profile.actor == raw["origin"]),
+                    "checked or unrelated input needs owner assessment")
         at = b.events.get(uid, {}).get("at", utc())
         event = {"id": uid, "op": op, "scope": scope, "at": at, "data": data}
         require(rank(screen(event)) <= rank(level), "invalid classification")
