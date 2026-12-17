@@ -34,7 +34,7 @@ def parser():
     migrate.add_argument("--repo", type=Path, required=True, help="new Markdown/Git target")
     new = cmds.add_parser("init", help="create a new ledger")
     _destination(new)
-    new.add_argument("--level", choices=["private","sensitive"], default="private")
+    new.add_argument("--level", choices=["public","private","sensitive"], default="private")
     for name in ("apply", "query", "evidence", "status", "scan", "export", "restore"):
         sub = cmds.add_parser(name)
         _destination(sub)
