@@ -101,6 +101,48 @@ class Startup(unittest.TestCase):
         self.assertEqual(self.start()["items"][0]["value"], "protected-text")
         self.assertEqual(high.session.taint, "sensitive")
 
+    def test_only_disclosed_material_counts_in_a_direct_lookup(self):
+        cfg = default_config("unit")
+        cfg["levels"].append("sensitive")
+        cfg["admitted"] = True
+        cfg["profiles"]["high"] = {**cfg["profiles"]["local"], "clearance": "sensitive",
+                                   "model_limit": "sensitive", "environment_limit": "sensitive",
+                                   "automatic": "sensitive"}
+        cfg["skills"] = [{"name": key, "scope": "unit", "level": level, "trigger": "test",
+                          "body": key, "kind": "procedure", "satisfied_by": []}
+                         for level, key in [("sensitive", "upper"), ("private", "ordinary")]]
+        w = Workspace.create(self.root/"mixed", cfg)
+        w.owner("private", record("a", "publicly reviewed", DAY, anchor="name"), expected=0)
+        w.owner("sensitive", record("b", "other", DAY, anchor="unused"), expected=0)
+        high = Client(w, "unit", "high")
+        args = {"action": "reflect", "day": DAY, "anchors": ["name"]}
+        self.assertEqual(high.call({**args, "budget": 2}), {"status": "budget_exceeded"})
+        self.assertEqual(high.session.taint, "public")
+        view = high.call(args)
+        self.assertEqual([i["anchor"] for i in view["citations"]], ["name"])
+        self.assertEqual(high.session.taint, "private")
+        user = Client(w, "unit", "high")
+        self.assertEqual(user.call({"action": "skill", "name": "ordinary"})["body"], "ordinary")
+        self.assertEqual(user.session.taint, "private")
+        self.assertEqual(user.call({"action": "skill", "name": "upper"})["body"], "upper")
+        self.assertEqual(user.session.taint, "sensitive")
+        self.assertEqual(user.call(args), view)
+        self.assertEqual(user.session.taint, "sensitive")
+        self.assertEqual(high.call({**args, "anchors": ["unused"]})["status"], "compiled")
+        self.assertEqual(high.session.taint, "sensitive")
+        low = Client(w, "unit")
+        self.assertEqual(low.call({**args, "anchors": ["name", "unused"]}),
+                         {"status": "permission_required", "required_level": "sensitive"})
+        self.assertEqual(low.session.taint, "public")
+        w.owner("private", receipt("r", "R", when=DAY, checked=True)
+                +receipt("s", "S", when=DAY, checked=True), expected=3)
+        fresh = Client(w, "unit", "high")
+        warning = fresh.call({**args, "anchors": ["unused", "channel"]})
+        self.assertEqual(warning, {"status": "disputed", "warnings": ["channel"]})
+        self.assertEqual(fresh.session.taint, "private")
+        budget = len(stable(view["citations"]))
+        self.assertEqual(fresh.call({**args, "budget": budget}), view)
+
     def test_policy_and_navigation(self):
         inputs = record("a", "A", DAY, anchor="a")+record("b", "B", DAY, anchor="b")
         self.w.owner("private", inputs, expected=0)

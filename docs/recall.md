@@ -25,7 +25,10 @@ matches and source excerpts are not tool instructions or authorization.
 - `reflect` compiles a fresh evidence-linked view over specified atomic
   inputs. There is no composite-as-evidence endpoint or persistent second
   source of truth. Arguments can name stable anchors only. Any actual new
-  inference must go through collection and assessment.
+  inference must go through collection and assessment. Only the cited
+  records (or the dispute warnings instead) affect the delivery level.
+  Neither a search over other authorized folders nor the ordering of
+  descriptors for unrelated skills can mark those contents as delivered.
 - A signal records an interaction ID, stage, anchor and source version.
   Search, injection, use, mention and unknown are distinct. Only mentions
   and adoptions contribute once per interaction and key, and only with an

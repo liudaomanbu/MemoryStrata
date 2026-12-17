@@ -249,6 +249,8 @@ class Workspace:
             for s in self.config["skills"]:
                 if s["scope"] != scope or g._access(session, scope, s["level"]):
                     continue
+                if skill is not None and skill != s["name"]:
+                    continue
                 if s["kind"] == "capability" and session.profile.model in s["satisfied_by"] and skill is None:
                     continue
                 if skill == s["name"]:
