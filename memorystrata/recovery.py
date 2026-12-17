@@ -178,8 +178,7 @@ class Kit:
             for level, packet in parts.items():
                 journal = workspace.broker.stores[level]
                 events = packet["journal"]["events"]
-                if events:
-                    journal.commit(events, expected=0)
+                journal._recover_empty(events)
                 floors[level] = journal.read().version
                 require(floors[level] == plan["levels"][level]["count"]
                         and sha(authority.export(journal.path)) == plan["levels"][level]["portable"],
@@ -231,8 +230,7 @@ class Kit:
                     if event["scope"] not in scopes and event["op"] != "signal":
                         kept.append(event)
                 store = fresh.broker.stores[level]
-                if kept:
-                    store.commit(kept, expected=0)
+                store._recover_empty(kept, filtered=True)
                 floors[level] = store.read().version
             # Retire all admitted backups in this kit before allowing use
             # of the clean copy. Uncontrolled copies remain a human concern.

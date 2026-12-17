@@ -68,7 +68,7 @@ over throughput and is intended for bounded local partitions.
 
 ## Human decision receipts
 
-New review events carry a server-generated decision-1 attestation. It
+New review events carry a server-generated decision-2 attestation. It
 records the reviewed boundary, previous decision and result, submitted
 reason, actor, timestamp, reviewed evidence and source digests, selected
 statement (or explicit rejection), conflicts and applicable policy. Read the

@@ -50,3 +50,12 @@ remove independent mentions from other scopes. Check these separately.
 No original repository, backup, external file or remote copy is erased.
 Account for unverified copies, ACLs, logs, clones and old media manually.
 Do not report global deletion from a successful local rebuild.
+
+Restore reconstructs the authenticated stream in a new, incomplete, empty
+target without creating retroactive approvals. Contemporary review receipts
+bind to scope-local inputs other than attention telemetry. If a filtered
+recovery preserves a decision-1 review that used a global position, the new
+format checks the same original details and carries its old digest and
+original position. That old number is never the version of the clean copy.
+An ordinary, unfiltered restore must reproduce the entire original portable
+export exactly. No recovery routine accepts an active target.
