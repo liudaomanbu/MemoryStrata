@@ -40,7 +40,7 @@ python3 -m memorystrata project worker --home "$HOME/strata-test" --scope exampl
 python3 -m memorystrata project worker --home "$HOME/strata-test" --scope example --profile digest --local-port 8080 --once --batch 1
 ```
 
-4. 在控制台选 1 查看提议及其引文。若要继续，去掉 `--once` 并加 `--budget 20` 限制这一轮最多尝试的条数。可选 `--sample 1` 在没有积压时抽检一条未抽过的历史提取。默认不抽检。抽检报告只提供复核线索，不能替代独立标签、改变事实或更新可信度。用菜单 9 输入 `OFF` 撤销本机模型配置，原会话须重连。
+4. 在控制台选 1 查看提议及其引文。若要继续，去掉 `--once` 并加 `--budget 20` 限制这一轮最多尝试的条数。可选 `--sample 1` 在没有全新收件时抽检一条未抽过的历史提取。若旧原件长期待核，同一持续进程在旧重试与可用历史抽检之间轮换；有新件时仍优先新件。每次只派一类工作，不因抽检突破剩余尝试预算。单独重启的单次运行不保留轮换位置，遇到两类都可运行时先给抽检一次机会。默认不抽检。抽检报告只提供复核线索，不能替代独立标签、改变事实或更新可信度。用菜单 9 输入 `OFF` 撤销本机模型配置，原会话须重连。
 5. 凭证与邻近材料始终按不可信数据处理。同一 `context` 标识只提供同一角色在同一区域前、后各至多两条邻文、各至多 512 个字符。不要跨用途重复这个标识。引文仍须出现在当前原件；邻文不能当作额外证据。原文无法消歧时保留缺口。相邻语境发生变化时丢弃旧提取结果，下轮再读。
 
 仅向固定的 `127.0.0.1`、确认的端口及 `/v1/chat/completions` 发 JSON；不接受来自内容的 URL、重定向、命令、工具调用或凭据。响应受长度、结构、引用和版本检查。服务不可用、模型不同名、输出不合法等情况保留未结算原文，不存服务异常详情。自动化测试使用独立本机协议替身验证成功及抽检流程；协议替身不等同于自然语言准确率。真实本机模型也可能不提取、用错字段或遗漏条件；在自己的试验集上独立核对，不因接通服务而自动设为已标定。
@@ -75,3 +75,17 @@ python3 -I tools/evaluate_extraction.py --program memorystrata.pyz --home "/path
 - 对应提议存在是 `matching_slots`；值匹配、且独立标注的每条条件均逐字存在于拟存值和引文中，才是 `complete_slots`。未标注的条件仍无法靠工具发现。遗漏项、额外提议及缺条件分别为 `missing_slots`、`extra_claims`、`missing_qualifier`；同一项可既值错又缺条件。每项至多匹配一次；同项多条提议取最完整的一条，其余算额外提议。无法拆为唯一项的歧义先由审阅者处理。
 - 已标注应有提议但尚未导入 / 尚待处理的原件，仍留在分母中；分别看 `not_received`、`received_but_pending`。负例须已结算、确实没有提议才是 `settled_empty_negatives`。身份或字节不符直接拒绝，不猜测对应原件。不要用臆造的收件编号代替真实导入记录。`not_received` 也可能是标注的编号填错。
 - 不调用模型、不输出原文、候选值、身份或文件路径，不更新账本、索引、参数或授权。统计的是该快照中的原始提议，不是最终裁决的正确率，也不能证明处理器身份、来源独立或操作系统隔离。要求每个原件摘要及可查来源链最多取一份；不同来源碰巧用相同文字也不在同一批重复计数。无法自动识别的同一事件由审阅者事先合组。对外分享前仍应审查小样本计数的敏感性。
+
+### 先抽样，再看答案：为独立审阅者准备原件
+
+冻结一个独立、普通 private 小样本库，**先不要手工补提、改词或替模型纠错**。以下命令从便携包目录运行（Windows 用 `py -3`）。所有输出目录须不存在，放在账本、业务项目、共享目录之外。这里不修改账本、调用模型、发送通知或改变可信度。它只准备审阅材料，不代替独立核对。
+
+~~~sh
+python3 -I tools/plan_extraction_audit.py --program memorystrata.pyz --home "/path/to/trial" --scope example --inventory --out "/private/new-inventory"
+python3 -I tools/plan_extraction_audit.py --program memorystrata.pyz --home "/path/to/trial" --scope example --manifest "/private/new-inventory/manifest.json" --out "/private/new-selection"
+~~~
+
+- 第一步自动列出这个快照中全部普通非权威、非附件的收件编号和原文字节摘要（上限 1000，包括待核原件），**没有原文或模型答案**。两条命令之间先在导出的 manifest 中填写：每个事件经核对的唯一 `event`、当时实际使用或计划测量的提取流程版本 `processor`、资料类型 `evidence_type`，均用稳定的小写短标识。把已熟悉的旧处理器和资料类型分别填入 `known_processors`、`known_types`。这不是对模型身份的认证。若无法证明同一事件独立，不能假设是两个样本；选择含有每个已核验事件一个代表的独立试验库，不得去删真实原件。
+- `policy` 中必须自行填写四个整数，不提供默认值：`random_budget` 是全体的均匀随机抽样数（至少 1）；`targeted_budget` 是剩余高关注组的额外抽样上限（可为 0）；`min_judged` 是前、后两个窗口各需的独立随机已判样本数；`increase_pp` 是后期错误比例较早期提高多少**个百分点**才加查（1 至 100）。没有历史时可保留空数组；不会据此宣布模型可靠。
+- 可选 `history` 每行的字段是 `event, sha256, processor, evidence_type, window, channel, correct`。window 是预先确定、互不重叠且可比较的 baseline / recent；channel 是 random / targeted / correction。correct 是独立核对**抽取**的 true、false 或未知 null，不是来源真假的分数。不要输入模型自评或将曾用于学习的事件充作独立验收。程序拒绝当前试验与历史中重复声明的事件、重复字节，以及试验库内已知的相同来源链；不同写法的隐藏重复、窗口可比性及核验人独立性仍须自己保证。
+- 当试验只含一个“处理器版本 × 资料类型”组时使用整组预算；多组时必须在 policy.strata 列出每组的 processor、evidence_type、random（至少 1）和 targeted（可为 0），各组额度之和须与总预算相符。第二步先在每组内均匀不放回地抽取，再在未抽中的新处理器、新资料类型或独立随机核验错误率上升的项中均匀抽取。不会拿某组没用完的额度去给别组加查。新目录的 `selection.json` 供规划者留存，记有入选原因、总体及剩余高关注组大小，各类历史结果分别统计；不同抽样组不能简单混算。将 `labels.json` 给获准的独立审阅者，根据原件独立填好 expect，**不要先看处理器答案**。审阅表不带组别、选中原因或已有提议，也不按组别排序。审阅者完成后，规划者用上节 evaluate_extraction 命令读取该文件，并附加 `--selection "/private/new-selection/selection.json"`。工具按身份和摘要重新接回组别；漏行、重复或改换原件会拒绝。快照变了则拒绝用旧选样继续评分。疑似退化只触发加查，不是统计显著性结论、生产风险阈值或权限。

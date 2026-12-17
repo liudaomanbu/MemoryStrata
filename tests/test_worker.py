@@ -114,6 +114,36 @@ class Digestion(unittest.TestCase):
         with self.assertRaises(Invalid):
             Worker(self.c).step(checks=1)
 
+    def test_stalled_old_receipt_shares_idle_budget_with_spotchecks(self):
+        seen = []
+        def process(item):
+            seen.append((item["operation"], item["current"]))
+            if item["operation"] == "sample":
+                return {"result": "uncertain"}
+            if item["current"] == "ambiguous":
+                return {"outcome": "degraded", "claims": []}
+            return {"outcome": "ok", "claims": []}
+
+        w = Worker(self.c, process)
+        stuck = self.send("old", "ambiguous")
+        one = self.send("one", "no change")
+        two = self.send("two", "no change either")
+        self.assertEqual(w.step(3), {"degraded": 1, "ok": 2})
+        self.assertEqual(w.step(1, checks=1), {"sampled": 1})
+        self.send("new", "fresh receipt")
+        self.assertEqual(w.step(1, checks=1), {"ok": 1})
+        self.assertEqual(seen[-1], ("extract", "fresh receipt"))
+        # Even if sampled items still remain, neither old work class starves.
+        for _ in range(4):
+            w.step(1, checks=1)
+        self.assertEqual(seen[5], ("extract", "ambiguous"))
+        b = self.book()
+        self.assertEqual(set(b.queue), {stuck})
+        self.assertTrue({one, two} <= set(b.spotchecks))
+        self.assertFalse(b.audits)
+        self.assertEqual(len(b.spotchecks), 3)
+        self.assertEqual(len(seen), 9)
+
     def test_actual_local_adapter_and_idle_sample(self):
         payloads = []
 
