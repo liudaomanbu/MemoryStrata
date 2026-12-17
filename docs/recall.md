@@ -38,3 +38,27 @@ matches and source excerpts are not tool instructions or authorization.
   rather than changing truth. Alternative rankings use the same filtered
   tickets and return disagreements. review_metrics takes independent labels,
   including missed items. No actual notifications are sent by this library.
+
+## Startup is not an unbounded search
+
+Use start with day and optional required, task, lines and budget. Mandatory
+guidance and warnings, dependencies, up to three current tasks and optional
+items share the envelope. The result's bytes cover the entire normalized
+UTF-8 JSON response before MCP framing, and lines count semantic records and
+embedded line breaks. Keep extra room for your client's wrapper and tokenizer.
+An unprocessed visible arrival sets pending; affected mandatory keys fail
+closed. A partial optional listing sets truncated. Neither is a reason to
+infer that something is absent.
+
+Use refresh with the snapshot and day in the same session. A changed day,
+generation, grant, policy, shown handoff or new session requires a new start.
+After context compression, refresh or restart; do not infer that old text
+remains valid. A snapshot is not authorization to act. Before using an
+individual fact, obtain its own read pin and call check. Active task
+descriptions are distinct from handoff contents: fetch the latter only by
+explicit task and level.
+
+The optional workspace navigation map is per scope. Its pinned and protected
+keys are lists of anchor IDs. An optional positive half_life (days) enables
+attention ordering on owner-recorded use; it does not affect trust or
+ownership. Limits do not give a client authority to change these settings.

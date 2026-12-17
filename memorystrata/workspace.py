@@ -66,7 +66,7 @@ def profile_for(cfg, key):
 
 
 def validate_config(cfg):
-    exact(cfg, "levels scopes profiles admitted rules skills destinations")
+    exact(cfg, "levels scopes profiles admitted rules skills destinations", "navigation")
     require(names(cfg["levels"]) and cfg["levels"] and set(cfg["levels"]) <= set(ORDER),
             "invalid level inventory")
     require(type(cfg["scopes"]) is dict and cfg["scopes"] and all(
@@ -78,6 +78,13 @@ def validate_config(cfg):
     require(type(cfg["rules"]) is dict and all(
         k in cfg["scopes"] and type(v) is dict and all(name(x) and text(s) for x, s in v.items())
         for k, v in cfg["rules"].items()), "invalid rules")
+    navigation = cfg.get("navigation", {})
+    require(type(navigation) is dict and navigation.keys() <= cfg["scopes"].keys(), "navigation scope")
+    for profile in navigation.values():
+        exact(profile, "", "pinned protected half_life")
+        require(all(names(profile.get(k, [])) for k in ("pinned", "protected")), "navigation keys")
+        if "half_life" in profile:
+            require(type(profile["half_life"]) is int and profile["half_life"] > 0, "invalid decay")
     require(type(cfg["skills"]) is list, "invalid skill declarations")
     for skill in cfg["skills"]:
         exact(skill, "name scope level trigger body kind satisfied_by")
