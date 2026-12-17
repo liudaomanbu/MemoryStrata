@@ -85,6 +85,28 @@ class OperatorConsole(unittest.TestCase):
         self.assertIn(b"interactive terminal required", run.stderr)
         self.assertTrue(self.w.active())
 
+    def test_new_wording_carries_prior_owner_basis_only_in_same_slot(self):
+        first = self.client.call(suggest("first", "use the west gate"))
+        self.enter("1", "1", "NO", "north entrance remains in force", "YES", "")
+        second = self.client.call(suggest("rephrased", "enter on the west side"))
+        same = {"action": "review", "anchor": "channel", "when": DAY}
+        reopened = Workspace(self.w.root)
+        basis = operate(reopened, "unit", same)["prior_decision"]
+        self.assertIsNone(basis["choose"])
+        self.assertEqual(basis["reviewed"], [first["claim"]])
+        self.assertNotIn(second["claim"], basis["reviewed"])
+        self.assertEqual(basis["reason"], "north entrance remains in force")
+        self.assertEqual(operate(reopened, "unit", {"action": "receipt", "id": basis["id"]})
+                         ["data"]["reason"], basis["reason"])
+        shown = self.enter("1", "1", "", "")
+        for snippet in ("上次之后新增", "上次已审", "驳回当时整组提议", basis["reason"]):
+            self.assertIn(snippet, shown)
+        self.assertNotIn(basis["reason"], str(self.client.call(ask())))
+        self.client.call({**suggest("later", "enter on the west side"), "day": "2033-07-01"})
+        self.assertNotIn("prior_decision", operate(reopened, "unit", {**same, "when": "2033-07-01"}))
+        self.client.call({**suggest("other-field", "enter on the west side"), "anchor": "other"})
+        self.assertNotIn("prior_decision", operate(reopened, "unit", {**same, "anchor": "other"}))
+
     def test_owner_backup(self):
         self.enter("7", str(self.root/"kit"), "YES", str(self.root/"daily"), "YES", "")
         self.assertTrue((self.root/"daily"/"manifest").is_file())

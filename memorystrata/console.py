@@ -76,10 +76,21 @@ class Console:
         if card["causes"]:
             self.say("须处理的冲突："+show(card["causes"]))
         self.say("证据估计（null 表示数据不足，不代表 0）："+show(card["estimate"]["probabilities"]))
+        prior = info.get("prior_decision")
+        covered = set(prior["reviewed"]) if prior else set()
+        if prior:
+            kind = "驳回当时整组提议" if prior["choose"] is None else "认可了其中一条"
+            self.say("同一字段、同一生效日的上次裁决：" + kind + "；回执：" + show(prior["id"]))
+            self.say("上次核对理由：" + show(prior["reason"]))
+            self.say("请对照此前理由、原件和本次的新证据；换了说法不证明含义相同或不同。")
         items = info["claims"]
         for i, row in enumerate(items, 1):
             active = row["id"] in card["active"]
             eligibility = "可选" if active and row["direction"] == "for" else "不可选"
+            if prior:
+                coverage = "上次认可" if row["id"] == prior["choose"] else (
+                    "上次已审" if row["id"] in covered else "上次之后新增")
+                self.say("  ["+coverage+"]")
             self.say(f"{i}. {eligibility} / {row['direction']} / {row['kind']}："+show(row.get("value")))
             if row.get("until"):
                 self.say("  截止（不含）："+show(row["until"]))

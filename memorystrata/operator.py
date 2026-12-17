@@ -18,6 +18,13 @@ def _draft(w, book, level, scope, anchor, when):
             "version": book.version, "policy": w.policy, "card": book.effective(key),
             "claims": [{k: v for k, v in c.items() if k != "key"}
                        for c in sorted(book.by_key[key], key=lambda x: x["id"])]}
+    previous = book.reviews.get(key)
+    if previous:
+        # This is owner-only context: never copy a review reason into an
+        # ordinary read, MCP response or the new receipt's evidence.
+        decision = book.events[previous]["data"]
+        body["prior_decision"] = {"id": previous, "reason": decision["reason"],
+                                  "choose": decision["choose"], "reviewed": sorted(decision["reviewed"])}
     return {**body, "ticket": sha(stable(body))}
 
 
