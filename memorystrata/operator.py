@@ -5,7 +5,7 @@ from .book import exact, name, option, text
 from .journal import same_submission, stable
 from .recall import Lexicon, Navigator, review_queue
 from .recovery import Kit
-from .security import utc
+from .security import protected, utc
 from .tasks import status
 from .wire import Reuse, require, sha
 from .workspace import Workspace
@@ -140,10 +140,10 @@ def operate(w: Workspace, scope, request):
         return status(b, scope, data["task"], data["day"])
     if op == "index":
         exact(data, "profile day")
-        require(level != "sensitive", "restricted disk index not enabled")
+        require(not protected(level), "restricted disk index not enabled")
         session = w.issue(data["profile"])
         try:
-            require(not (session.profile.automatic == "sensitive" and "sensitive" in w.paths),
+            require(not any(protected(part) and not w.broker._access(session, scope, part) for part in w.paths),
                     "do not build high-level disk indexes")
             index = Lexicon(w.root/"cache"/(sha(stable([w.policy, data["profile"], scope]))+".sqlite"))
             answer = Navigator(w.broker).recall(session, scope, data["day"], index=index, build=True)

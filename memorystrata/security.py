@@ -3,9 +3,8 @@ from datetime import datetime, timezone
 import re
 import unicodedata
 
-from .wire import require
+from .wire import ORDER, require
 
-ORDER = ("public", "private", "sensitive")
 DENIED = {"status": "denied"}
 PENDING = {"status": "pending"}
 
@@ -13,6 +12,10 @@ PENDING = {"status": "pending"}
 def rank(level):
     require(level in ORDER, "invalid level")
     return ORDER.index(level)
+
+
+def protected(level):
+    return rank(level) >= rank("sensitive")
 
 
 def highest(*levels):

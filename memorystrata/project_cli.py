@@ -6,6 +6,7 @@ from .client import Client
 from .journal import parse
 from .operator import operate
 from .recovery import Kit
+from .security import protected
 from .transport import MAX_REQUEST, serve
 from .wire import Invalid, require
 from .workspace import Workspace, default_config
@@ -79,7 +80,7 @@ def run(args):
             return run_worker(c, args)
         if args.verb == "send":
             try:
-                require(c.session.profile.limit != "sensitive", "sensitive requests need a stateful broker")
+                require(not protected(c.session.profile.limit), "sensitive requests need a stateful broker")
                 return c.call(request(args.input, MAX_REQUEST))
             finally:
                 c.close()

@@ -9,7 +9,8 @@ import re
 from decimal import Decimal
 
 FORMAT = "memorystrata.p12/1"
-LEVELS = {"public", "private", "sensitive"}
+ORDER = ("public", "private", "sensitive", "restricted")
+LEVELS = frozenset(ORDER)
 
 
 class Invalid(ValueError):

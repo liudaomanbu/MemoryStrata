@@ -16,7 +16,7 @@ from .journal import Journal, read_snapshot, stable
 from .ledger import unpackage
 from .wire import Invalid, require, sha
 
-from .security import DENIED, PENDING, ORDER, highest, rank, screen, utc
+from .security import DENIED, PENDING, ORDER, highest, protected, rank, screen, utc
 
 
 @dataclass(frozen=True)
@@ -108,7 +108,7 @@ class Broker:
             key = (scope, level)
             if allow:
                 require(rank(level) <= rank(session.profile.limit) and
-                        (level != "sensitive" or self.admitted), "model or environment not admitted")
+                        (not protected(level) or self.admitted), "model or environment not admitted")
                 session.granted.add(key)
                 session.refused.discard(key)
             else:
@@ -123,7 +123,7 @@ class Broker:
     def _access(self, s, scope, level):
         if not self._live(s, scope) or (scope, level) in s.refused:
             return DENIED.copy()
-        if (rank(level) > rank(s.profile.limit) or (level == "sensitive" and not self.admitted) or
+        if (rank(level) > rank(s.profile.limit) or (protected(level) and not self.admitted) or
                 (rank(level) > rank(s.profile.automatic) and (scope, level) not in s.granted)):
             return {"status": "permission_required", "required_level": level}
         return None

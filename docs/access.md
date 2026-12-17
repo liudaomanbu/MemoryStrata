@@ -48,3 +48,21 @@ only that child/filesystem probe. It says nothing about a separate desktop
 client, outbound networking, malicious administrators or backup encryption.
 Run the client as a separate restricted identity with independently audited
 filesystem and egress policy before allowing sensitive data.
+
+## Policy levels
+
+The ordered wire vocabulary is public < private < sensitive < restricted.
+Only private is mounted in the ordinary single-project configuration. Both
+upper levels require independent host admission and stateful delivery. A
+profile permitted to see sensitive is not necessarily permitted to see
+restricted. Disk search caches are unavailable for protected mounts; their
+backup packets and the policy packet require authenticated encryption.
+Old readers that do not understand restricted must refuse that partition.
+Use explicit profiles, scope rules and destination ceilings for local
+subdivisions, not invented unrecognized level names.
+
+The trusted operator must pre-classify restricted material. A shape filter
+can demand a higher level but cannot recognize all confidential meanings.
+No level permits admission of secrets. Treat raw Git history, temporary
+files and the policy bundle as protected by their actual operating-system
+boundary. A per-user ACL may not exclude a process running as that user.
