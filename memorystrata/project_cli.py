@@ -20,6 +20,7 @@ def register(commands):
     for verb, description in (
         ("init", "create a fresh private workspace outside your source repository"),
         ("connect", "show a portable client setup; never edit your host configuration"),
+        ("hook", "process one enabled project event; never reads transcript files"),
         ("send", "one scoped JSON request on stdin; no owner actions"),
         ("serve", "scoped JSON Lines session on stdin/stdout"),
         ("mcp", "scoped MCP tools on stdin/stdout"),
@@ -38,7 +39,10 @@ def register(commands):
             continue
         p.add_argument("--scope", default="project")
         if verb == "connect":
-            p.add_argument("--format", choices=("json", "codex"), default="json")
+            p.add_argument("--format", choices=("json", "codex", "hooks"), default="json")
+            p.add_argument("--root", type=Path, help="approved project directory for optional hook config")
+        if verb == "hook":
+            p.add_argument("--binding", required=True)
         if verb == "intake":
             p.add_argument("--file", type=Path, required=True)
             p.add_argument("--id", required=True)
@@ -107,6 +111,9 @@ def run(args):
             w = Workspace.create(args.home, cfg)
             return {"status": "initialized", "policy": w.policy,
                     "authority": "markdown-git", "scopes": sorted(w.config["scopes"])}
+        if args.verb == "hook":
+            from .hook import dispatch
+            return dispatch(args.home, args.scope, args.binding, sys.stdin.buffer)
         w = Workspace(args.home)
         if args.verb == "intake":
             from .intake import intake
@@ -122,6 +129,10 @@ def run(args):
             c = Client(w, args.scope)
             try:
                 entry = connection(c, getattr(__loader__, "archive", None), sys.executable)
+                if args.format == "hooks":
+                    from .hook import template
+                    return template(c, entry, args.root)
+                require(args.root is None, "--root only applies to hook setup")
                 if args.format == "codex":
                     sys.stdout.buffer.write(codex_table(entry).encode("utf-8"))
                     return None
