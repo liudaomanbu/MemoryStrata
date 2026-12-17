@@ -57,6 +57,7 @@ class Ledger:
     def __init__(self, level):
         require(level in LEVELS, "unsupported partition level")
         self.level = level
+        self.project = None
         self.version = 0
         self.previous = ""
         self.last = None
@@ -116,8 +117,8 @@ class Ledger:
         )
         require(day(when) or (status == "candidate" and when == "unknown"), "invalid or missing effective date")
         zone = r["timezone"]
-        require(ZONE.fullmatch(zone) and self.zones.get(anchor, zone) == zone, "invalid or inconsistent timezone label")
-        self.zones[anchor] = zone
+        require(ZONE.fullmatch(zone) and self.zones.get((r["scope"], anchor), zone) == zone, "invalid or inconsistent timezone label")
+        self.zones[r["scope"], anchor] = zone
         require((kind == "state" and value) or (kind == "stop" and not value), "invalid state/stop value")
         require(status in {"accepted", "candidate", "disputed", "retracted"}, "invalid record status")
         require(prob is None or 0 <= prob <= 1, "invalid confidence")
@@ -158,6 +159,9 @@ class Ledger:
         # SQLite reader reuses them for the enclosing manifest, not raw blobs.
         if m["base"] != self.version:
             raise Stale("base version is stale")
+        project = m["policy"] == "project-v1"
+        require(self.project is None or self.project == project, "cannot mix project and legacy streams")
+        self.project = project
         t = instant(m["published_at"])
         require(ids(m["operation_id"], m["policy"]) and m["level"] == self.level, "operation identity or partition")
         require(m["operation_id"] not in self.receipts and (self.last is None or t >= self.last), "duplicate or out-of-order publication")
@@ -210,6 +214,7 @@ class Ledger:
         }
 
     def query(self, *, scope, anchor, valid_at):
+        require(not self.project, "use project query for journal freshness and access checks")
         require(ids(scope, anchor) and day(valid_at), "invalid query scope, anchor or effective date")
         progress = self.progress()
         result = {"status": "pending", "version": self.version, "progress": progress}
@@ -234,7 +239,7 @@ class Ledger:
         if not choices:
             return result
         result["from"] = start
-        result["timezone"] = self.zones[anchor]
+        result["timezone"] = self.zones[scope, anchor]
         result["records"] = [
             {"id": r["id"], "revision": r["revision"]} for r in sorted(choices, key=lambda r: r["id"])
         ]

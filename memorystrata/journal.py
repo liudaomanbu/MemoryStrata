@@ -1,0 +1,189 @@
+"""A project journal built on the same portable Git authority.
+
+Every input/control event retains its original logical identity as a source.
+The Git commit contains both the input and changed Markdown cards, never a
+second authoritative projection. SQLite remains an optional transfer test.
+"""
+from __future__ import annotations
+
+from base64 import b64encode
+from copy import deepcopy
+import json
+from pathlib import Path
+
+from . import authority, git_bridge
+from .book import Book, POLICY, exact, name
+from .ledger import Ledger, attachment, empty, instant, package, unpackage
+from .wire import Invalid, Reuse, Stale, canonical, decode, digest, encode, require, sha
+
+
+def parse(raw):
+    """Reject duplicate keys before parsing application-level JSON numbers."""
+    try:
+        obj = json.loads(encode(decode(raw)))
+        encode(obj)
+        return obj
+    except (ValueError, OverflowError, RecursionError) as exc:
+        raise Invalid("invalid project JSON") from exc
+
+
+def stable(item):
+    return encode(json.loads(json.dumps(item, sort_keys=True, allow_nan=False)))
+
+
+def _project(book, event, changed, head):
+    at, uid = event["at"], event["id"]
+    raw = stable(event)
+    receipt = {"receipt_id": uid, "seq": head.version+1, "origin": event["op"],
+               "edition": POLICY, "issued": event["data"].get("issued", "unknown")
+               if event["op"] == "capture" else "unknown",
+               "received": at, "sha256": sha(raw), "bytes": b64encode(raw).decode()}
+    records, decisions = [], []
+    for key, card in sorted(changed.items()):
+        scope, anchor, when = key
+        identity = "k-" + digest(list(key))[:56]
+        last = head.latest.get(identity)
+        revision = last["revision"]+1 if last else 1
+        slot = card["status"]
+        status = {"ready": "accepted", "pending": "candidate"}.get(slot, slot)
+        if when == "unknown":
+            status = "candidate"
+        if not last and status == "retracted":
+            continue
+        evidence = sorted(book.by_key[key], key=lambda c: c["id"])
+        review = card["review"]
+        if review:
+            # A prior reviewer never implicitly reviews subsequent arrivals.
+            # Other active and challenging IDs remain in the card and stream.
+            d = book.events[review]
+            evidence = [c for c in evidence if c["id"] in d["data"]["reviewed"]]
+            decisions.append({
+                "id": "d-" + digest([identity, revision, review])[:56],
+                "target": {"id": identity, "revision": revision},
+                "reviewed": sorted({c["receipt"] for c in evidence}),
+                "reviewer": d["data"]["actor"], "at": d["at"], "reason": d["data"]["reason"],
+            })
+        value = card.get("value") or ("[stop]" if card.get("kind") == "stop" else "[" + slot + "]")
+        refs = [{"source": c["receipt"], "fragment": c["fragment"],
+                 "event_group": book.raw[c["receipt"]].get("trace", c["receipt"]),
+                 "direction": c["direction"], "grade": c["grade"]} for c in evidence]
+        body = f"# {scope} / {anchor} · {when}\n\n{slot}\n\n{value}\n"
+        rec = {
+            "id": identity, "revision": revision, "kind": "state",
+            "level": head.level, "scope": scope, "anchor": anchor,
+            "valid_from": when, "timezone": book.zones[scope, anchor], "value": value, "status": status,
+            "confidence": (card["estimate"]["probabilities"] or {}).get(card.get("value")),
+            "created_at": last["created_at"] if last else at, "updated_at": at,
+            "author": POLICY, "evidence": refs, "body": body,
+            "extensions": {"project": card},
+        }
+        if review:
+            rec["decision"] = decisions[-1]["id"]
+        records.append(rec)
+    return canonical({"operation_id": uid, "base": head.version, "level": head.level,
+                      "policy": POLICY, "published_at": at, "sources": [receipt],
+                      "scan_to": head.version+1, "records": records, "decisions": decisions}, "mutation")
+
+
+def _append(snapshot, head, book, event):
+    changed = book.accept(event)
+    req = _project(book, event, changed, head)
+    ack = head.append(req)
+    snapshot.setdefault("history", []).append({"request": req, "receipt": ack})
+    return ack
+
+
+def reconstruct(level, events):
+    """Rebuild all Markdown and decision links using immutable inputs only."""
+    head, book, snapshot = Ledger(level), Book(), empty(level)
+    for event in events:
+        _append(snapshot, head, book, deepcopy(event))
+    require(book.cards == book.rerun(), "incremental projection differs from whole-key replay")
+    return snapshot, head, book
+
+
+def read_snapshot(s, *, version=None, known_at=None):
+    require(version is None or known_at is None, "one cutoff only")
+    history = s.get("history", [])
+    require(version is None or type(version) is int and 0 <= version <= len(history), "invalid version")
+    if known_at is not None:
+        require(type(known_at) is str, "timestamp required")
+        cutoff = instant(known_at)
+        history = [item for item in history if instant(item["request"]["published_at"]) <= cutoff]
+    elif version is not None:
+        history = history[:version]
+    events = []
+    for entry in history:
+        op = entry["request"]
+        require(op["policy"] == POLICY and len(op.get("sources", [])) == 1, "not a project stream")
+        events.append(parse(attachment(op["sources"][0])))
+    snapshot, head, book = reconstruct(s["level"], events)
+    require(encode(snapshot.get("history", [])) == encode(history), "unverified project projection")
+    return snapshot, head, book
+
+
+class Journal:
+    """Owner-only interface. Broker sessions must use narrower operations."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+
+    @classmethod
+    def create(cls, path, level="private"):
+        authority.initialize(path, level)
+        return cls(path)
+
+    def read(self, *, version=None, known_at=None):
+        return read_snapshot(unpackage(authority.export(self.path)), version=version, known_at=known_at)[2]
+
+    def commit(self, events, *, expected=None):
+        require(type(events) is list and events, "batch required")
+        oid, payload = git_bridge.pinned_git(self.path)
+        snapshot, head, book = read_snapshot(unpackage(payload))
+        old = head.version
+        replies = []
+        for event in events:
+            require(type(event) is dict and name(event.get("id")), "event identity")
+            uid = event["id"]
+            if uid in book.events:
+                if stable(event) != stable(book.events[uid]):
+                    raise Reuse("event changed on retry")
+                replies.append(head.receipts[uid])
+                continue
+            if expected is not None and (type(expected) is not int or expected != old):
+                raise Stale("refresh the project base before committing")
+            replies.append(_append(snapshot, head, book, parse(stable(event))))
+        if old == head.version:
+            return replies
+        require(book.cards == book.rerun(), "affected-key mismatch")
+        try:
+            git_bridge._publish_git(self.path, snapshot, oid)
+        except Invalid:
+            current, now = git_bridge.pinned_git(self.path)
+            if current == oid:
+                raise
+            _, new, winner = read_snapshot(unpackage(now))
+            for item in events:
+                if item["id"] not in winner.events:
+                    raise Stale("published project base changed") from None
+                if stable(item) != stable(winner.events[item["id"]]):
+                    raise Reuse("event identity used concurrently") from None
+            return [new.receipts[item["id"]] for item in events]
+        return replies
+
+    def inputs(self):
+        """A control-plane recovery package, not a recall/search response."""
+        _, head, book = read_snapshot(unpackage(authority.export(self.path)))
+        obj = {"protocol": POLICY, "level": head.level, "events": list(book.events.values())}
+        return stable({"journal": obj, "sha256": sha(stable(obj))})
+
+    @classmethod
+    def rebuild(cls, path, payload):
+        data = parse(payload)
+        exact(data, "journal sha256")
+        body = data["journal"]
+        exact(body, "protocol level events")
+        require(body["protocol"] == POLICY and sha(stable(body)) == data["sha256"], "damaged journal")
+        snapshot, _, _ = reconstruct(body["level"], body["events"])
+        authority.restore(path, package(snapshot))
+        return cls(path)
