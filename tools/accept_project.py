@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import subprocess as sp
 import sys
+import tomllib
 from tempfile import TemporaryDirectory
 from time import perf_counter
 
@@ -47,7 +48,7 @@ class Trial:
         self.program = program
         self.work = root/"client project"
         self.work.mkdir()
-        self.home = root/"test vault"
+        self.home = root/"test vault 项目"
         self.checks = []
         self.timings = {}
         self.decisions = 0
@@ -84,9 +85,35 @@ class Trial:
             check(recorded["status"] == "recorded", "owner confirmation missing")
             self.decisions += 1
 
+    def connect(self):
+        settings = self.command("connect")
+        entry = settings["mcpServers"]["memorystrata"]
+        result = sp.run(self.args("connect")+["--format", "codex"], cwd=self.work,
+                        capture_output=True, timeout=90)
+        check(result.returncode == 0 and tomllib.loads(result.stdout.decode("utf-8"))
+              == {"mcp_servers": {"memorystrata": entry}}, "invalid TOML or config disagreement")
+        self.launch = [entry["command"], *entry["args"]]
+        check(Path(self.launch[0]).samefile(sys.executable) and self.launch[1:] == self.args("mcp")[1:],
+              "unexpected launch configuration")
+        self.checks.append("portable_json_and_toml_launch")
+
+    def intake(self):
+        original = self.root/"selected notes.md"
+        original.write_bytes(b"remember 2020-04-01 packaging: local")
+        selected = ["--file", str(original), "--id", "notes-v1"]
+        plan = self.command("intake", None, *selected)
+        check(plan["status"] == "preview" and self.version() == 0, "preview had side effects")
+        receipt = self.command("intake", None, *selected, "--approve", plan["approve"])
+        check(receipt["status"] == "received", "file not admitted")
+        check(self.command("worker", None, "--once")["results"] == {"ok": 1}, "worker missed the original")
+        check(not self.command("worker", None, "--once")["results"], "reprocessed settled receipt")
+        check(self.command("send", {"action": "read", "anchor": "packaging", "day": EARLY})
+              == {"status": "absent"}, "parser promoted an unverified decision")
+        self.checks.append("file_admission_and_worker_rescan")
+
     @contextmanager
     def session(self, mcp=False):
-        with sp.Popen(self.args("mcp" if mcp else "serve"), cwd=self.work,
+        with sp.Popen(self.launch if mcp else self.args("serve"), cwd=self.work,
                       stdin=sp.PIPE, stdout=sp.PIPE) as p:
             number = 0
 
@@ -146,10 +173,13 @@ class Trial:
             a = ai("read", **now)
             self.timings["read_ms"] = round((perf_counter()-before)*1000, 2)
             check(a["value"] == "blue" and a["review"] and a["confidence"] is None, "wrong manual answer")
+            snap = ai("start", day=LATE, required=[KEY])["snapshot"]
+            check(ai("refresh", snapshot=snap, day=LATE)["status"] == "ready", "fresh context rejected")
             pin = dict(day=LATE, pin=a["pin"])
             check(ai("check", **pin)["status"] == "ready", "fresh pin rejected")
             with self.session(True) as other:
                 raw = other("capture", id="second", text="Use green from the next day.")
+            check(ai("refresh", snapshot=snap, day=LATE)["status"] == "pending", "stale context passed")
             check(ai("check", **pin)["status"] == "pending", "stale pin passed")
             check(ai("read", **now) == {"status": "pending"}, "old value returned during a gap")
             ref = {"level": "private", "receipt": raw["receipt"]}
@@ -269,6 +299,8 @@ class Trial:
         start = perf_counter()
         created = self.command("init")
         check(created["authority"] == "markdown-git" and created["scopes"] == ["sample"], "wrong source")
+        self.connect()
+        self.intake()
         self.memory()
         self.search()
         self.tasks()

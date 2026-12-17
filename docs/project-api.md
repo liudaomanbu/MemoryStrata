@@ -6,6 +6,23 @@ the program does not scrape history, edit the upstream project, choose models
 or contact a provider. Do not give an agent the operator interface or a shell
 with direct access to owner files. Use lower-risk data on ordinary desktops.
 
+## 生成本机接入参数
+
+从仓库执行 `python3 -I tools/build_zipapp.py memorystrata.pyz`，已有便携包则跳过。把包放到可信、固定的位置，工作区必须另建在业务项目和自动同步目录之外。以下使用已初始化的普通单一私有分区，Windows 把 `python3` 换成 `py -3`。
+
+```sh
+python3 -I memorystrata.pyz project connect --home "$HOME/strata-test" --scope example
+python3 -I memorystrata.pyz project connect --home "$HOME/strata-test" --scope example --format codex
+```
+
+第一条打印通用 JSON，第二条打印 Codex 的 TOML 片段。两者均只显示**现有受限客户端**的绝对路径和独立参数，既不安装、不改宿主文件，也不连接任何模型。确认 Python 路径、包路径、作用域和工作区都正确。移动包或换环境后需要重生成。
+
+若目标宿主是 Codex，按[官方 MCP 文档](https://developers.openai.com/codex/mcp)把片段合并到已信任项目的 `.codex/config.toml`。不要重复已有的同名节、覆盖原文件、提交本机路径或扩大到所有项目。受管理环境可能不允许项目配置。重开会话，核查服务名称和工具列表；只看到配置项还不足以证明工具实际可用。启用后需显式调用，不能假设外壳已自动拦截输入和所有后续操作。
+
+建议用合成内容做一次实际探针：请求调用 `memory_start`（传今天的日期），检查结果和警示；用 `memory_suggest` 提交一条允许记录的决定，另开控制台审阅；换会话调用 `memory_read`、`memory_check` 复核。压缩后用原会话的 `memory_refresh`、原 `snapshot` 和当天日期复查；失效、新会话、授权变更或过期后，停止沿用旧内容并重新加载。使用前仍要单独核实本次要用的具体事实。
+
+配置生成不提供访客登录、文件系统隔离或远程认证。能读取磁盘和调用后台管理的程序仍可能绕过协议。路径和工作区必须在你信任的本机，真实提示中只提供已获准的普通资料；不把管理员终端交给客户端。
+
 ## Routing
 
 Use Python 3.11+ and Git 2.28+. Substitute `py -3` on Windows. Use absolute

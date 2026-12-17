@@ -1,5 +1,7 @@
 """Portable CLI for local project integration."""
+import json
 from pathlib import Path
+import unicodedata
 import sys
 
 from .client import Client
@@ -17,6 +19,7 @@ def register(commands):
     actions = project.add_subparsers(dest="verb", required=True)
     for verb, description in (
         ("init", "create a fresh private workspace outside your source repository"),
+        ("connect", "show a portable client setup; never edit your host configuration"),
         ("send", "one scoped JSON request on stdin; no owner actions"),
         ("serve", "scoped JSON Lines session on stdin/stdout"),
         ("mcp", "scoped MCP tools on stdin/stdout"),
@@ -34,6 +37,8 @@ def register(commands):
             p.add_argument("--admitted", action="store_true", help="restricted environment independently verified")
             continue
         p.add_argument("--scope", default="project")
+        if verb == "connect":
+            p.add_argument("--format", choices=("json", "codex"), default="json")
         if verb == "intake":
             p.add_argument("--file", type=Path, required=True)
             p.add_argument("--id", required=True)
@@ -68,6 +73,31 @@ def request(path, limit):
     return parse(data)
 
 
+def connection(c, program, interpreter):
+    """Only for the ordinary, low-risk client. Never generate owner commands."""
+    require(program is not None and interpreter, "first build and run the portable .pyz")
+    p = c.session.profile
+    require(c.w.config["levels"] == ["private"] and p.limit == "private"
+            and p.automatic == "private" and p.collect and p.process
+            and not p.raw_access and p.loopback_port is None,
+            "automatic configuration requires a private trial profile")
+    # Preserve the selected virtual environment rather than resolving
+    # interpreter symlinks. Resolve the zipapp itself once, at setup time.
+    py, app = Path(interpreter).absolute(), Path(program).resolve(strict=True)
+    require(py.is_file() and app.is_file() and app.suffix == ".pyz", "check the installation")
+    args = ["-I", str(app), "project", "mcp", "--home", str(c.w.root), "--scope", c.scope]
+    require(all(unicodedata.category(ch) not in ("Cc", "Cf", "Cs", "Zl", "Zp")
+                for value in [str(py), *args] for ch in value), "unsupported path characters")
+    return {"command": str(py), "args": args}
+
+
+def codex_table(entry):
+    # JSON string and array quoting, with non-BMP Unicode left intact,
+    # keeps Windows backslashes and spaces inside a single argument.
+    return ("[mcp_servers.memorystrata]\ncommand = "+json.dumps(entry["command"], ensure_ascii=False)
+            +"\nargs = "+json.dumps(entry["args"], ensure_ascii=False)+"\n")
+
+
 def run(args):
     try:
         if args.verb == "restore":
@@ -88,6 +118,16 @@ def run(args):
             return run_console(w, args.scope)
         if args.verb == "admin":
             return operate(w, args.scope, request(args.input, 48*1024*1024))
+        if args.verb == "connect":
+            c = Client(w, args.scope)
+            try:
+                entry = connection(c, getattr(__loader__, "archive", None), sys.executable)
+                if args.format == "codex":
+                    sys.stdout.buffer.write(codex_table(entry).encode("utf-8"))
+                    return None
+                return {"mcpServers": {"memorystrata": entry}}
+            finally:
+                c.close()
         c = Client(w, args.scope, args.profile)
         if args.verb == "worker":
             from .worker import run as run_worker
