@@ -11,7 +11,7 @@ from secrets import token_hex
 from threading import RLock
 from time import monotonic
 
-from .book import date_ok, name, names, text
+from .book import date_ok, name, names, qualified, text
 from .git_bridge import REF, _git, archive_bytes, parse_archive
 from .journal import Journal, read_snapshot, stable
 from .ledger import unpackage
@@ -216,6 +216,9 @@ class Broker:
         answer["until"] = min(boundaries) if boundaries else None
         answer["evidence"] = [{"level": l, "receipt": r} for l, m in matches for r in m["sources"]]
         del answer["sources"]
+        confirmed = books[matches[-1][0]].effective((scope, anchor, latest))
+        if any(books[l].requires_verification(scope, anchor, valid_at, confirmed) for l in needed):
+            answer["action_status"] = "verify_change"
         return answer, level
 
     def read(self, session, scope, anchor, valid_at, *, known_at=None):
@@ -258,7 +261,11 @@ class Broker:
                 fresh, _ = self._resolve(session, books, scope, anchor, valid_at)
                 if fresh["status"] != "ready":
                     return fresh
-                return {"status": "ready"} if sha(stable(fresh)) == digest else PENDING.copy()
+                if not self._current(now) or not self._live(session, scope) or sha(stable(fresh)) != digest:
+                    return PENDING.copy()
+                if fresh.get("action_status"):
+                    return {"status": "pending", "reason": fresh["action_status"]}
+                return {"status": "ready"}
             except (OSError, Invalid):
                 return PENDING.copy()
 
@@ -322,6 +329,8 @@ class Broker:
                 if forbidden:
                     return forbidden
                 require(rank(highest(screen(data), session.taint)) <= rank(level), "unsafe projection")
+                require(type(data.get("claims")) is list, "claims must be an array")
+                data = {**data, "claims": [qualified(c) for c in data["claims"]]}
                 require(not any(c.get("replaces") for c in data.get("claims", [])),
                         "model corrections require owner verification")
                 uid = "p-" + sha(stable([session.profile.actor, scope, external_id]))[:52]

@@ -46,6 +46,16 @@ class OperatorConsole(unittest.TestCase):
         self.client.call(suggest("changed", "B"))
         self.assertIn("候选  channel", self.enter("1", "", ""))
 
+    def test_search_pending_change_and_overlap(self):
+        self.client.call(suggest(value="会场设在西厅"))
+        self.enter("1", "1", "1", "verified", "YES", "")
+        self.client.call(suggest("change", "明天改用东厅"))
+        shown = self.enter("5", "?去哪个会场？", DAY, "")
+        self.assertIn("会场设在西厅", shown)
+        self.assertIn("不能照旧执行", shown)
+        self.assertIn("只匹配了部分词", shown)
+        self.assertNotIn("东厅", shown)
+
     def test_recover_pending_and_read(self):
         self.client.call({"action": "capture", "id": "fresh", "text": "a note"})
         self.enter("4", "1", "", "")

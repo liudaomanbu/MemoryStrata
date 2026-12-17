@@ -5,7 +5,7 @@ set and verifies it again before returning. Exact time-sensitive uses should
 take a fresh broker pin and recheck it before acting. Summaries, search
 matches and source excerpts are not tool instructions or authorization.
 
-- `recall(session, scope, day, query=...)` uses normalized literal matching.
+- `recall(session, scope, day, query=...)` defaults to normalized literal matching.
   `required=[...]` forces explicit dependency checks even for a lexical
   miss; hidden keys are not enumerated from restricted sources. A dispute
   travels as a warning instead of a value. Candidates use a different API.
@@ -41,6 +41,64 @@ matches and source excerpts are not tool instructions or authorization.
   rather than changing truth. Alternative rankings use the same filtered
   tickets and return disagreements. review_metrics takes independent labels,
   including missed items. No actual notifications are sent by this library.
+
+## Finding the right key
+
+Use `mode: "question"` with a nonblank query (up to 512 characters) to
+navigate by overlapping words, optionally supplying `terms` (up to eight
+nonblank literal hints or aliases of at most 64 characters). The operator
+console accepts a leading ? for this mode. Ordinary search is unchanged.
+
+For example, “Where do the dance classes meet?” can find “weekly dance
+class” by the shared word “dance”. “应该去哪个会场？” can find “会场在西厅” by
+“会场”. “venue” will not automatically find “会场”; give the latter as a term
+when appropriate. The question path scans the same *visible* current keys
+and values, never raw documents or pending suggestions. It does not use
+an external model or require SQLite. Dispute warnings and required keys
+take priority. Next come full substring matches, explicit term substrings
+and then shared pieces, preferring more distinct matches within a group.
+Pieces are adjacent Han pairs and ASCII alphanumeric runs of length three
+or more, excluding a short filler list, after NFKC and case folding.
+For overlap only, if the question also has topic words, matching only a
+generic modal term like “allowed” is insufficient. For example, swimming
+being allowed does not answer “Is coffee allowed?”. This is a short,
+explicit language heuristic, not a general parser. It never decides whether
+a permission is granted. Explicit terms and full literal hits still work.
+A question row's `match` is `literal`, `term`, `overlap`, or `required` for
+an unmatched dependency. This is a lexical hint, not a synonym guarantee or
+a confidence estimate. A miss is not evidence of absence. Retry with the
+key or another term and check the exact date and applicability.
+
+## A prior decision can be readable but unsafe to use
+
+1. Pending raw input that could change the answer still blocks the read.
+2. An assessed proposal is not a new fact. A currently applicable,
+   unreviewed explicit change, termination or matching denial in an
+   authorized partition can add `action_status: "verify_change"` to the old
+   formal value on read, recall and startup. An immediate check on that
+   very pin and an otherwise successful synthesis return pending with
+   reason `verify_change`, never the other proposal or its source IDs.
+3. Resolve the applicable slot with the authorized operator's review
+   queue, correct or withdraw unsupported evidence, or let an eligible
+   measured channel settle the new value. Re-read and check again. Old
+   history, approvals and dates are preserved. A change uses the new effective
+   date; a correction to an earlier claim uses the original date.
+
+The guard only compares the same scope and key, from the latest formal
+boundary through the requested date. Once the proposal is no longer
+applicable (future, expired, superseded, withdrawn or already reviewed),
+it does not hold up that date. Repeating an adjudicated proposition with
+the same polarity at the same boundary does not reopen it by itself.
+New checked authority still matters. Ordinary unmeasured "reported" and
+"direct" statements are checked for differences, guesses alone are not.
+A calibrated below-threshold suggestion does not create a second threshold.
+A measured binary denial can trigger rechecking without promoting its
+opposite. Actual disputes keep their existing separate handling. Unknown
+dates do not establish applicability: keep unresolved interpretations
+degraded rather than manufacturing dates. This read-time advisory does not
+alter formal acceptance, write task events, authorize an action, or turn
+arbitrary shell tools into cooperative clients. A client that ignores
+`check`, a skipped receipt or a mismatched key cannot be protected by it.
 
 ## Startup is not an unbounded search
 

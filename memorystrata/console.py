@@ -256,14 +256,21 @@ class Console:
     def search(self):
         client = Client(self.w, self.scope)
         try:
-            query = self.ask("想找的词（留空列出当前概览）：")
-            found = client.call({"action": "recall", "day": self.day(), "query": query})
+            query = self.ask("想找的词（用 ? 或 ？开头按问题查，留空列出当前概览）：")
+            question = query.startswith(("?", "？"))
+            found = client.call({"action": "recall", "day": self.day(),
+                                 "query": query[1:] if question else query,
+                                 "mode": "question" if question else "literal"})
             if found["status"] != "selected":
                 self.say("本次无法提供可靠答案："+show(found["status"]))
                 return
             self.say("仅列出已采信或有争议的结果，执行前须重新核对。")
             for row in found["items"]:
                 label = show(row["value"]) if row["status"] == "ready" else "有争议，不能采信"
+                if row.get("action_status"):
+                    label += "（有未核实的变化，不能照旧执行，请查看待审项）"
+                if row.get("match") == "overlap":
+                    label += "（只匹配了部分词，请核对是否相关）"
                 self.say(row["anchor"]+"："+label)
                 for item in row.get("evidence", []):
                     self.say("  凭据："+item["receipt"])

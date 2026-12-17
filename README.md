@@ -17,6 +17,8 @@ python3 -I memorystrata.pyz project console --home "$HOME/strata-test" --scope e
 
 控制台 2 可直接提交原件与候选，1 审阅，3 查历史和撤回，8 停用。另开终端运行 `python3 -I memorystrata.pyz project connect --home "$HOME/strata-test" --scope example --format codex` 可生成只含普通客户端的本机配置，省略最后两项则是通用 JSON。不会自动改项目或读取历史。见[接口](docs/project-api.md)、[后台处理](docs/worker.md)、[可选钩子](docs/project-hooks.md)、[可信度校准](docs/calibration.md)。无实测依据时先留候选，不编造概率或自动采信门槛。
 
+**可查不等于可照做。** 当前正式值仍可查，但出现待核实的变更时会带 `action_status: verify_change`，使用前的 `memory_check` 不会放行。用 [问题模式](docs/recall.md) 寻找线索，先核对对象、适用条件和日期，再用具体键重读和复验。启动概览并非全部记忆。
+
 **试用边界**：普通桌面只用已获准的低风险资料。应用内权限不能隔离有底层读写权的账号。不要输入真实密钥或把管理终端交给 Agent。高密工作另需验证环境。见[访问边界](docs/access.md)、[备份与恢复](docs/recovery.md)。
 
 ## 底层操作与旧版试验

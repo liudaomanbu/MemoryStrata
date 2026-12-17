@@ -22,5 +22,8 @@ class InstalledTrial(unittest.TestCase):
         self.assertIn("portable_json_and_toml_launch", report["checks"])
         self.assertIn("file_admission_and_worker_rescan", report["checks"])
         self.assertIn("business_project_unchanged", report["checks"])
+        self.assertIn("fresh_reader_change_guard", report["checks"])
+        self.assertIn("question_navigation", report["checks"])
+        self.assertIn("declared_condition_preserved", report["checks"])
         self.assertIn("calibrated_promotion_and_recompute", report["checks"])
         self.assertIn("revoke_backup_paused_restore_resume", report["checks"])

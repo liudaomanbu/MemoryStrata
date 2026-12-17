@@ -65,6 +65,7 @@ letters, digits, dots, underscores or dashes. Do not use free text as IDs.
 {"action":"suggest","id":"msg-1","anchor":"release.strategy","text":"Use blue from June 1.","value":"blue","day":"2031-06-01"}
 {"action":"read","anchor":"release.strategy","day":"2031-06-02"}
 {"action":"recall","query":"blue","day":"2031-06-02"}
+{"action":"recall","query":"Which release strategy applies?","mode":"question","terms":["rollout"],"day":"2031-06-02"}
 {"action":"reflect","anchors":["release.strategy"],"day":"2031-06-02"}
 ```
 
@@ -78,6 +79,15 @@ in that same session before use. A changed generation, date, policy or
 authorization invalidates the pin. Re-read instead of guessing. A historical
 read with `known_at` (UTC) is not a current pin.
 
+A read's `ready` is a statement about the formal record, **not** blanket
+permission to use it. With `action_status: "verify_change"`, the old value
+is still the last confirmed one but its use needs fresh evidence. Even a
+newly issued pin returns `{"status":"pending","reason":"verify_change"}`;
+do not spin on read/check, adopt the competing suggestion, or compile it
+into a view. Resolve the evidence first. See [recall](recall.md) for
+boundaries and question mode. A successful refresh checks context freshness
+only, never these per-decision conditions.
+
 For input not yet understood, separate collection and processing:
 
 ```jsonl
@@ -90,7 +100,12 @@ The last example records **no enduring fact** after inspection. Do not use it
 when unsure. Use degraded/rejected with a reason, retry condition and empty
 claims. To propose a grounded state, supply e.g.
 `{"id":"claim-1","anchor":"feature.mode","fragment":"Use blue","value":"blue","grade":"reported","when":"2031-06-01"}`
-inside claims. The fragment must actually occur in this receipt. Supported
+inside claims. The fragment must actually occur in this receipt. Optional
+`qualifiers` on each proposed claim or on suggest is an array of up to eight
+nonempty literal passages, each at most 512 characters. Retain every listed
+phrase in both fragment and value. The source span still has to occur in
+the actual receipt. It is a submission check, not a second stored account
+of the rule. See [examples and limitations](worker.md). Supported
 kinds: state, stop (no value), event and pattern. A day of unknown cannot
 automatically become effective. Direction is for or against. Do not send
 a score, authority, correction, policy or approval. A trusted host can call
