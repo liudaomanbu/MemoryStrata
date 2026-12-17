@@ -124,7 +124,11 @@ class Digestion(unittest.TestCase):
             def do_POST(self):
                 p = parse(self.rfile.read(int(self.headers["Content-Length"])))
                 payloads.append((self.path, p))
-                result = proposal("blue") if len(payloads) == 1 else {"result": "check"}
+                result = proposal("blue") if len(payloads) <= 3 else {"result": "check"}
+                if len(payloads) == 1:
+                    result["claims"][0]["value"] = "full statement"
+                if len(payloads) == 2:
+                    result["claims"][0]["when"] = "2039-01-01"  # not the date of the source
                 data = stable({"model": "fixture", "choices": [{"finish_reason": "stop", "message": {
                     "role": "assistant", "content": json.dumps(result)}}]})
                 self.send_response(200)
@@ -137,18 +141,21 @@ class Digestion(unittest.TestCase):
             thread.start()
             try:
                 port = str(server.server_port)
-                rid = self.send("a", "use blue")
+                rid = self.send("a", "from 2020-05-02 use blue")
                 answers = iter(["9", "fixture", port, "YES", ""])
                 Console(self.w, "unit", ask=lambda _: next(answers), say=lambda _: None).loop()
                 cmd = [sys.executable, "-B", "-m", "memorystrata", "project", "worker", "--once",
                        "--home", self.w.root, "--scope", "unit", "--local-port", port,
                        "--profile", "digest", "--timeout", "5", "--sample", "1"]
-                for expected in ({"ok": 1}, {"sampled": 1}, {}):
+                for expected in ({"degraded": 1}, {"degraded": 1}, {"ok": 1}, {"sampled": 1}, {}):
                     reply = subprocess.run(cmd, capture_output=True, timeout=45)
                     self.assertEqual(reply.returncode, 0, reply.stderr)
                     self.assertEqual(json.loads(reply.stdout)["results"], expected)
                     self.assertNotIn(b"blue", reply.stdout)
-                self.assertEqual([p for p, _ in payloads], ["/v1/chat/completions"]*2)
+                    if expected == {"degraded": 1}:
+                        self.assertIn(rid, self.book().queue)
+                        self.assertFalse(self.book().claims)
+                self.assertEqual([p for p, _ in payloads], ["/v1/chat/completions"]*4)
                 w = Workspace(self.w.root)
                 self.assertEqual(w.config["profiles"]["local"]["model"], "unspecified")
                 self.assertEqual(operate(w, "unit", {"action": "queue"})["spotchecks"][0]["receipt"], rid)
