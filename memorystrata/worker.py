@@ -142,6 +142,7 @@ class Worker:
         self.client = client
         self.processor = processor
         self.last_retry = None
+        self.retry_before_sample = False
         p = client.session.profile
         require(client.w.config["levels"] == ["private"] and p.process
                 and p.limit == p.automatic == "private", "worker requires an admitted private-only profile")
@@ -234,18 +235,24 @@ class Worker:
         if self.last_retry in failures:
             cut = failures.index(self.last_retry)+1
             failures = failures[cut:]+failures[:cut]
+        # A permanently ambiguous old receipt must not monopolize all idle
+        # attempts. Never delay fresh receipts; dispatch one class per step
+        # so that the caller's remaining attempt budget is still a hard cap.
+        if checks and not current and (not failures or not self.retry_before_sample):
+            ready = [r for r in allowed if r not in book.queue and r not in book.spotchecks]
+            if ready:
+                self.retry_before_sample = bool(failures)
+                chosen = SystemRandom().sample(ready, min(checks, len(ready)))
+                return dict(Counter(self._sample(rid) for rid in chosen))
         slots = current[:limit]+failures[:max(0, limit-len(current))]
         if slots:
             counts = Counter()
             for rid in slots:
                 if rid in failures:
+                    self.retry_before_sample = False
                     self.last_retry = rid
                 counts[self._one(rid)] += 1
             return dict(counts)
-        if checks:
-            ready = [r for r in allowed if r not in book.queue and r not in book.spotchecks]
-            chosen = SystemRandom().sample(ready, min(checks, len(ready)))
-            return dict(Counter(self._sample(rid) for rid in chosen))
         return {}
 
 
