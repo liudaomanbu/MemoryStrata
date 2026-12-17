@@ -81,11 +81,16 @@ class Host:
         ensure(len(matches)==1 and {"memory_read","memory_suggest","memory_start","memory_check"}
                <= set(matches[0]["tools"]), "required tools not discovered by Codex")
 
-    def call(self, name, **args):
+    def call(self, name, *, expect_denied=False, **args):
         result=self.request("mcpServer/tool/call", {"threadId":self.thread,"server":"memorystrata",
                                                   "tool":"memory_"+name,"arguments":args})
-        ensure(not result.get("isError"), "Codex tool failed: "+name)
-        return json.loads(result["content"][0]["text"])
+        payload=json.loads(result["content"][0]["text"])
+        if expect_denied:
+            ensure(result.get("isError") is True and payload=={"status":"denied"},
+                   "expected explicit protocol denial at "+name)
+        else:
+            ensure(not result.get("isError"), "Codex tool failed: "+name)
+        return payload
 
 
 @contextmanager
@@ -161,7 +166,7 @@ def run(root, program, codex):
         old=out["pin"]
     print("First Codex process proposed; separate operator confirmed",flush=True)
     with connected(codex,env,project) as second:
-        ensure(second.call("check",pin=old,day=day)["status"]!="ready","prior process pin reused")
+        ensure(second.call("check",pin=old,day=day,expect_denied=True)["status"]=="denied","prior process pin reused")
         ensure(second.call("start",day=day,required=[key])["items"][0]["value"]=="blue",
                "second Codex process did not see confirmed value")
         r=second.call("read",**opts)
@@ -175,7 +180,7 @@ def run(root, program, codex):
                "unverified change did not stop use")
         cfg=admin(action="config")
         admin(action="pause",policy=cfg["policy"])
-        ensure(second.call("read",**opts)["status"]=="denied","paused workspace still in use")
+        ensure(second.call("read",expect_denied=True,**opts)["status"]=="denied","paused workspace still in use")
     ensure(target.read_bytes()==config, "client config changed unexpectedly")
     return {"result":"passed","synthetic":True,"new_codex_processes":2,"model_turns":0,
             "project_configuration":True,"cross_session_read_write":True,"pause_checked":True}
