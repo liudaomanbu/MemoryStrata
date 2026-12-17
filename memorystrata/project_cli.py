@@ -26,6 +26,7 @@ def register(commands):
         ("mcp", "scoped MCP tools on stdin/stdout"),
         ("worker", "digest the private queue, structured-only unless a local endpoint is approved"),
         ("calibrate", "owner-only measurement preview, publication or channel binding"),
+        ("draft", "owner-only stage, review, or confirm a Markdown state correction"),
         ("intake", "owner-only preview and import of one selected original"),
         ("admin", "trusted owner only: one JSON action on stdin"),
         ("console", "trusted owner only: interactive review and workspace controls"),
@@ -46,6 +47,12 @@ def register(commands):
             p.add_argument("--binding", required=True)
         if verb == "calibrate":
             p.add_argument("--plan", type=Path, required=True)
+            p.add_argument("--approve")
+        if verb == "draft":
+            p.add_argument("--file", type=Path, required=True)
+            p.add_argument("--anchor")
+            p.add_argument("--day")
+            p.add_argument("--reason")
             p.add_argument("--approve")
         if verb == "intake":
             p.add_argument("--file", type=Path, required=True)
@@ -124,6 +131,10 @@ def run(args):
         if args.verb == "calibrate":
             from .measurement import calibrate
             return calibrate(w, args.scope, request(args.plan, 4*1024*1024), approve=args.approve)
+        if args.verb == "draft":
+            from .draft import edit
+            return edit(w, args.scope, args.file, anchor=args.anchor, day=args.day,
+                        reason=args.reason, approve=args.approve)
         if args.verb == "intake":
             from .intake import intake
             return intake(w, args.scope, path=args.file, external=args.id, level=args.level,

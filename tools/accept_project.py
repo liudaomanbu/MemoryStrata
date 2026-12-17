@@ -227,6 +227,26 @@ class Trial:
             check(view["status"] == "compiled" and view["citations"] == after["items"], "missing citations")
         self.checks.append("startup_budget_citations_index_removal")
 
+    def draft(self):
+        # Correct an earlier boundary without replacing the later reality.
+        path = self.root/"operator.md"
+        target = ("--file", str(path))
+        self.command("draft", None, *target, "--anchor", KEY, "--day", EARLY)
+        path.write_bytes(path.read_bytes().replace(b"\nblue\n", b"\nnavy\n"))
+        opts = [*target, "--reason", "transcription"]
+        plan = self.command("draft", None, *opts)
+        check(plan["before"] == "blue" and plan["after"] == "navy" and plan["until"] == LATE,
+              "wrong draft boundary")
+        opts.extend(["--approve", plan["approve"]])
+        with self.session(True) as ai:
+            check(ai("read", day=EARLY, anchor=KEY)["value"] == "blue", "unapproved edit escaped")
+            check(self.command("draft", None, *opts)["status"] == "recorded", "draft not published")
+            self.decisions += 1
+            check(self.command("draft", None, *opts)["status"] == "already_recorded", "draft duplicated")
+            check(ai("read", day=EARLY, anchor=KEY)["value"] == "navy", "draft not visible")
+            check(ai("read", day=LATE, anchor=KEY)["value"] == "green", "future boundary lost")
+        self.checks.append("owner_markdown_correction")
+
     def tasks(self):
         args = {"task": "switch", "level": "private"}
         note = {"goal": "verify switch", "next": "run tests", "ruled_out": "stale docs",
@@ -302,6 +322,8 @@ class Trial:
         self.admin("resume", policy=cfg["policy"])
         answer = self.command("send", {"action": "read", "anchor": KEY, "day": LATE})
         check(answer["value"] == "green", "restored conclusion wrong")
+        check(self.command("send", {"action": "read", "anchor": KEY, "day": EARLY})["value"] == "navy",
+              "lost reviewed Markdown correction")
         self.checks.append("revoke_backup_paused_restore_resume")
 
     def run(self):
@@ -315,6 +337,7 @@ class Trial:
         self.intake()
         self.memory()
         self.search()
+        self.draft()
         self.tasks()
         self.confidence()
         self.recovery()
