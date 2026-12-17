@@ -362,6 +362,17 @@ class Book:
                 card["until"] = (date.fromisoformat(when)+timedelta(days=1)).isoformat()
         return card
 
+    def needs_review(self, key):
+        card = self.effective(key)
+        if card["status"] != "candidate" or card["review"] is None:
+            return card["status"] in ("candidate", "disputed", "pending")
+        # The same explicitly rejected statement is not a fresh request.
+        reviewed = self.events[card["review"]]["data"]["reviewed"]
+        denied = {option(self.claims[item]) for item in reviewed if self.claims[item]["direction"] == "for"}
+        return any(item not in reviewed and self.claims[item]["direction"] == "for"
+                   and (self.claims[item]["authority"] or option(self.claims[item]) not in denied)
+                   for item in card["active"])
+
     def effective(self, key):
         card = self.cards[key]
         decision = card.get("review")

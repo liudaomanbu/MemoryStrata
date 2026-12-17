@@ -83,7 +83,7 @@ def operate(w: Workspace, scope, request):
         cards["pending"] = [{"receipt": uid, **info} for uid, info in b.queue.items()
                             if b.events[uid]["scope"] == scope]
         cards["candidates"] = [{"anchor": k[1], "when": k[2]} for k, c in b.cards.items()
-                               if k[0] == scope and c["status"] == "candidate"]
+                               if k[0] == scope and c["status"] == "candidate" and b.needs_review(k)]
         # Low-authority corrections do not automatically undo human
         # confirmation, but the reviewer still needs a way to discover them.
         cards["new_evidence"] = []
