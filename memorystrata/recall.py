@@ -144,12 +144,18 @@ def _trim(rows, line_limit, budget):
     # UTF-8 byte count is a conservative budget for byte-fallback tokenizers,
     # not a guarantee for every host tokenizer or surrounding protocol.
     output = []
-    lines = 0
+    lines, used = 0, 2  # canonical JSON array brackets
     for row in rows:
         count = _lines(row)
-        if lines+count <= line_limit and len(stable(output+[row])) <= budget:
+        if lines+count > line_limit:
+            continue
+        # stable(list) joins individually canonicalized rows with a single
+        # ASCII comma. Measure each prospective row once, not every prefix.
+        extra = len(stable(row)) + bool(output)
+        if used+extra <= budget:
             output.append(row)
             lines += count
+            used += extra
     return output
 
 
@@ -195,10 +201,6 @@ class Navigator:
                     words[key] = fold(key + "\n" + row.get("value", ""))
                     heats[key] = fsum(attention(b, scope, key, valid_at, half_life)["heat"]
                                       for b in allowed.values())
-                header = {"format": "literal-trigram-v1", "scope": scope, "day": valid_at,
-                          "levels": sorted(allowed), "policy": gate.policy, "model": session.profile.model,
-                          "embedding": None, "dimension": 0, "pool": None,
-                          "view": sha(stable(rows))}
                 term = fold(query)
                 scores = {}
                 if mode == "question":
@@ -207,6 +209,10 @@ class Navigator:
                     for key in hits | set(required):
                         rows[key]["match"] = scores[key][2] if key in scores else "required"
                 elif index is not None and not any(map(protected_level, allowed)):
+                    header = {"format": "literal-trigram-v1", "scope": scope, "day": valid_at,
+                              "levels": sorted(allowed), "policy": gate.policy, "model": session.profile.model,
+                              "embedding": None, "dimension": 0, "pool": None,
+                              "view": sha(stable(rows))}
                     if build:
                         index.build(header, words)
                     hits = index.find(header, words, term)
