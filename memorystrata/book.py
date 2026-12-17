@@ -350,8 +350,8 @@ class Book:
         positives = [c for c in live if c["direction"] == "for"]
         negatives = [c for c in live if c["direction"] == "against"]
         qualifies = set(estimate["qualified"])
-        # Explicitly rejected propositions cannot revive through another
-        # paraphrase at this exact boundary. A real change has a new key.
+        # Previously rejected structured options (not arbitrary synonyms)
+        # are excluded at this exact time boundary.
         rejected = {option(self.claims[x]) for x in reviewed
                     if self.claims[x]["direction"] == "for"} if review and not manual else set()
         scoped = decision.get("attestation", {}).get("format") == "rejection-1"
