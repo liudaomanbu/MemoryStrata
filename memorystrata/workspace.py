@@ -148,12 +148,16 @@ class Workspace:
         except (Invalid, OSError):
             return False
 
-    def change(self, *, cfg=None, paused=None):
+    def change(self, *, cfg=None, paused=None, expected_heads=None):
         with locked(self.lockfile):
             require(not (self.root/"incomplete").exists() and not (self.root/"quarantined").exists(),
                     "incomplete or quarantined workspace")
             fresh = Workspace(self.root)
             require(fresh.policy == self.policy, "refresh policy before editing")
+            if expected_heads is not None:
+                books, stamp = fresh.broker._snapshot()
+                require(expected_heads == {level: book.version for level, book in books.items()}
+                        and fresh.broker._current(stamp), "ledger changed before configuration")
             cfg = self.config if cfg is None else cfg
             validate_config(cfg)
             require(cfg["levels"] == self.config["levels"] and cfg["scopes"] == self.config["scopes"],

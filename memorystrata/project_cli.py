@@ -25,6 +25,7 @@ def register(commands):
         ("serve", "scoped JSON Lines session on stdin/stdout"),
         ("mcp", "scoped MCP tools on stdin/stdout"),
         ("worker", "digest the private queue, structured-only unless a local endpoint is approved"),
+        ("calibrate", "owner-only measurement preview, publication or channel binding"),
         ("intake", "owner-only preview and import of one selected original"),
         ("admin", "trusted owner only: one JSON action on stdin"),
         ("console", "trusted owner only: interactive review and workspace controls"),
@@ -43,6 +44,9 @@ def register(commands):
             p.add_argument("--root", type=Path, help="approved project directory for optional hook config")
         if verb == "hook":
             p.add_argument("--binding", required=True)
+        if verb == "calibrate":
+            p.add_argument("--plan", type=Path, required=True)
+            p.add_argument("--approve")
         if verb == "intake":
             p.add_argument("--file", type=Path, required=True)
             p.add_argument("--id", required=True)
@@ -59,7 +63,7 @@ def register(commands):
             p.add_argument("--timeout", type=int, default=60)
             p.add_argument("--sample", type=int, default=0, help="extra checks per idle round")
             p.add_argument("--local-port", type=int, help="previously approved loopback model port")
-        if verb in ("send", "serve", "mcp", "worker"):
+        if verb in ("send", "serve", "mcp", "worker", "connect"):
             p.add_argument("--profile", default="local")
         if verb in ("admin", "send"):
             p.add_argument("--from", dest="input", type=Path, help="explicit JSON request file instead of stdin")
@@ -90,6 +94,8 @@ def connection(c, program, interpreter):
     py, app = Path(interpreter).absolute(), Path(program).resolve(strict=True)
     require(py.is_file() and app.is_file() and app.suffix == ".pyz", "check the installation")
     args = ["-I", str(app), "project", "mcp", "--home", str(c.w.root), "--scope", c.scope]
+    if c.profile != "local":
+        args += ["--profile", c.profile]
     require(all(unicodedata.category(ch) not in ("Cc", "Cf", "Cs", "Zl", "Zp")
                 for value in [str(py), *args] for ch in value), "unsupported path characters")
     return {"command": str(py), "args": args}
@@ -115,6 +121,9 @@ def run(args):
             from .hook import dispatch
             return dispatch(args.home, args.scope, args.binding, sys.stdin.buffer)
         w = Workspace(args.home)
+        if args.verb == "calibrate":
+            from .measurement import calibrate
+            return calibrate(w, args.scope, request(args.plan, 4*1024*1024), approve=args.approve)
         if args.verb == "intake":
             from .intake import intake
             return intake(w, args.scope, path=args.file, external=args.id, level=args.level,
@@ -126,10 +135,11 @@ def run(args):
         if args.verb == "admin":
             return operate(w, args.scope, request(args.input, 48*1024*1024))
         if args.verb == "connect":
-            c = Client(w, args.scope)
+            c = Client(w, args.scope, args.profile)
             try:
                 entry = connection(c, getattr(__loader__, "archive", None), sys.executable)
                 if args.format == "hooks":
+                    require(c.profile == "local", "hooks accept only the ordinary profile")
                     from .hook import template
                     return template(c, entry, args.root)
                 require(args.root is None, "--root only applies to hook setup")

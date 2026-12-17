@@ -31,15 +31,15 @@ def calibration():
         rows.append({"actual": x, "role": "prior"})
         for guess in [x]*4+[y]:
             rows.append({"actual": x, "role": "train", "source": "pair", "read": guess})
-    samples = [{"id": f"sample-{i}", "op": "audit", "data": {"anchor": "transport", "sample": {
-        **r, "event": f"test-{i}", "channel": "random", "basis": "synthetic fixture",
-    }}} for i, r in enumerate(rows)]
+    for label in ("A", "B"):
+        rows.append({"actual": label, "read": label, "role": "test", "source": "pair"})
+    samples = [{**r, "event": f"test-{i}", "channel": "random", "basis": "synthetic fixture"}
+               for i, r in enumerate(rows)]
     cfg = {"groups": {"pair": {"axis": "joint", "conditions": "text",
                                "version": "v1", "grade": "direct"}},
            "labels": ["A", "B"], "threshold": .75, "basis": "experiment only", "mode": "joint"}
-    publish = {"id": "p-one", "op": "parameters", "data": {"anchor": "transport", "config": cfg,
-               "previous": None, "audits": [r["id"] for r in samples]}}
-    return samples+[publish]
+    return {"action": "publish", "anchor": "transport", "config": cfg,
+            "previous": None, "batch": "p-one", "samples": samples}
 
 
 class Trial:
@@ -250,24 +250,36 @@ class Trial:
         self.checks.append("task_handoff_pause_confirm")
 
     def confidence(self):
-        cfg = self.admin("config")
-        cfg["config"]["profiles"]["local"]["source"] = "pair"
-        self.admin("configure", config=cfg["config"], policy=cfg["policy"])
-        events = calibration()
-        self.publish(*events)
+        def apply_plan(plan, expected):
+            path = self.root/"operator plan.json"
+            path.write_bytes(line(plan))
+            preview = self.command("calibrate", None, "--plan", str(path))
+            check(preview["status"] == "preview", "missing operator preview")
+            result = self.command("calibrate", None, "--plan", str(path), "--approve", preview["approve"])
+            check(result["status"] == expected, "calibration or channel was not recorded")
+            return preview
+
+        plan = calibration()
+        report = apply_plan(plan, "published")
+        check(report["tests"]["test"]["random"]["n"] == 2, "testing role missing")
+        apply_plan({"action": "bind", "anchor": "transport", "model": "v1",
+                    "profile": "measured", "source": "pair"}, "bound")
+        entry = self.command("connect", None, "--profile", "measured")["mcpServers"]["memorystrata"]
+        ordinary = self.launch
+        self.launch = [entry["command"], *entry["args"]]
         with self.session(True) as ai:
             now = dict(anchor="transport", day=LATE)
             ai("suggest", id="measurement", **now, text="Transport A", value="A", grade="direct")
             answer = ai("read", **now)
             check(answer["value"] == "A" and answer["confidence"] == .8 and answer["review"] is None,
                   "expected synthetic auto-publication")
-            next_batch = events[-1]
-            next_batch["id"] = "p-two"
-            next_batch["data"].update(previous="p-one")
-            next_batch["data"]["config"]["threshold"] = .95
-            self.publish(next_batch)
+            plan.update(batch="p-two", previous="p-one")
+            plan["config"]["threshold"] = .95
+            affected = apply_plan(plan, "published")["recalculated"]
+            check(affected[0]["next"] == "candidate", "operator not warned about a demotion")
             check(ai("read", **now)["status"] == "absent", "stale computed answer")
             check(ai("read", anchor=KEY, day=LATE)["value"] == "green", "unrelated decision changed")
+        self.launch = ordinary
         self.checks.append("calibrated_promotion_and_recompute")
 
     def recovery(self):

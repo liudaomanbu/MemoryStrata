@@ -89,7 +89,7 @@ class Client:
         if op == "source":
             return g.raw(s, scope, a["level"], a["receipt"])
         if op == "capture":
-            return g.collect(s, scope, a["id"], a["text"], edition=a.get("edition", "v1"),
+            return g.collect(s, scope, a["id"], a["text"], edition=a.get("edition", s.profile.edition),
                              context=a.get("context"))
         if op == "assess":
             return g.assess(s, scope, a.pop("level"), a.pop("id"), a)
@@ -111,7 +111,8 @@ class Client:
         # Never route the text and its proposed derivatives to different levels.
         require(level == highest(self.w.config["scopes"][scope], s.taint, screen(a["text"])),
                 "classification disagreement")
-        received = g.collect(s, scope, a["id"], a["text"], targets=[a["anchor"]])
+        received = g.collect(s, scope, a["id"], a["text"], targets=[a["anchor"]],
+                             edition=s.profile.edition)
         if received["status"] != "received":
             return received
         rid = received["receipt"]

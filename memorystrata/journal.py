@@ -186,6 +186,38 @@ def read_snapshot(s, *, version=None, known_at=None):
     return snapshot, head, book
 
 
+def validate_lineage(book, event):
+    """New writes cannot relabel a measured group or repurpose an audit."""
+    op = event.get("op")
+    if op not in ("audit", "parameters"):
+        return
+    data = event.get("data")
+    require(type(data) is dict and name(data.get("anchor")), "measurement anchor required")
+    for old in book.events.values():
+        prior = old["data"]
+        if old["op"] != op or old["scope"] != event.get("scope"):
+            continue
+        if op == "audit":
+            sample, origin = data.get("sample"), prior["sample"]
+            require(type(sample) is dict, "sample object required")
+            if origin["event"] == sample.get("event"):
+                require(all(origin[k] == sample.get(k) for k in ("role", "channel")),
+                        "measurement cannot switch split or channel")
+                if prior["anchor"] == data["anchor"]:
+                    require(origin == sample, "measurement changed; use a new checked event")
+        else:
+            # A collection profile may be used on more than one field in
+            # this scope. A group ID must keep its measurement identity.
+            cfg = data.get("config")
+            require(type(cfg) is dict and type(cfg.get("groups")) is dict, "measurement groups required")
+            for key, group in cfg["groups"].items():
+                previous = prior["config"]["groups"].get(key)
+                if previous:
+                    require(type(group) is dict and all(group.get(k) == previous[k]
+                            for k in ("axis", "version", "conditions", "grade")),
+                            "use a new group for a different axis, version, condition or grade")
+
+
 class Journal:
     """Owner-only interface. Broker sessions must use narrower operations."""
 
@@ -217,6 +249,7 @@ class Journal:
             if expected is not None and (type(expected) is not int or expected != old):
                 raise Stale("refresh the project base before committing")
             event = parse(stable(event))
+            validate_lineage(book, event)
             if event.get("op") == "review" and isinstance(event.get("data"), dict):
                 if "attestation" not in event["data"]:
                     event["data"]["attestation"] = attestation(book, event, head.level)
