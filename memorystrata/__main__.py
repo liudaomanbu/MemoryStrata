@@ -1,16 +1,22 @@
-"""Command line for the offline synthetic-memory preview."""
+"""Local operator CLI. Markdown/Git by default; --db explicitly selects legacy SQLite."""
 import argparse
 from pathlib import Path
 import platform
-import sqlite3
+import shutil
 import sys
 from tempfile import TemporaryDirectory
 
-from . import __version__, demo, storage
+from . import __version__, authority
 from .ledger import Invalid, replay
 from .wire import decode, encode, require, sha
 
 MAX_INPUT = 64 * 1024 * 1024
+
+
+def _destination(p):
+    targets = p.add_mutually_exclusive_group()
+    targets.add_argument("--repo", type=Path, help="Markdown/Git authority (default: ~/.memorystrata.git)")
+    targets.add_argument("--db", type=Path, help="explicit legacy SQLite ledger, not an index")
 
 
 def parser():
@@ -23,12 +29,15 @@ def parser():
     d.add_argument("--git", action="store_true", help="also exercise real Markdown/Git")
     isolation = cmds.add_parser("isolation-demo", help="run synthetic application-boundary tests; no OS isolation")
     isolation.add_argument("--out", type=Path, help="keep only synthetic artifacts in a new directory")
-    new = cmds.add_parser("init", help="create a new, empty SQLite ledger")
-    new.add_argument("--db", type=Path, required=True)
+    migrate = cmds.add_parser("migrate", help="copy and verify one legacy ledger without editing it")
+    migrate.add_argument("--from-db", type=Path, required=True)
+    migrate.add_argument("--repo", type=Path, required=True, help="new Markdown/Git target")
+    new = cmds.add_parser("init", help="create a new ledger")
+    _destination(new)
     new.add_argument("--level", choices=["private","sensitive"], default="private")
     for name in ("apply", "query", "evidence", "status", "scan", "export", "restore"):
         sub = cmds.add_parser(name)
-        sub.add_argument("--db", type=Path, required=True)
+        _destination(sub)
         if name in ("query", "evidence"):
             cutoff = sub.add_mutually_exclusive_group()
             cutoff.add_argument("--version", type=int)
@@ -71,7 +80,7 @@ def parser():
             cutoff.add_argument("--version", type=int)
             cutoff.add_argument("--known-at")
     for name in ("git-restore", "git-export"):
-        sub = cmds.add_parser(name, help="optional immutable Markdown/Git migration bridge")
+        sub = cmds.add_parser(name, help="Markdown/Git migration alias")
         sub.add_argument("--repo", type=Path, required=True)
         if name == "git-export":
             sub.add_argument("--out", type=Path, required=True)
@@ -99,12 +108,18 @@ def write_file(path, data):
 def _run(args):
     cmd = args.command
     if cmd == "doctor":
+        try:
+            import sqlite3
+            version = sqlite3.sqlite_version
+        except ImportError:
+            version = None
         return {
-            "python": platform.python_version(), "sqlite": sqlite3.sqlite_version,
+            "python": platform.python_version(), "sqlite": version, "git": bool(shutil.which("git")),
             "os": platform.system(), "machine": platform.machine(),
-            "runtime": "standard library; Git only for optional bridge",
+            "runtime": "Python 3.11+ and Git 2.28+; SQLite optional for legacy data and experiments",
         }
     if cmd == "demo":
+        from . import demo
         if args.out:
             args.out.mkdir(mode=0o700)
             return demo.run(args.out, git=args.git)
@@ -142,18 +157,25 @@ def _run(args):
         if cmd == "git-restore":
             return {"published_git_commit": git_bridge.import_git(args.repo, read_file(args.input))}
         return write_file(args.out, git_bridge.export_git(args.repo))
+    if cmd == "migrate":
+        return authority.migrate(args.from_db, args.repo)
+    if args.db is None:
+        store, path, name = authority, args.repo or authority.default_path(), "markdown-git"
+    else:
+        from . import storage
+        store, path, name = storage, args.db, "legacy-sqlite"
     if cmd == "init":
-        storage.initialize(args.db, args.level)
-        return {"published": 0, "level": args.level}
+        store.initialize(path, args.level)
+        return {"authority": name, "published": 0, "level": args.level}
     if cmd == "restore":
-        return storage.restore(args.db, read_file(args.input))
+        return store.restore(path, read_file(args.input))
     if cmd == "apply":
-        return storage.commit(args.db, decode(read_file(args.input)))
+        return store.commit(path, decode(read_file(args.input)))
     if cmd == "export":
-        return write_file(args.out, storage.export(args.db))
-    snapshot, head = storage.load(args.db)
+        return write_file(args.out, store.export(path))
+    snapshot, head = store.load(path)
     if cmd == "status":
-        return {"level": head.level, "published": head.version, **head.progress()}
+        return {"authority": name, "level": head.level, "published": head.version, **head.progress()}
     if cmd == "scan":
         end = head.version if args.through is None else args.through
         require(0 <= args.after <= end <= head.version, "cursor outside snapshot; enumerate again")
@@ -174,10 +196,17 @@ def main(argv=None):
         return 2
     args = parser().parse_args(argv)
     try:
-        result = _run(args)
+        try:
+            result = _run(args)
+        except Exception as error:
+            # SQLite is not required or imported for the normal Git path.
+            sqlite = sys.modules.get("sqlite3")
+            if sqlite is not None and isinstance(error, sqlite.Error):
+                raise Invalid("invalid or inaccessible legacy SQLite ledger") from error
+            raise
         sys.stdout.buffer.write(encode(result) + b"\n")
         return 0
-    except (Invalid, OSError, sqlite3.Error) as exc:
+    except (Invalid, OSError, ImportError) as exc:
         print(f"memorystrata: {exc}", file=sys.stderr)
         return 1
 

@@ -1,4 +1,4 @@
-"""Optional real Markdown/Git importer/exporter. No Git required for SQLite."""
+"""Verified Markdown/Git publication and portable import/export."""
 from __future__ import annotations
 
 from base64 import b64encode
@@ -17,7 +17,7 @@ REF = "refs/heads/published"
 MAX_TREE_BYTES = 64 * 1024 * 1024
 
 
-def _git(path, *args, data=None, index=None, init=False):
+def _git(path, *args, data=None, index=None, init=False, cwd=None):
     system = ("PATH", "SYSTEMROOT", "WINDIR", "TMPDIR", "TEMP", "TMP")
     env = {key: os.environ[key] for key in system if key in os.environ}
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
@@ -31,9 +31,9 @@ def _git(path, *args, data=None, index=None, init=False):
         cfg.append("--git-dir=" + str(Path(path).resolve()))
     try:
         return subprocess.run(cfg + list(args), input=data, env=env, capture_output=True, check=True,
-                              timeout=60).stdout
+                              timeout=60, cwd=cwd).stdout
     except FileNotFoundError as exc:
-        raise Invalid("Git 2.28+ required only for the Markdown/Git bridge") from exc
+        raise Invalid("Git 2.28+ required for the Markdown ledger") from exc
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         raise Invalid(f"Git operation failed: {args[0]}") from exc
 
@@ -70,16 +70,25 @@ def _files(s):
 def _stage(root, snapshot, parent=None):
     # Build a new, unreachable tree in an isolated index. Readers continue
     # to pin their current ref even while another process stages its tree.
-    with TemporaryDirectory(prefix="strata-index-") as work:
+    with TemporaryDirectory(prefix="strata-index-", dir=Path(root).resolve()) as work:
         index = Path(work).resolve() / "index"
-        entries = []
-        for name, data in sorted(_files(snapshot).items()):
-            oid = _git(root, "hash-object", "-w", "--stdin", data=data).strip()
-            entries.append(b"100644 " + oid + b"\t" + name.encode() + b"\0")
+        files = _files(snapshot)
+        # Do not use user paths, git filters, or a worktree. Batch blobs by
+        # feeding Git generated filenames only. The temporary directory is
+        # private and inside the same partition; this trades transient disk space for bounded process count.
+        names = sorted(files)
+        numbers = [str(i) for i in range(len(names))]
+        for name, number in zip(names, numbers, strict=True):
+            (index.parent / number).write_bytes(files[name])
+        oids = _git(root, "hash-object", "-w", "--no-filters", "--stdin-paths",
+                    data="".join(i + "\n" for i in numbers).encode(), cwd=index.parent).splitlines()
+        require(len(oids) == len(names), "incomplete object write")
+        entries = [b"100644 " + oid + b"\t" + name.encode() + b"\0"
+                   for name, oid in zip(names, oids, strict=True)]
         _git(root, "update-index", "-z", "--index-info", data=b"".join(entries), index=index)
         tree = _git(root, "write-tree", index=index).strip().decode("ascii")
         parents = ("-p", parent) if parent else ()
-        commit = _git(root, "commit-tree", tree, *parents, "-m", "Publish synthetic portable snapshot").strip().decode("ascii")
+        commit = _git(root, "commit-tree", tree, *parents, "-m", "Publish verified ledger snapshot").strip().decode("ascii")
     require(_read(root, commit) == package(snapshot), "git readback differs")
     return commit
 
