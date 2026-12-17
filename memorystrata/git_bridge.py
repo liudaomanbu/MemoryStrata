@@ -184,10 +184,20 @@ def _parse(files):
     return payload
 
 
-def _read(path, oid):
+def archive_bytes(path, oid):
+    # A commit (not the tree expression) also pins the archive timestamp.
+    # Read the actual tree on every access, including warm-cache hits.
     require(re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", oid), "invalid Git object identity")
-    raw = _git(path, "archive", "--format=tar", oid + "^{tree}")
+    raw = _git(path, "archive", "--format=tar", oid)
     require(len(raw) <= MAX_TREE_BYTES, "Git tree too large for this experiment")
+    return raw
+
+
+def _read(path, oid):
+    return parse_archive(archive_bytes(path, oid))
+
+
+def parse_archive(raw):
     files = {}
     try:
         # Do not extract paths or honor symlinks, permissions, or devices.
