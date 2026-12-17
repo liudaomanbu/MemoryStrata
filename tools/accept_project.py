@@ -1,0 +1,304 @@
+"""Run the installed read/write path outside the source tree, on temporary synthetic data."""
+import argparse
+from contextlib import contextmanager
+import json
+from pathlib import Path
+import subprocess as sp
+import sys
+from tempfile import TemporaryDirectory
+from time import perf_counter
+
+
+EARLY, LATE = "2020-04-01", "2020-04-02"
+KEY = "release.strategy"
+
+
+def check(expression, hint):
+    # Keep validation active even under python -O.
+    if not expression:
+        raise RuntimeError(hint)
+
+
+def line(data):
+    return json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")+b"\n"
+
+
+def calibration():
+    """Fictitious counts; never seed an installed workspace with these numbers."""
+    rows = []
+    for x, y in (("A", "B"), ("B", "A")):
+        rows.append({"actual": x, "role": "prior"})
+        for guess in [x]*4+[y]:
+            rows.append({"actual": x, "role": "train", "source": "pair", "read": guess})
+    samples = [{"id": f"sample-{i}", "op": "audit", "data": {"anchor": "transport", "sample": {
+        **r, "event": f"test-{i}", "channel": "random", "basis": "synthetic fixture",
+    }}} for i, r in enumerate(rows)]
+    cfg = {"groups": {"pair": {"axis": "joint", "conditions": "text",
+                               "version": "v1", "grade": "direct"}},
+           "labels": ["A", "B"], "threshold": .75, "basis": "experiment only", "mode": "joint"}
+    publish = {"id": "p-one", "op": "parameters", "data": {"anchor": "transport", "config": cfg,
+               "previous": None, "audits": [r["id"] for r in samples]}}
+    return samples+[publish]
+
+
+class Trial:
+    def __init__(self, root, program):
+        self.root = root
+        self.program = program
+        self.work = root/"client project"
+        self.work.mkdir()
+        self.home = root/"test vault"
+        self.checks = []
+        self.timings = {}
+        self.decisions = 0
+
+    def args(self, verb):
+        return [sys.executable, "-I", str(self.program), "project", verb,
+                "--home", str(self.home)]+([] if verb == "restore" else ["--scope", "sample"])
+
+    def command(self, verb, request=None, *extra, fails=False):
+        res = sp.run(self.args(verb)+list(extra), cwd=self.work, timeout=120, capture_output=True,
+                     input=b"" if request is None else line(request))
+        if fails:
+            check(res.returncode == 1 and b"memorystrata: " in res.stderr and not res.stdout,
+                  "a refused command must report failure without output")
+            return
+        check(not res.returncode, f"{verb}: {res.stderr.decode('utf-8', errors='replace')}")
+        return json.loads(res.stdout)
+
+    def admin(self, action, *, fails=False, **args):
+        return self.command("admin", {"action": action, **args}, fails=fails)
+
+    def version(self):
+        return self.admin("status")["version"]
+
+    def publish(self, *events, fails=False):
+        return self.admin("submit", expected=self.version(), events=list(events), fails=fails)
+
+    def decide(self, day, choose, *, old=None):
+        args = {"anchor": KEY, "when": day}
+        current = old or self.admin("review", **args)
+        recorded = self.admin("decide", **args, ticket=current["ticket"], choose=choose,
+                              reason="compared the original fixture", fails=old is not None)
+        if old is None:
+            check(recorded["status"] == "recorded", "owner confirmation missing")
+            self.decisions += 1
+
+    @contextmanager
+    def session(self, mcp=False):
+        with sp.Popen(self.args("mcp" if mcp else "serve"), cwd=self.work,
+                      stdin=sp.PIPE, stdout=sp.PIPE) as p:
+            number = 0
+
+            def raw(payload, reply=True):
+                p.stdin.write(line(payload))
+                p.stdin.flush()
+                if reply:
+                    return json.loads(p.stdout.readline())
+
+            def rpc(method, **params):
+                nonlocal number
+                number += 1
+                frame = raw({"jsonrpc": "2.0", "method": method, "id": number, "params": params})
+                check(frame["id"] == number, "out-of-order RPC reply")
+                return frame["result"]
+
+            def call(action, **args):
+                if mcp:
+                    block = rpc("tools/call", name="memory_"+action, arguments=args)
+                    return json.loads(block["content"][0]["text"])
+                return raw({"action": action, **args})
+
+            try:
+                if mcp:
+                    hello = rpc("initialize", protocolVersion="2025-11-25", capabilities={},
+                                clientInfo={"name": "fixture", "version": "1"})
+                    check(hello["protocolVersion"] == "2025-11-25", "wrong protocol")
+                    raw({"jsonrpc": "2.0", "method": "notifications/initialized"}, reply=False)
+                    names = {t["name"] for t in rpc("tools/list")["tools"]}
+                    check({"memory_suggest", "memory_read", "memory_check"} <= names and
+                          not names.intersection({"memory_decide", "memory_submit", "memory_pause"}),
+                          "bad tools boundary")
+                yield call
+            finally:
+                p.stdin.close()
+                try:
+                    check(p.wait(timeout=30) == 0, "session did not exit cleanly")
+                except sp.TimeoutExpired:
+                    p.kill()
+                    raise
+
+    def memory(self):
+        candidate = dict(id="first", anchor=KEY, day=EARLY, value="blue", text="先采用 blue，后续另议。")
+        now = dict(anchor=KEY, day=LATE)
+        with self.session(True) as m:
+            first = m("suggest", **candidate)
+            check(first["status"] == "assessed" and m("suggest", **candidate) == first, "not idempotent")
+            check(m("read", **now) == {"status": "absent"}, "untested candidate leaked")
+            check(not m("recall", query="blue", day=LATE)["items"], "candidate in search")
+            check(self.admin("receipt", id=first["receipt"])["data"]["text"] == candidate["text"],
+                  "original did not round-trip")
+            self.decide(EARLY, first["claim"])
+        self.checks.append("mcp_capture_candidate_review")
+        with self.session() as ai:
+            check(ai("decide")["status"] == "denied", "client got owner access")
+            before = perf_counter()
+            a = ai("read", **now)
+            self.timings["read_ms"] = round((perf_counter()-before)*1000, 2)
+            check(a["value"] == "blue" and a["review"] and a["confidence"] is None, "wrong manual answer")
+            pin = dict(day=LATE, pin=a["pin"])
+            check(ai("check", **pin)["status"] == "ready", "fresh pin rejected")
+            with self.session(True) as other:
+                raw = other("capture", id="second", text="Use green from the next day.")
+            check(ai("check", **pin)["status"] == "pending", "stale pin passed")
+            check(ai("read", **now) == {"status": "pending"}, "old value returned during a gap")
+            ref = {"level": "private", "receipt": raw["receipt"]}
+            check(ai("assess", **ref, id="down", outcome="degraded", reason="unavailable",
+                     retry="after recovery", claims=[])["status"] == "degraded", "wrong gap state")
+        with self.session(True) as ai:
+            pending = ai("pending", level="private")["items"]
+            check(len(pending) == 1 and pending[0]["receipt"] == raw["receipt"] and
+                  pending[0]["status"] == "degraded" and pending[0]["untrusted"], "cannot rescan")
+            proposal = dict(id="next", anchor=KEY, when=LATE, fragment="Use green",
+                            value="green", grade="reported")
+            check(ai("assess", **ref, id="recovered", outcome="ok",
+                     claims=[proposal])["status"] == "ok", "failed to resume")
+            self.decide(LATE, "next")
+            check(ai("read", **now)["value"] == "green" and
+                  ai("read", anchor=KEY, day=EARLY)["value"] == "blue", "timeline lost")
+            version = self.version()
+            old = self.admin("review", anchor=KEY, when=LATE)
+            wrong = ai("suggest", id="third", **now, text="Use amber instead", value="amber")
+            self.decide(LATE, wrong["claim"], old=old)
+            self.decide(LATE, wrong["claim"])
+            check(ai("read", **now)["value"] == "amber", "correction not applied")
+            self.admin("withdraw", id="retire", claims=[wrong["claim"]], expected=self.version(),
+                       reason="fixture correction was a test entry")
+            check(ai("read", **now)["status"] == "disputed", "retracted human answer silently survived")
+            self.decide(LATE, "next")
+            prior = self.admin("history", anchor=KEY, version=version)
+            check(prior["timeline"][-1]["value"] == "green", "history changed")
+            check(ai("read", **now)["value"] == "green", "reconfirmation missing")
+        self.checks.extend(["freshness_gap_rescan", "dated_change_correction_withdrawal", "approval_replay"])
+
+    def search(self):
+        with self.session(True) as ai:
+            required = {"required": [KEY], "day": LATE}
+            check(ai("start", **required)["items"][0]["value"] == "green", "lost startup context")
+            check(ai("recall", **required, budget=2)["status"] == "budget_exceeded", "silent truncation")
+            self.admin("index", profile="local", day=LATE)
+            before = ai("recall", day=LATE, query="green")
+            files = list((self.home/"cache").glob("*.sqlite"))
+            check(len(files) == 1, "no disposable index")
+            files[0].unlink()
+            after = ai("recall", day=LATE, query="green")
+            check(after == before and after["items"][0]["evidence"], "depends on cache")
+            view = ai("reflect", anchors=[KEY], day=LATE)
+            check(view["status"] == "compiled" and view["citations"] == after["items"], "missing citations")
+        self.checks.append("startup_budget_citations_index_removal")
+
+    def tasks(self):
+        args = {"task": "switch", "level": "private"}
+        note = {"goal": "verify switch", "next": "run tests", "ruled_out": "stale docs",
+                "constraints": "offline", "pointers": "green was accepted"}
+
+        def state(uid, phase, prev=None, **extra):
+            return {"id": uid, "op": "task", "data": {"task": "switch", "phase": phase,
+                    "reason": "synthetic", "previous": prev, **extra}}
+
+        self.publish(state("begin", "active", goal="verify switch", requirements={KEY: "green"}))
+        with self.session() as ai:
+            mark = ai("handoff", **args, content=note)
+            check(mark["status"] == "ready", "checkpoint was not written")
+        self.publish(state("stop", "paused", "begin"))
+        with self.session(True) as ai:
+            check(ai("handoff", **args)["content"] == note, "lost active checkpoint")
+            self.publish(state("partial", "completed", "stop"), fails=True)
+            self.publish(state("done", "completed", "stop", confirm=True))
+            check(ai("tasks", **args, day=LATE)["items"][0]["effective_phase"] == "completed", "task open")
+        check(not list((self.home/"work").iterdir()), "checkpoint retained")
+        self.checks.append("task_handoff_pause_confirm")
+
+    def confidence(self):
+        cfg = self.admin("config")
+        cfg["config"]["profiles"]["local"]["source"] = "pair"
+        self.admin("configure", config=cfg["config"], policy=cfg["policy"])
+        events = calibration()
+        self.publish(*events)
+        with self.session(True) as ai:
+            now = dict(anchor="transport", day=LATE)
+            ai("suggest", id="measurement", **now, text="Transport A", value="A", grade="direct")
+            answer = ai("read", **now)
+            check(answer["value"] == "A" and answer["confidence"] == .8 and answer["review"] is None,
+                  "expected synthetic auto-publication")
+            next_batch = events[-1]
+            next_batch["id"] = "p-two"
+            next_batch["data"].update(previous="p-one")
+            next_batch["data"]["config"]["threshold"] = .95
+            self.publish(next_batch)
+            check(ai("read", **now)["status"] == "absent", "stale computed answer")
+            check(ai("read", anchor=KEY, day=LATE)["value"] == "green", "unrelated decision changed")
+        self.checks.append("calibrated_promotion_and_recompute")
+
+    def recovery(self):
+        kit, archive = str(self.root/"key"), str(self.root/"archive")
+        self.admin("kit", path=kit)
+        before = self.admin("backup", kit=kit, destination=archive)
+        with self.session(True) as ai:
+            pin = ai("read", anchor=KEY, day=LATE)["pin"]
+            control = self.admin("pause", policy=self.admin("config")["policy"])
+            check(control["paused"] and ai("check", pin=pin, day=LATE)["status"] == "denied",
+                  "revoked access still valid")
+        self.home = self.root/"restored"
+        start = perf_counter()
+        restored = self.command("restore", None, "--kit", kit, "--archive", archive)
+        self.timings["restore_ms"] = round((perf_counter()-start)*1000, 2)
+        check(restored["status"] == "verified_paused" and restored["counts"] == before["counts"],
+              "restore not verified")
+        cfg = self.admin("config")
+        check(cfg["paused"], "restored workspace allowed automatic use")
+        self.admin("resume", policy=cfg["policy"])
+        answer = self.command("send", {"action": "read", "anchor": KEY, "day": LATE})
+        check(answer["value"] == "green", "restored conclusion wrong")
+        self.checks.append("revoke_backup_paused_restore_resume")
+
+    def run(self):
+        fixture = self.work/"README.md"
+        contents = b"# Independent synthetic project\n"
+        fixture.write_bytes(contents)
+        start = perf_counter()
+        created = self.command("init")
+        check(created["authority"] == "markdown-git" and created["scopes"] == ["sample"], "wrong source")
+        self.memory()
+        self.search()
+        self.tasks()
+        self.confidence()
+        self.recovery()
+        check(list(self.work.iterdir()) == [fixture] and fixture.read_bytes() == contents, "project was modified")
+        self.checks.append("business_project_unchanged")
+        result = self.admin("status")
+        check(not result["progress"]["gaps"], "unprocessed receipt")
+        return {"result": "passed", "synthetic": True, "checks": self.checks, "source": result["authority"],
+                "fixture_events": result["version"], "manual_decisions": self.decisions, "model_calls": 0,
+                "unsettled_receipts": len(result["progress"]["gaps"]), **self.timings,
+                "elapsed_ms": round((perf_counter()-start)*1000, 2)}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--program", type=Path, help="trusted local memorystrata.pyz; otherwise build from checkout")
+    program = parser.parse_args().program
+    with TemporaryDirectory() as folder:
+        root = Path(folder).resolve()
+        if program:
+            program = program.resolve(strict=True)
+        else:
+            program = root/"memorystrata.pyz"
+            sp.run([sys.executable, "-I", str(Path(__file__).with_name("build_zipapp.py")), str(program)],
+                   check=True, timeout=60)
+        report = Trial(root, program).run()
+    print(json.dumps(report, indent=2, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()
