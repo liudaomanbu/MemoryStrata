@@ -2,10 +2,10 @@
 
 这是 **project** 正式写入口的一个受控操作。适用于普通、只有 private 分区的本地工作区。直接保存草稿不会发布，也不需要打开 Git 裸库。只允许受信操作员操作，别把这个命令注册为模型工具。
 
-假设已按[项目接入说明](project-api.md)准备好程序和工作区，在 sample 域有一条 release.strategy 状态，原始生效日为 2020-04-01。用实际参数替换示例。Windows 可将 python3 换成 py -3：
+假设已按[项目接入说明](project-api.md)准备好程序和工作区，在 example 域有一条 release.strategy 状态，原始生效日为 2020-04-01。用实际参数替换示例。Windows 可将 python3 换成 py -3：
 
 ~~~sh
-python3 -I memorystrata.pyz project draft --home "$HOME/strata-test" --scope sample --file "$HOME/change.md" --anchor release.strategy --day 2020-04-01
+python3 -I memorystrata.pyz project draft --home "$HOME/strata-test" --scope example --file "$HOME/change.md" --anchor release.strategy --day 2020-04-01
 ~~~
 
 1. 先选一个**不存在**的文件名，且位于受保护、不同步、项目和账本之外的目录。前三行是机器校验的身份信息，**只编辑第四行开始的正文**。正文就是这条记忆的完整新值，不是变更说明。用纯文本编辑器保存 UTF-8；未知来源草稿一律不要应用。
@@ -13,8 +13,8 @@ python3 -I memorystrata.pyz project draft --home "$HOME/strata-test" --scope sam
 3. **确认后**原样重复预览命令，仅追加 --approve 和刚才的摘要。摘要只锁定字节及目的地，绝不是身份认证。相同请求重试只返回已有裁决；如果期间策略、证据或其他版本变化，请另开新草稿。要撤销已发布的更正，也应从最新状态重新发起，不重置 Git。
 
 ~~~sh
-python3 -I memorystrata.pyz project draft --home "$HOME/strata-test" --scope sample --file "$HOME/change.md" --reason "核对原文后改正转写"
-python3 -I memorystrata.pyz project draft --home "$HOME/strata-test" --scope sample --file "$HOME/change.md" --reason "核对原文后改正转写" --approve APPROVAL_FROM_PREVIEW
+python3 -I memorystrata.pyz project draft --home "$HOME/strata-test" --scope example --file "$HOME/change.md" --reason "核对原文后改正转写"
+python3 -I memorystrata.pyz project draft --home "$HOME/strata-test" --scope example --file "$HOME/change.md" --reason "核对原文后改正转写" --approve APPROVAL_FROM_PREVIEW
 ~~~
 
 更正只作用在所选生效边界，保留显式截止日和后来的独立变化。系统保存草稿全文、提取和人工裁决三条逻辑记录，在一次 Git 发布中可见。原件含换行和文件头；新值统一采用 LF，末尾一个排版换行不计入值。已有依据保留原语义，不会把旧值的所有支持项改写成新值的支持项。
