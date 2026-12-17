@@ -1,29 +1,78 @@
-"""Build a single-file, dependency-free source archive (still needs Python)."""
+"""Build from explicit reviewed files, never by recursively copying a checkout."""
 import argparse
+from hashlib import sha256
+from io import BytesIO
 from pathlib import Path
-import shutil
-from tempfile import TemporaryDirectory
-import zipapp
+from zipfile import ZipFile, ZipInfo
 
 ROOT = Path(__file__).resolve().parents[1]
+MODULES = """
+__init__ __main__ access authority book calibration client console context demo
+draft git_bridge hook intake isolation isolation_demo journal ledger manual
+measurement operator project_cli recall recovery security storage tasks
+transport wire worker workspace
+""".split()
+DOCS = """
+access authority calibration intake journal manual-markdown project-api
+project-hooks project-trial recall recovery worker workspace
+""".split()
+APP_FILES = ["LICENSE", "memorystrata/data/late-v3.json"] + [
+    f"memorystrata/{module}.py" for module in MODULES]
+SUPPORT = ["LICENSE", "tools/accept_project.py", "tools/measure_project.py"] + [
+    f"docs/{name}.md" for name in DOCS]
+START = b"from memorystrata.__main__ import main\nraise SystemExit(main())\n"
 
 
-def build(target):
+def inputs(root, allowed):
+    """Use a trusted, quiescent checkout. A file list is not code verification."""
+    items = {}
+    for name in allowed:
+        source = root
+        for part in name.split("/"):
+            source = source / part
+            if source.is_symlink():
+                raise ValueError(f"refusing linked build input: {name}")
+        if not source.is_file():
+            raise ValueError(f"missing regular build input: {name}")
+        items[name] = source.read_bytes()
+    return items
+
+
+def archive(files):
+    # Fixed metadata and stored bytes avoid machine paths, permissions,
+    # timestamps and compressor-version differences in both archives.
+    output = BytesIO()
+    with ZipFile(output, "w") as package:
+        for name, payload in sorted(files.items()):
+            entry = ZipInfo(name)
+            entry.create_system = 3
+            entry.external_attr = 0o100644 << 16
+            package.writestr(entry, payload)
+    return output.getvalue()
+
+
+def build(target, *, bundle=False, root=ROOT):
+    program = archive({**inputs(root, APP_FILES), "__main__.py": START})
+    data = program
+    if bundle:
+        contents = inputs(root, SUPPORT)
+        contents["memorystrata.pyz"] = program
+        contents["README.md"] = contents["docs/project-trial.md"].replace(b"](", b"](docs/")
+        checksums = "".join(f"{sha256(b).hexdigest()}  {n}\n" for n, b in sorted(contents.items()))
+        contents["SHA256SUMS"] = checksums.encode("ascii")
+        data = archive({"MemoryStrata/"+key: value for key, value in contents.items()})
     target = Path(target)
     target.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory() as work:
-        root = Path(work)
-        shutil.copytree(ROOT / "memorystrata", root / "memorystrata", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-        shutil.copyfile(ROOT / "LICENSE", root / "LICENSE")
-        (root / "__main__.py").write_text(
-            "from memorystrata.__main__ import main\nraise SystemExit(main())\n", encoding="utf-8",
-        )
-        # Keep an existing previously tested build intact.
-        with target.open("xb") as f:
-            zipapp.create_archive(root, f, compressed=True)
+    with target.open("xb") as f:
+        f.write(data)
+    return sha256(data).hexdigest()
 
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("target")
-    build(p.parse_args().target)
+    p.add_argument("--bundle", action="store_true", help="wrap the program with the guide and acceptance tools")
+    args = p.parse_args()
+    digest = build(args.target, bundle=args.bundle)
+    if args.bundle:
+        print(digest)

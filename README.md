@@ -2,20 +2,28 @@
 
 本地项目记忆系统。把原文、候选判断、正式结论与人工裁决分开；既能查某天的实际状态，也能按当时已知的信息回看。可以由外部项目读写独立的记忆账本，不需要让它修改业务仓库。
 
-## 接入项目
+## 先从这里开始
 
-需要 **Python 3.11+ 和 Git 2.28+**。以下命令在代码仓库目录执行，Windows 把 `python3` 换成 `py -3`，并把路径换为自己的绝对路径。项目账号不要获得账本底层直读、管理或变更策略的权限。
+**[项目读写试用指南：安装、接入 Agent、人工确认、更正和回滚](docs/project-trial.md)**。普通本地试用需要 Python 3.11+ 和 Git 2.28+，无须 pip 或模型密钥。当前项目正式账本是 **Markdown + Git**。SQLite 可作为可丢弃的查询索引；已存在的旧版独立 SQLite 库需单独迁移，不能当索引删除。
 
-```sh
-python3 -m memorystrata project init --home "$HOME/strata-example" --scope example
-python3 -m memorystrata project serve --home "$HOME/strata-example" --scope example
-```
+从干净、可信的源码根目录执行，Windows 将 `python3` 换为 `py -3`。程序和工作区都必须使用新路径。
 
-普通客户端使用 `project serve`（逐行 JSON）、`project send`（单条）或 `project mcp`（标准输入输出工具）。另开受信终端使用 `project admin` 审阅候选、纠偏和管理。见[真实调用、人工确认与恢复](docs/project-api.md)。新库不会凭空给概率或阈值；未校准时先留候选，明确复核后能正式写入。
+~~~sh
+python3 -I tools/build_zipapp.py memorystrata.pyz
+python3 -I tools/accept_project.py --program memorystrata.pyz
+python3 -I memorystrata.pyz project init --home "$HOME/strata-test" --scope example
+python3 -I memorystrata.pyz project console --home "$HOME/strata-test" --scope example
+~~~
 
-**试用边界**：普通桌面只用已获准的低风险资料。没有自动读取聊天历史、默认模型服务或网络发送。同一账号如果可以直接读底层文件，应用内权限不能替代系统隔离。不要输入真实密钥；高密工作另需独立验证宿主隔离、权限、外发和恢复条件。见[访问边界](docs/access.md)、[备份与恢复](docs/recovery.md)。
+控制台 2 可直接提交原件与候选，1 审阅，3 查历史和撤回，8 停用。另开终端运行 `python3 -I memorystrata.pyz project connect --home "$HOME/strata-test" --scope example --format codex` 可生成只含普通客户端的本机配置，省略最后两项则是通用 JSON。不会自动改项目或读取历史。见[接口](docs/project-api.md)、[后台处理](docs/worker.md)、[可选钩子](docs/project-hooks.md)、[可信度校准](docs/calibration.md)。无实测依据时先留候选，不编造概率或自动采信门槛。
 
-## 默认账本：Markdown + Git
+**试用边界**：普通桌面只用已获准的低风险资料。应用内权限不能隔离有底层读写权的账号。不要输入真实密钥或把管理终端交给 Agent。高密工作另需验证环境。见[访问边界](docs/access.md)、[备份与恢复](docs/recovery.md)。
+
+## 底层操作与旧版试验
+
+以下用于检查存储协议和迁移，不是日常接入步骤。不要把底层命令用于修改已初始化的项目工作区。
+
+### 默认账本：Markdown + Git
 
 普通操作员命令默认使用 **Python 3.11+ 和 Git 2.28+**；不需要 SQLite、pip、服务器或网络。每个分区只有一个发布引用。以下用仓库外的新私有目录，不能指向项目源码库；Windows 将 `python3` 换成 `py -3`，将路径换成自己的新目录。省略 `--repo` 时使用用户目录下的 `.memorystrata.git`，不会在当前位置搜寻并猜测旧库。
 
@@ -34,7 +42,7 @@ python3 -m memorystrata query --repo ~/example-history.git --scope launch --anch
 
 **旧库迁移**：先停止旧库写入，保留备份，再用 `python3 -m memorystrata migrate --from-db old.sqlite --repo ~/migrated.git`。校验后改用新库，不要继续向旧库提交。旧 SQLite 是原来的数据源，不能当缓存删掉。不会静默迁移、双写或从丢失的 Git 库回退。详见[发布、重试和恢复](docs/authority.md)。
 
-## 旧版合成夹具
+### 旧版合成夹具
 
 需要有标准库 `sqlite3` 的 Python 3.11 或更高版本。普通演示不需要 Git、pip、数据库服务器或网络。下载仓库 ZIP 并解压，或克隆到本地后，在仓库目录运行：
 
@@ -52,7 +60,7 @@ python3 -m memorystrata demo --out strata-demo
 
 `strata-demo` 必须不存在。省略 `--out` 就使用并清理临时目录。看到 `day_6_known_then: A` 和 `day_6_read_later: B` 意味着迟到原件没有抹掉旧认知；另外可看到勘误、争议、到达缺口和去重回执。输出均为 JSON。
 
-## 试查、看依据和重试
+### 试查、看依据和重试
 
 以下用 `python3` 示范；Windows 换成 `py -3`。演示保留了第 8 个版本的 `source.sqlite` 与一份真实可重放的合成请求。
 
@@ -68,17 +76,17 @@ python3 -m memorystrata scan --db strata-demo/source.sqlite --after 5 --through 
 
 显式启动一份旧格式的测试账本：`python3 -m memorystrata init --db new.sqlite`。用 `apply --from 请求.json` 一次提交证据、已审查判断或扫描进度。协议示例见下方。不要直接编辑 SQLite 文件；`status` 只看发布数量与收件/扫描进度。
 
-## 试验密级和作用域
+### 试验密级和作用域
 
 `python3 -m memorystrata isolation-demo` 用两份合成 SQLite 文件验收：越域拒绝、需要高密时不使用旧值、撤权后同一会话不能继续读、单独恢复低密不会让旧值复活。Windows 可改用 `py -3`。
 
 这只是**可信应用内的只读演示**，没有隔离同一系统用户的文件访问。普通命令仍只供受信的本机操作员使用。[验收矩阵与明确不保障的边界](docs/isolation.md)。
 
-## 试验 Markdown 手工更正
+### 试验 Markdown 手工更正
 
 `python3 -m memorystrata manual demo` 用独立的合成 Git 裸库验证：先编辑草稿，再审核候选并确认。保存草稿不会直接改事实；更正会追加版本并保留原认知和原回执。Windows 可用 `py -3` 替代，另外需要 Git 2.28+。[如何自己编辑、审核、回退](docs/manual-markdown.md)。
 
-## 离线合成可靠性实验
+### 离线合成可靠性实验
 
 `python3 tools/replay_reliability.py --summary` 比较来源写对与 AI 读对的两套独立核验，不写入账本，也不选正式参数。[方法与实测覆盖](docs/reliability-replay.md)。
 
@@ -86,7 +94,7 @@ python3 -m memorystrata scan --db strata-demo/source.sqlite --after 5 --through 
 
 `python3 tools/replay_multiclass.py --summary` 演示互斥多值融合如何保留「其他」、拒绝重叠分类及按认知时点回放更正。[合成案例](docs/multiclass-replay.md)。
 
-## 导出、恢复和便携运行
+### 导出、恢复和便携运行
 
 ```sh
 python3 -m memorystrata export --db strata-demo/source.sqlite --out snapshot.json
