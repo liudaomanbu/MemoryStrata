@@ -328,6 +328,7 @@ class Book:
         # paraphrase at this exact boundary. A real change has a new key.
         rejected = {option(self.claims[x]) for x in reviewed
                     if self.claims[x]["direction"] == "for"} if review and not manual else set()
+        scoped = decision.get("attestation", {}).get("format") == "rejection-1"
         eligible = [c for c in positives if option(c) not in rejected and c.get("value") in qualifies]
         reasons = set(errors)
         if manual:
@@ -343,6 +344,9 @@ class Book:
                        for c in positives):
                 reasons.add("review_support_withdrawn")
         else:
+            if scoped and any(c["authority"] and c["id"] not in reviewed
+                              and option(c) in rejected for c in positives):
+                reasons.add("rejection_challenged")
             strong = [c for c in positives if c["authority"] and option(c) not in rejected]
             vetoes = [c for c in negatives if c["authority"]]
             if len({option(c) for c in strong}) > 1:
@@ -373,6 +377,11 @@ class Book:
                 "active": ids_for(live), "causes": sorted(reasons),
                 "review": review, "parameters": self.parameters.get(key[:2]), "estimate": estimate}
         if status == "ready":
+            # An explicit rejection covers its reviewed options, not a
+            # different, later independently qualified choice. Preserve the
+            # receipt without presenting it as human approval of this value.
+            if scoped:
+                card["prior_rejection"], card["review"] = review, None
             support = [c for c in positives if option(c) == option(pick)]
             card.update(kind=pick["kind"], value=pick.get("value"), support=ids_for(support))
             if pick.get("until"):

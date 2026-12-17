@@ -68,7 +68,7 @@ over throughput and is intended for bounded local partitions.
 
 ## Human decision receipts
 
-New review events carry a server-generated decision-2 attestation. It
+New approvals carry a server-generated decision-2 attestation. It
 records the reviewed boundary, previous decision and result, submitted
 reason, actor, timestamp, reviewed evidence and source digests, selected
 statement (or explicit rejection), conflicts and applicable policy. Read the
@@ -82,3 +82,13 @@ A later identical statement not reviewed at decision time cannot silently
 replace all withdrawn support. Resolve the resulting dispute explicitly.
 If a conflicting non-authoritative suggestion arrives after a decision,
 the owner queue surfaces it separately as new_evidence; it is not a veto.
+
+An explicit NO rejects the reviewed options at that field and date. New
+rejections carry a rejection-1 receipt. A weak copy does not revive a
+rejected choice. An unreviewed authoritative challenge goes to review.
+A different option with qualifying positive support and no conflict can
+still be promoted by the measured policy. It has its own evidence, no
+human approval, and a prior_rejection pointer in owner history. An old
+affirmative decision still needs its original support or a fresh review.
+Earlier receipts retain their historical interpretation on replay; if an
+old rejection is ambiguous, review the slot again rather than editing it.

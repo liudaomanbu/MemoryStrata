@@ -107,6 +107,48 @@ class Ledger:
         )
         self.decisions[key] = d
 
+    def _follows_rejection(self, old, new):
+        """A scoped rejection is not an approval of a different option.
+
+        Keep the strict decision lineage for all other records, even if
+        someone supplies a plausible-looking opaque extension. Check the
+        actual prior refusal and field, not just its projected status.
+        Full project replay separately recalculates eligibility and coverage.
+        """
+        if not self.project or old["status"] == "accepted" or new["status"] != "accepted":
+            return False
+        prior = old.get("extensions", {}).get("project")
+        current = new.get("extensions", {}).get("project")
+        if not isinstance(prior, dict) or not isinstance(current, dict):
+            return False
+        rid = current.get("prior_rejection")
+        if not isinstance(rid, str) or prior.get("review") != rid or current.get("review") is not None:
+            return False
+        source = self.sources.get(rid)
+        if not source or source["origin"] != "review":
+            return False
+        event = decode(attachment(source))
+        detail = event.get("data") if isinstance(event, dict) else None
+        proof = detail.get("attestation") if isinstance(detail, dict) else None
+        if not isinstance(proof, dict) or proof.get("format") != "rejection-1":
+            return False
+        if (current.get("status") != "ready" or current.get("value") != new.get("value")
+                or "selected" not in proof or not isinstance(proof.get("sources"), list)):
+            return False
+        for row in proof["sources"]:
+            claim = row.get("claim") if isinstance(row, dict) else None
+            if not isinstance(claim, dict):
+                return False
+            if (claim.get("direction") == "for" and claim.get("kind") == current.get("kind")
+                    and claim.get("value") == current.get("value")
+                    and (claim.get("kind") == "event" or claim.get("until") == current.get("until"))):
+                return False
+        return (event.get("id") == rid and event.get("op") == "review"
+                and event.get("scope") == old["scope"]
+                and detail.get("anchor") == old["anchor"]
+                and detail.get("when") == old["valid_from"] == new["valid_from"]
+                and "choose" in detail and detail["choose"] is None and proof.get("selected") is None)
+
     def _record(self, r, published_at):
         rid, rev, anchor = r["id"], r["revision"], r["anchor"]
         kind, value, status, when, prob = r["kind"], r.get("value"), r["status"], r["valid_from"], r["confidence"]
@@ -130,7 +172,8 @@ class Ledger:
                 rev == old["revision"] + 1 and all(r[k] == old[k] for k in ("created_at", "scope", "anchor", "kind")),
                 "invalid revision lineage",
             )
-            require(not old.get("decision") or r.get("decision"), "cannot replace human review without a new review")
+            require(not old.get("decision") or r.get("decision") or self._follows_rejection(old, r),
+                    "cannot replace human review without a new review")
         reviewed = set()
         if "decision" in r:
             d = self.decisions.get(r["decision"])

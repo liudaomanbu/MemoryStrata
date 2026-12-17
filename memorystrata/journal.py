@@ -119,13 +119,19 @@ def attestation(book, event, level, *, original=None):
     result = {"format": "decision-2", "level": level, "scope": scope, "anchor": anchor,
             "effective": when, "timezone": book.zones[scope, anchor], "recorded": event["at"],
             "by": d["actor"], "reason": d["reason"], "selected": chosen,
-            "sources": sources, "previous": previous["review"], "prior_state": previous["status"],
+            "sources": sources, "previous": previous.get("prior_rejection") or previous["review"],
+            "prior_state": previous["status"],
             "prior_value": previous.get("value"), "parameters": previous["parameters"],
             "conflicts": previous["causes"]}
     supplied = d.get("attestation") or {}
     require(type(supplied) is dict, "invalid decision receipt")
     if supplied.get("format") == "decision-1" and original is None:
         return {**result, "format": "decision-1", "reviewed_version": book.version}
+    # Retain exactly the interpretation of old decisions on replay. New
+    # rejections are scoped to the reviewed options; they are not approvals.
+    if (d["choose"] is None and original is None and
+            (not supplied or supplied.get("format") == "rejection-1")):
+        result["format"] = "rejection-1"
     # Bind the original material of this scope, not a global ordinal
     # depending on unrelated data or disposable attention signals.
     result["basis"] = sha(stable([e["id"] for e in book.events.values()

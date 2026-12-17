@@ -93,6 +93,8 @@ def operate(w: Workspace, scope, request):
             if k[0] != scope or b.effective(k)["status"] != "ready":
                 continue
             old = b.events[uid]["data"]
+            if old["choose"] is None:
+                continue  # A distinct automatic result has no human choice.
             choice = b.claims[old["choose"]]
             if any(c["id"] not in old["reviewed"] and c["id"] in b.cards[k]["active"]
                    and ((option(c) == option(choice)) == (c["direction"] == "against"))
