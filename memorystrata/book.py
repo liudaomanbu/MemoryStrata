@@ -73,6 +73,7 @@ class Book:
         self.zones = {}
         self.removed = set()
         self.reviews = {}
+        self.review_support = {}
         self.audits = {}
         self.roles = {}
         self.parameters = {}
@@ -184,7 +185,7 @@ class Book:
         return keys
 
     def _review(self, uid, scope, data):
-        exact(data, "anchor when reviewed choose actor reason")
+        exact(data, "anchor when reviewed choose actor reason", "attestation")
         require(name(data["anchor"]) and date_ok(data["when"]) and name(data["actor"])
                 and text(data["reason"]) and names(data["reviewed"]), "review fields")
         key = (scope, data["anchor"], data["when"])
@@ -195,6 +196,8 @@ class Book:
         chosen = data["choose"]
         require(not errors and (chosen is None or any(
             c["id"] == chosen and c["direction"] == "for" for c in active)), "ineligible review target")
+        self.review_support[uid] = {c["id"] for c in active if chosen and c["direction"] == "for"
+                                    and option(c) == option(self.claims[chosen])}
         self.reviews[key] = uid
         return {key}
 
@@ -313,7 +316,12 @@ class Book:
                 if c["id"] not in reviewed and c["authority"]:
                     if (option(c) == option(manual)) == (c["direction"] == "against"):
                         reasons.add("review_challenged")
-            if not any(option(c) == option(manual) for c in positives):
+            # Before decision-1, stored historical projections checked
+            # equivalence only. Keep them byte-replayable. effective() also
+            # enforces the original coverage for those old streams on read.
+            if not any(option(c) == option(manual) and
+                       ("attestation" not in decision or c["id"] in self.review_support[review])
+                       for c in positives):
                 reasons.add("review_support_withdrawn")
         else:
             strong = [c for c in positives if c["authority"] and option(c) not in rejected]
@@ -354,13 +362,22 @@ class Book:
                 card["until"] = (date.fromisoformat(when)+timedelta(days=1)).isoformat()
         return card
 
+    def effective(self, key):
+        card = self.cards[key]
+        decision = card.get("review")
+        if decision and card["status"] == "ready" and not self.review_support[decision].intersection(card["active"]):
+            current = {k: v for k, v in card.items() if k not in ("kind", "support", "value", "until")}
+            return {**current, "status": "disputed", "causes": ["review_support_withdrawn"]}
+        return card
+
     def query(self, scope, anchor, valid_at):
         require(name(scope) and name(anchor) and date_ok(valid_at), "invalid query")
         answer = {"status": "absent", "version": self.version}
         if self.pending(scope, anchor):
             return {**answer, "status": "pending"}
         points = []
-        for key, card in self.cards.items():
+        for key in self.cards:
+            card = self.effective(key)
             if key[:2] != (scope, anchor):
                 continue
             if key[2] == "unknown" and card["status"] in ("disputed", "pending"):

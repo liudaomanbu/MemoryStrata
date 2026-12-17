@@ -1,8 +1,8 @@
 """Trusted administrative entry point, separate from all session tools."""
 from __future__ import annotations
 
-from .book import exact, name, text
-from .journal import stable
+from .book import exact, name, option, text
+from .journal import same_submission, stable
 from .recall import Lexicon, Navigator, review_queue
 from .recovery import Kit
 from .security import utc
@@ -15,7 +15,7 @@ def _draft(w, book, level, scope, anchor, when):
     key = scope, anchor, when
     require(key in book.by_key, "no such review slot")
     body = {"level": level, "scope": scope, "anchor": anchor, "when": when,
-            "version": book.version, "policy": w.policy, "card": book.cards[key],
+            "version": book.version, "policy": w.policy, "card": book.effective(key),
             "claims": [{k: v for k, v in c.items() if k != "key"}
                        for c in sorted(book.by_key[key], key=lambda x: x["id"])]}
     return {**body, "ticket": sha(stable(body))}
@@ -24,7 +24,7 @@ def _draft(w, book, level, scope, anchor, when):
 def _stamp(book, scope, uid, op, data):
     old = book.events.get(uid)
     event = {"scope": scope, "id": uid, "op": op, "at": old["at"] if old else utc(), "data": data}
-    if old and stable(event) != stable(old):
+    if old and not same_submission(event, old):
         raise Reuse("owner request changed on retry")
     return event
 
@@ -84,6 +84,18 @@ def operate(w: Workspace, scope, request):
                             if b.events[uid]["scope"] == scope]
         cards["candidates"] = [{"anchor": k[1], "when": k[2]} for k, c in b.cards.items()
                                if k[0] == scope and c["status"] == "candidate"]
+        # Low-authority corrections do not automatically undo human
+        # confirmation, but the reviewer still needs a way to discover them.
+        cards["new_evidence"] = []
+        for k, uid in sorted(b.reviews.items()):
+            if k[0] != scope or b.effective(k)["status"] != "ready":
+                continue
+            old = b.events[uid]["data"]
+            choice = b.claims[old["choose"]]
+            if any(c["id"] not in old["reviewed"] and c["id"] in b.cards[k]["active"]
+                   and ((option(c) == option(choice)) == (c["direction"] == "against"))
+                   for c in b.by_key[k]):
+                cards["new_evidence"].append({"anchor": k[1], "when": k[2]})
         return cards
     if op == "review":
         exact(data, "anchor when")
@@ -119,7 +131,7 @@ def operate(w: Workspace, scope, request):
         exact(data, "anchor", "version known_at")
         cut = store.read(version=data.get("version"), known_at=data.get("known_at"))
         key = scope, data["anchor"]
-        return {"version": cut.version, "timeline": [c for k, c in sorted(cut.cards.items()) if k[:2] == key],
+        return {"version": cut.version, "timeline": [cut.effective(k) for k in sorted(cut.cards) if k[:2] == key],
                 "transitions": [t for t in cut.transitions if tuple(t["key"][:2]) == key]}
     if op == "task":
         exact(data, "task day")

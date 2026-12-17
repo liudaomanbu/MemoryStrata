@@ -65,3 +65,20 @@ package. This is a sensitive administrative recovery primitive, not the
 end-user backup or sanitization boundary. A snapshot missing any referenced
 material fails verification. The current implementation privileges replay
 over throughput and is intended for bounded local partitions.
+
+## Human decision receipts
+
+New review events carry a server-generated decision-1 attestation. It
+records the reviewed boundary, previous decision and result, submitted
+reason, actor, timestamp, reviewed evidence and source digests, selected
+statement (or explicit rejection), conflicts and applicable policy. Read the
+review event via the owner receipt action with its decision ID. This is
+not an external signature: protect the ledger and its authentication material.
+The attestation is recomputed and checked against the preceding stream on
+replay. Caller-supplied summaries cannot override it. Inputs from before this
+addition stay replayable without pretending they had a contemporary receipt.
+
+A later identical statement not reviewed at decision time cannot silently
+replace all withdrawn support. Resolve the resulting dispute explicitly.
+If a conflicting non-authoritative suggestion arrives after a decision,
+the owner queue surfaces it separately as new_evidence; it is not a veto.

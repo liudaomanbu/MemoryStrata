@@ -196,7 +196,8 @@ def review_queue(book, scope, *, quota=0, focus=None, ranking=None, alternate=No
             "invalid reminder configuration")
     urgent, natural, regular = [], [], []
     ranking = ranking or {}
-    for key, c in sorted(book.cards.items()):
+    for key in sorted(book.cards):
+        c = book.effective(key)
         if key[0] != scope or c["status"] not in ("disputed", "pending", "candidate"):
             continue
         item = {"anchor": key[1], "when": key[2], "status": c["status"], "version": book.version,
