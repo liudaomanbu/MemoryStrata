@@ -4,7 +4,26 @@
 
 目前只适合合成材料或一次性测试库。它不读聊天记录、不调用模型、不上传任何内容；还没有生产权限隔离，**不要放真实记忆或凭据**。
 
-## 一分钟运行
+## 默认账本：Markdown + Git
+
+普通操作员命令默认使用 **Python 3.11+ 和 Git 2.28+**；不需要 SQLite、pip、服务器或网络。每个分区只有一个发布引用。以下用仓库外的新私有目录，不能指向项目源码库；Windows 将 `python3` 换成 `py -3`，将路径换成自己的新目录。省略 `--repo` 时使用用户目录下的 `.memorystrata.git`，不会在当前位置搜寻并猜测旧库。
+
+```sh
+python3 -m memorystrata init --repo ~/example-memory.git
+python3 -m memorystrata status --repo ~/example-memory.git
+git --git-dir="$HOME/example-memory.git" ls-tree -r --name-only published
+```
+
+`apply/query/evidence/scan/export/restore` 都接受同样的 `--repo`。这是**受信任操作员**接口，不能将原始写权限交给模型。示例数据可从内置快照装入另一个新库：
+
+```sh
+python3 -m memorystrata restore --repo ~/example-history.git --from memorystrata/data/late-v3.json
+python3 -m memorystrata query --repo ~/example-history.git --scope launch --anchor launch.channel --valid-at 2031-03-06
+```
+
+**旧库迁移**：先停止旧库写入，保留备份，再用 `python3 -m memorystrata migrate --from-db old.sqlite --repo ~/migrated.git`。校验后改用新库，不要继续向旧库提交。旧 SQLite 是原来的数据源，不能当缓存删掉。不会静默迁移、双写或从丢失的 Git 库回退。详见[发布、重试和恢复](docs/authority.md)。
+
+## 旧版合成夹具
 
 需要有标准库 `sqlite3` 的 Python 3.11 或更高版本。普通演示不需要 Git、pip、数据库服务器或网络。下载仓库 ZIP 并解压，或克隆到本地后，在仓库目录运行：
 
@@ -36,7 +55,7 @@ python3 -m memorystrata scan --db strata-demo/source.sqlite --after 5 --through 
 
 依次可见 A、B、B 的原件定位和人工复核、第 3 版原回执（数据库不追加版本）、第 6 至 8 版的变更。删掉当前认知截止条件查询最新发布会返回 `pending`：第 102 份原件仍未消化，不能用旧值代答。
 
-启动一份新空账本：`python3 -m memorystrata init --db new.sqlite`。用 `apply --from 请求.json` 一次提交证据、已审查判断或扫描进度。协议示例见下方。不要直接编辑 SQLite 文件；`status` 只看发布数量与收件/扫描进度。
+显式启动一份旧格式的测试账本：`python3 -m memorystrata init --db new.sqlite`。用 `apply --from 请求.json` 一次提交证据、已审查判断或扫描进度。协议示例见下方。不要直接编辑 SQLite 文件；`status` 只看发布数量与收件/扫描进度。
 
 ## 试验密级和作用域
 
@@ -67,7 +86,7 @@ python3 tools/build_zipapp.py dist/memorystrata.pyz
 python3 dist/memorystrata.pyz demo
 ```
 
-恢复只接受新路径。`demo --git` 额外要求 Git 2.28+，用真实的 Markdown/Git → SQLite → 新 Git 跑同样的输入。`git-restore`/`git-export` 方便检查物理副本；Git 只用于可选迁移，不是普通 CLI 的运行依赖。`.pyz` 是一个方便携带的源码包，**仍需要 Python**，也不是独立原生应用。
+恢复只接受新路径。`demo --git` 额外要求 Git 2.28+，用真实的 Markdown/Git → SQLite → 新 Git 跑同样的输入。`git-restore`/`git-export` 方便检查物理副本；Git 是默认账本的必需组件，只有旧版纯 SQLite 夹具可以不装 Git。`.pyz` 是一个方便携带的源码包，**仍需要 Python**，也不是独立原生应用。
 
 - [协议、故障模式及验证方法](docs/preview.md)
 - [预览 v1 可执行契约：字段、状态、文件粒度与兼容性](docs/preview-contract-v1.md)
