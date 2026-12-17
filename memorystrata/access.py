@@ -5,13 +5,14 @@ no network listener, file browsing, arbitrary tool or model-controlled grant.
 """
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, field
 from secrets import token_hex
 from threading import RLock
 from time import monotonic
 
 from .book import date_ok, name, names, text
-from .git_bridge import REF, _git, pinned_git
+from .git_bridge import REF, _git, archive_bytes, parse_archive
 from .journal import Journal, read_snapshot, stable
 from .ledger import unpackage
 from .wire import Invalid, require, sha
@@ -88,6 +89,7 @@ class Broker:
         self.sessions = {}
         self.approvals = {}
         self.audit = {}
+        self._verified = {}
 
     def issue(self, profile):
         require(isinstance(profile, Profile), "trusted profile required")
@@ -99,6 +101,7 @@ class Broker:
     def revoke(self, session):
         with self.lock:
             self.sessions.pop(session.nonce, None)
+            self._verified.clear()
             session.pins.clear()
             session.snapshots.clear()
             self.approvals = {k: v for k, v in self.approvals.items() if v[0] != session.nonce}
@@ -107,6 +110,7 @@ class Broker:
         with self.lock:
             require(self._live(session, scope) and level in self.stores and type(allow) is bool,
                     "invalid authorization")
+            self._verified.clear()
             key = (scope, level)
             if allow:
                 require(rank(level) <= rank(session.profile.limit) and
@@ -120,7 +124,10 @@ class Broker:
             session.snapshots.clear()
 
     def _live(self, s, scope):
-        return (type(s) is Session and self.sessions.get(s.nonce) is s and self.valid()
+        if not self.valid():
+            self._verified.clear()
+            return False
+        return (type(s) is Session and self.sessions.get(s.nonce) is s
                 and scope in s.profile.scopes and scope in self.defaults)
 
     def _access(self, s, scope, level):
@@ -134,13 +141,27 @@ class Broker:
     def _snapshot(self, known_at=None):
         require(self.floors.keys() <= self.stores.keys(), "incomplete workspace")
         books, stamp = {}, {}
+        allow_cache = known_at is None and bool(self.sessions) and not any(map(protected, self.stores))
         for level, store in self.stores.items():
-            oid, payload = pinned_git(store.path)
-            snap = unpackage(payload)
+            oid = _git(store.path, "rev-parse", "--verify", REF).strip().decode("ascii")
+            raw = archive_bytes(store.path, oid)
+            stamp[level] = oid
+            # Same ref alone is not enough: a missing or damaged object must
+            # fail closed even while the previous view is warm. Never persist
+            # the verified view or share mutable objects with callers.
+            reuse = allow_cache and len(raw) <= 16 * 1024 * 1024
+            key = (oid, sha(raw), self.floors.get(level, 0), self.policy) if reuse else None
+            cached = self._verified.get(level)
+            if reuse and cached and cached[0] == key:
+                books[level] = deepcopy(cached[1])
+                continue
+            self._verified.pop(level, None)
+            snap = unpackage(parse_archive(raw))
             require(snap["level"] == level and len(snap.get("history", [])) >= self.floors.get(level, 0),
                     "partition missing or behind")
             books[level] = read_snapshot(snap, known_at=known_at)[2]
-            stamp[level] = oid
+            if reuse:
+                self._verified[level] = (key, deepcopy(books[level]))
         return books, stamp
 
     def _current(self, stamp):
