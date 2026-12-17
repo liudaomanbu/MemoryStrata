@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 
 from . import __version__, authority
 from .ledger import Invalid, replay
-from .wire import decode, encode, require, sha
+from .wire import ORDER, decode, encode, require, sha
 
 MAX_INPUT = 64 * 1024 * 1024
 
@@ -36,7 +36,7 @@ def parser():
     migrate.add_argument("--repo", type=Path, required=True, help="new Markdown/Git target")
     new = cmds.add_parser("init", help="create a new ledger")
     _destination(new)
-    new.add_argument("--level", choices=["public","private","sensitive"], default="private")
+    new.add_argument("--level", choices=ORDER, default="private")
     for name in ("apply", "query", "evidence", "status", "scan", "export", "restore"):
         sub = cmds.add_parser(name)
         _destination(sub)

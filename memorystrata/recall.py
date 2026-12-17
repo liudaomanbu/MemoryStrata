@@ -11,7 +11,7 @@ import unicodedata
 
 from .book import date_ok, name, names
 from .journal import stable
-from .security import DENIED, PENDING, highest, rank, screen
+from .security import DENIED, PENDING, highest, protected as protected_level, rank, screen
 from .wire import Invalid, require, sha
 
 
@@ -144,7 +144,7 @@ class Navigator:
                           "embedding": None, "dimension": 0, "pool": None,
                           "view": sha(stable(rows))}
                 term = fold(query)
-                if index is not None and "sensitive" not in allowed:
+                if index is not None and not any(map(protected_level, allowed)):
                     if build:
                         index.build(header, words)
                     hits = index.find(header, words, term)

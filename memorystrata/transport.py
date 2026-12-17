@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from . import __version__
 from .client import SCHEMA
+from .wire import ORDER
 from .journal import parse, stable
 
 MAX_REQUEST = 1024 * 1024
@@ -27,7 +28,7 @@ def _schema(key):
     if key == "outcome":
         return {"type": "string", "enum": ["ok", "degraded", "rejected"]}
     if key == "level":
-        return {"type": "string", "enum": ["public", "private", "sensitive"]}
+        return {"type": "string", "enum": list(ORDER)}
     if key in ("day", "when"):
         return {"type": "string", "description": "Effective local date YYYY-MM-DD"}
     if key == "id":

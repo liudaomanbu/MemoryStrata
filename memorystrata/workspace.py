@@ -11,7 +11,7 @@ from tempfile import NamedTemporaryFile
 from .access import Broker, Profile
 from .book import exact, name, names, text
 from .journal import Journal, parse, stable
-from .security import DENIED, ORDER, highest, rank, screen
+from .security import DENIED, ORDER, highest, protected, rank, screen
 from .tasks import TERMINAL
 from .wire import Invalid, Stale, require, sha
 
@@ -72,7 +72,7 @@ def validate_config(cfg):
     require(type(cfg["scopes"]) is dict and cfg["scopes"] and all(
         name(k) and v in cfg["levels"] for k, v in cfg["scopes"].items()), "invalid scope routing")
     require(type(cfg["admitted"]) is bool and type(cfg["profiles"]) is dict, "invalid admission policy")
-    require(cfg["admitted"] or "sensitive" not in cfg["levels"], "sensitive host not verified")
+    require(cfg["admitted"] or not any(map(protected, cfg["levels"])), "sensitive host not verified")
     for key in cfg["profiles"]:
         profile_for(cfg, key)
     require(type(cfg["rules"]) is dict and all(

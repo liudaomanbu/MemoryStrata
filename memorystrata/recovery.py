@@ -10,7 +10,7 @@ from time import perf_counter
 from . import authority
 from .book import exact, names
 from .journal import parse, stable
-from .security import utc
+from .security import ORDER, protected, utc
 from .wire import Invalid, require, sha
 from .workspace import Workspace, atomic, locked, validate_config
 
@@ -124,7 +124,7 @@ class Kit:
                             if len(p.name) == 32 and p.is_file()],
             })
             for name, content in tuple(data.items()):
-                sealed = name == "sensitive" or (name == "policy" and "sensitive" in plan["levels"])
+                sealed = any(map(protected, plan["levels"])) if name == "policy" else protected(name)
                 if sealed:
                     content = _seal(key, content, stable([plan["identity"], name]))
                 plan["files"][name] = {"sha256": sha(content), "sealed": sealed}
@@ -137,7 +137,7 @@ class Kit:
             catalog.update(latest=sha(stable(plan)), generation=version, floor=plan["levels"])
             atomic(self.path/"catalog", _authenticated(key, catalog))
             return {"generation": version, "counts": {k: v["count"] for k, v in plan["levels"].items()},
-                    "sealed": "sensitive" in plan["levels"], "manifest": catalog["latest"]}
+                    "sealed": any(map(protected, plan["levels"])), "manifest": catalog["latest"]}
 
     def restore(self, archive, target, *, admitted=False):
         start = perf_counter()
@@ -148,10 +148,12 @@ class Kit:
             plan = _read(key, src/"manifest")
             require(catalog["latest"] == sha(stable(plan)) and plan["vault"] == catalog["vault"]
                     and plan["format"] == "workspace-1", "old, revoked or unrelated backup")
-            require(admitted is True or "sensitive" not in plan["levels"], "independent admission required")
+            require(admitted is True or not any(map(protected, plan["levels"])), "independent admission required")
             parts = {}
             for name, info in plan["files"].items():
-                require(name in ("policy", "public", "private", "sensitive"), "unknown archive member")
+                require(name == "policy" or name in ORDER, "unknown archive member")
+                needed = any(map(protected, plan["levels"])) if name == "policy" else protected(name)
+                require(info["sealed"] is needed, "unexpected backup protection level")
                 content = (src/(name+".bundle")).read_bytes()
                 require(sha(content) == info["sha256"], "damaged partition")
                 if info["sealed"]:
