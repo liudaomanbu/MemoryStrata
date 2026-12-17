@@ -81,6 +81,7 @@ class Book:
         self.cards = {}
         self.transitions = []
         self.signals = []
+        self.spotchecks = {}
         self.tasks = {}
         self.last = None
         self.scanned = 0
@@ -99,7 +100,7 @@ class Book:
         self.events[uid] = event
         handlers = {"capture": self._capture, "assess": self._assess, "withdraw": self._withdraw,
                     "review": self._review, "audit": self._audit, "parameters": self._parameters,
-                    "signal": self._signal, "task": self._task}
+                    "signal": self._signal, "task": self._task, "spotcheck": self._spotcheck}
         require(name(event["op"]) and event["op"] in handlers, "unsupported project event")
         touched = handlers[event["op"]](uid, scope, arg)
         changed = {}
@@ -204,6 +205,15 @@ class Book:
     def _task(self, uid, scope, data):
         from .tasks import update
         update(self, uid, scope, data)
+        return set()
+
+    def _spotcheck(self, uid, scope, data):
+        exact(data, "receipt outcome model")
+        rid = data["receipt"]
+        require(name(rid) and rid in self.raw and rid not in self.queue and rid not in self.spotchecks
+                and self.events[rid]["scope"] == scope and name(data["model"])
+                and data["outcome"] in ("check", "consistent", "uncertain"), "invalid spot check")
+        self.spotchecks[rid] = data
         return set()
 
     def _signal(self, uid, scope, data):

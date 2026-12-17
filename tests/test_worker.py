@@ -1,0 +1,163 @@
+"""Independent loopback protocol fixture; no external model or credentials."""
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
+from pathlib import Path
+from shutil import which
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from threading import Thread
+import unittest
+
+from memorystrata.client import Client
+from memorystrata.console import Console
+from memorystrata.journal import parse, stable
+from memorystrata.operator import operate
+from memorystrata.worker import LocalModel, Worker
+from memorystrata.workspace import Workspace, default_config
+from memorystrata.wire import Invalid
+
+
+def proposal(value):
+    return {"outcome": "ok", "claims": [{"anchor": "channel", "fragment": value, "value": value,
+                                          "grade": "reported", "when": "2020-05-02"}]}
+
+
+@unittest.skipUnless(which("git"), "Git required")
+class Digestion(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.w = Workspace.create(self.root/"vault", default_config("unit"))
+        self.c = Client(self.w, "unit")
+
+    def send(self, key, text, **changes):
+        reply = self.c.call({"action": "capture", "id": key, "text": text, **changes})
+        self.assertEqual(reply["status"], "received")
+        return reply["receipt"]
+
+    def book(self):
+        return self.w.broker.stores["private"].read()
+
+    def test_lost_notification_restart_fairness_and_idempotency(self):
+        worker = Worker(self.c)
+        failed = self.send("a", "ambiguous")
+        self.assertEqual(worker.step(1), {"degraded": 1})
+        self.send("b", "remember 2020-05-02 channel: blue")
+        restarted = Worker(Client(Workspace(self.w.root), "unit"))
+        self.assertEqual(restarted.step(1), {"ok": 1})
+        self.assertEqual(self.book().queue.keys(), {failed})
+        self.assertEqual(self.book().progress()["gaps"], [1])
+        n = self.book().version
+        self.assertEqual(restarted.step(1), {"degraded": 1})
+        self.assertEqual(self.book().version, n)
+        self.assertEqual(self.book().query("unit", "channel", "2020-05-02")["status"], "pending")
+        self.assertEqual(Worker(self.c, lambda item: {"outcome": "ok", "claims": []}).step(), {"ok": 1})
+
+    def test_failures_rotated_and_not_accepted_as_facts(self):
+        seen = []
+
+        def fail(item):
+            seen.append(item["current"])
+            raise ValueError("private service diagnostics")
+
+        w = Worker(self.c, fail)
+        for key in ("a", "b", "c"):
+            self.send(key, key)
+            w.step(1)
+        for _ in range(3):
+            w.step(1)
+        self.assertEqual(seen, list("abcabc"))
+        self.assertNotIn(b"diagnostics", self.w.broker.stores["private"].inputs())
+        self.assertEqual(len(self.book().claims), 0)
+
+    def test_same_context_only_and_no_neighbour_as_proof(self):
+        seen = []
+        self.send("a", "blue", context="rollout")
+        self.send("b", "other", context="different")
+        self.send("c", "yes", context="rollout")
+
+        def process(item):
+            seen.append(item)
+            return proposal("blue") if item["current"] == "yes" else {"outcome": "ok", "claims": []}
+
+        self.assertEqual(Worker(self.c, process).step(), {"ok": 2, "degraded": 1})
+        self.assertEqual(seen[-1]["before"], ["blue"])
+        self.assertEqual(self.book().claims, {})
+
+    def test_attempted_escalation_and_stale_worker(self):
+        self.send("a", "blue")
+        w = Worker(self.c, lambda item: {**proposal("blue"), "authority": True})
+        self.assertEqual(w.step(), {"degraded": 1})
+        self.assertFalse(self.book().claims)
+
+        def switch(item):
+            self.w.change(paused=True)
+            return proposal("blue")
+
+        with self.assertRaises(Invalid):
+            Worker(self.c, switch).step()
+        self.assertFalse(self.book().claims)
+
+    def test_context_changed_during_inference(self):
+        self.send("a", "blue", context="same")
+
+        def interleave(item):
+            self.send("b", "not blue", context="same")
+            return proposal("blue")
+
+        self.assertEqual(Worker(self.c, interleave).step(), {"context_changed": 1})
+        self.assertFalse(self.book().claims)
+
+    def test_no_implicit_endpoint_or_sampling(self):
+        with self.assertRaises(Invalid):
+            LocalModel(self.c, 9999, 2)
+        with self.assertRaises(Invalid):
+            Worker(self.c).step(checks=1)
+
+    def test_actual_local_adapter_and_idle_sample(self):
+        payloads = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                p = parse(self.rfile.read(int(self.headers["Content-Length"])))
+                payloads.append((self.path, p))
+                result = proposal("blue") if len(payloads) == 1 else {"result": "check"}
+                data = stable({"model": "fixture", "choices": [{"finish_reason": "stop", "message": {
+                    "role": "assistant", "content": json.dumps(result)}}]})
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        with HTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                port = str(server.server_port)
+                rid = self.send("a", "use blue")
+                answers = iter(["9", "fixture", port, "YES", ""])
+                Console(self.w, "unit", ask=lambda _: next(answers), say=lambda _: None).loop()
+                cmd = [sys.executable, "-B", "-m", "memorystrata", "project", "worker", "--once",
+                       "--home", self.w.root, "--scope", "unit", "--local-port", port,
+                       "--profile", "digest", "--timeout", "5", "--sample", "1"]
+                for expected in ({"ok": 1}, {"sampled": 1}, {}):
+                    reply = subprocess.run(cmd, capture_output=True, timeout=45)
+                    self.assertEqual(reply.returncode, 0, reply.stderr)
+                    self.assertEqual(json.loads(reply.stdout)["results"], expected)
+                    self.assertNotIn(b"blue", reply.stdout)
+                self.assertEqual([p for p, _ in payloads], ["/v1/chat/completions"]*2)
+                w = Workspace(self.w.root)
+                self.assertEqual(w.config["profiles"]["local"]["model"], "unspecified")
+                self.assertEqual(operate(w, "unit", {"action": "queue"})["spotchecks"][0]["receipt"], rid)
+                self.assertEqual(self.book().query("unit", "channel", "2020-05-02")["status"], "absent")
+                self.assertEqual(self.book().audits, {})
+                answers = iter(["9", "OFF", "YES", ""])
+                Console(w, "unit", ask=lambda _: next(answers), say=lambda _: None).loop()
+                with self.assertRaises(Invalid):
+                    Client(Workspace(w.root), "unit", "digest")
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
