@@ -79,6 +79,7 @@ class Book:
         self.models = {}
         self.cards = {}
         self.transitions = []
+        self.signals = []
         self.last = None
         self.scanned = 0
 
@@ -95,7 +96,8 @@ class Book:
         self.last = instant(at)
         self.events[uid] = event
         handlers = {"capture": self._capture, "assess": self._assess, "withdraw": self._withdraw,
-                    "review": self._review, "audit": self._audit, "parameters": self._parameters}
+                    "review": self._review, "audit": self._audit, "parameters": self._parameters,
+                    "signal": self._signal}
         require(name(event["op"]) and event["op"] in handlers, "unsupported project event")
         touched = handlers[event["op"]](uid, scope, arg)
         changed = {}
@@ -191,6 +193,16 @@ class Book:
             c["id"] == chosen and c["direction"] == "for" for c in active)), "ineligible review target")
         self.reviews[key] = uid
         return {key}
+
+    def _signal(self, uid, scope, data):
+        exact(data, "anchor interaction stage reference")
+        require(name(data["anchor"]) and name(data["interaction"])
+                and data["stage"] in ("hit", "injected", "adopted", "mentioned", "unknown",
+                                     "shown", "ignored", "resolved")
+                and type(data["reference"]) is int and 0 < data["reference"] < self.version
+                and any(k[:2] == (scope, data["anchor"]) for k in self.by_key), "invalid signal")
+        self.signals.append(self.events[uid])
+        return set()
 
     def _audit(self, uid, scope, data):
         exact(data, "anchor sample")
