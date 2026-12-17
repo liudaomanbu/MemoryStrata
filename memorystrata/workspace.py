@@ -1,0 +1,243 @@
+"""Installed local workspace. Run this code only as the trusted owner/broker."""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import asdict
+import os
+from pathlib import Path
+from secrets import token_hex
+from tempfile import NamedTemporaryFile
+
+from .access import Broker, Profile
+from .book import exact, name, names, text
+from .journal import Journal, parse, stable
+from .security import DENIED, ORDER, highest, rank, screen
+from .tasks import TERMINAL
+from .wire import Invalid, Stale, require, sha
+
+HANDOFF = "goal next ruled_out constraints pointers"
+
+
+def atomic(path, obj):
+    raw = stable(obj)
+    with NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        stage = Path(f.name)
+        f.write(raw)
+        f.flush()
+        os.fsync(f.fileno())
+    try:
+        os.replace(stage, path)
+    finally:
+        stage.unlink(missing_ok=True)
+
+
+@contextmanager
+def locked(path):
+    # OS advisory file locks release on process exit. Keep a nonempty lock
+    # file on Windows, and never replace that inode while it may be locked.
+    with path.open("r+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        yield
+
+
+def default_config(scope):
+    require(name(scope), "scope ID required")
+    profile = Profile("local", "unspecified", "local", (scope,), collect=True, process=True)
+    return {"levels": ["private"], "scopes": {scope: "private"}, "admitted": False,
+            "profiles": {"local": {**asdict(profile), "scopes": [scope]}},
+            "rules": {}, "skills": [], "destinations": {}}
+
+
+def profile_for(cfg, key):
+    require(name(key) and key in cfg["profiles"], "unknown profile")
+    item = cfg["profiles"][key]
+    require(type(item) is dict and names(item.get("scopes"))
+            and set(item["scopes"]) <= set(cfg["scopes"]), "profile scope mismatch")
+    try:
+        return Profile(**{**item, "scopes": tuple(item["scopes"])})
+    except TypeError as exc:
+        raise Invalid("invalid profile") from exc
+
+
+def validate_config(cfg):
+    exact(cfg, "levels scopes profiles admitted rules skills destinations")
+    require(names(cfg["levels"]) and cfg["levels"] and set(cfg["levels"]) <= set(ORDER),
+            "invalid level inventory")
+    require(type(cfg["scopes"]) is dict and cfg["scopes"] and all(
+        name(k) and v in cfg["levels"] for k, v in cfg["scopes"].items()), "invalid scope routing")
+    require(type(cfg["admitted"]) is bool and type(cfg["profiles"]) is dict, "invalid admission policy")
+    require(cfg["admitted"] or "sensitive" not in cfg["levels"], "sensitive host not verified")
+    for key in cfg["profiles"]:
+        profile_for(cfg, key)
+    require(type(cfg["rules"]) is dict and all(
+        k in cfg["scopes"] and type(v) is dict and all(name(x) and text(s) for x, s in v.items())
+        for k, v in cfg["rules"].items()), "invalid rules")
+    require(type(cfg["skills"]) is list, "invalid skill declarations")
+    for skill in cfg["skills"]:
+        exact(skill, "name scope level trigger body kind satisfied_by")
+        require(name(skill["name"]) and skill["scope"] in cfg["scopes"]
+                and skill["level"] in cfg["levels"] and text(skill["trigger"]) and text(skill["body"])
+                and skill["kind"] in ("procedure", "capability") and names(skill["satisfied_by"]),
+                "invalid skill declaration")
+    require(names([s["name"] for s in cfg["skills"]]), "duplicate skill")
+    require(type(cfg["destinations"]) is dict and all(
+        text(k) and v in ORDER for k, v in cfg["destinations"].items()), "invalid release targets")
+    require(screen(cfg) == "public", "do not store secrets or restricted identifiers in configuration")
+
+
+class Workspace:
+    """Config and handoffs are kept outside all ledger repositories."""
+
+    def __init__(self, root):
+        self.root = Path(root).resolve()
+        self.lockfile = self.root / "broker.lock"
+        self.state = parse((self.root / "current.json").read_bytes())
+        exact(self.state, "config policy paused floors")
+        self.policy = self.state["policy"]
+        self.config = self.state["config"]
+        validate_config(self.config)
+        require(name(self.policy) and self.state == parse((self.root/"policies"/self.policy).read_bytes())
+                and type(self.state["paused"]) is bool, "invalid workspace state")
+        self.paths = {l: self.root / (l+".git") for l in self.config["levels"]}
+        self.broker = Broker(self.paths, self.config["scopes"], policy=self.policy,
+                             admitted=self.config["admitted"], valid=self.active, floors=self.state["floors"],
+                             destinations=self.config["destinations"])
+
+    @classmethod
+    def create(cls, root, cfg):
+        validate_config(cfg)
+        path = Path(root)
+        path.mkdir(mode=0o700)
+        for sub in ("work", "policies", "cache"):
+            (path/sub).mkdir(mode=0o700)
+        (path/"broker.lock").write_bytes(b"1")
+        for level in cfg["levels"]:
+            Journal.create(path/(level+".git"), level)
+        cls._publish(path, cfg, False, {k: 0 for k in cfg["levels"]})
+        return cls(path)
+
+    @staticmethod
+    def _publish(root, cfg, paused, floors):
+        state = {"config": cfg, "policy": token_hex(16), "paused": paused, "floors": floors}
+        atomic(root/"policies"/state["policy"], state)
+        atomic(root/"current.json", state)
+
+    def active(self):
+        try:
+            return not self.state["paused"] and parse((self.root/"current.json").read_bytes()) == self.state
+        except (Invalid, OSError):
+            return False
+
+    def change(self, *, cfg=None, paused=None):
+        with locked(self.lockfile):
+            fresh = Workspace(self.root)
+            require(fresh.policy == self.policy, "refresh policy before editing")
+            cfg = self.config if cfg is None else cfg
+            validate_config(cfg)
+            require(cfg["levels"] == self.config["levels"] and cfg["scopes"] == self.config["scopes"],
+                    "migrate rather than hiding partitions or changing scope routing")
+            paused = self.state["paused"] if paused is None else paused
+            require(type(paused) is bool, "invalid pause state")
+            self._publish(self.root, cfg, paused, self.state["floors"])
+            return Workspace(self.root)
+
+    def issue(self, profile="local"):
+        require(self.active(), "workspace paused or policy changed")
+        return self.broker.issue(profile_for(self.config, profile))
+
+    def owner(self, level, events, *, expected):
+        """Versioned control-plane mutation. Never expose this to a model."""
+        with locked(self.lockfile):
+            require(self.active() and level in self.paths and type(expected) is int, "inactive or missing level")
+            books, stamp = self.broker._snapshot()
+            for event in events:
+                scope, data = event["scope"], event["data"]
+                require(scope in self.config["scopes"] and rank(level) >= rank(self.config["scopes"][scope]),
+                        "unsafe partition")
+                require(not any(event["id"] in b.events for l, b in books.items() if l != level),
+                        "event crossed partitions")
+                if event["op"] == "task" and data.get("phase") == "completed":
+                    old = books[level].tasks.get((scope, data["task"]))
+                    for key in old["requirements"] if old else data.get("requirements", {}):
+                        require(self.broker._route(books, scope, key) == [level],
+                                "cross-partition acceptance needs protected consolidation")
+            require(self.broker._current(stamp), "concurrent generation change")
+            replies = self.broker.stores[level].commit(events, expected=expected)
+            for event in events:
+                if event["op"] == "task" and event["data"]["phase"] in TERMINAL:
+                    path = self._work_path(level, event["scope"], event["data"]["task"])
+                    if path.exists():
+                        # An old receipt retry must not erase a reopened generation.
+                        current = self.broker.stores[level].read().tasks[event["scope"], event["data"]["task"]]
+                        if current["phase"] in TERMINAL:
+                            path.unlink(missing_ok=True)
+            return replies
+
+    def _work_path(self, level, scope, task):
+        return self.root / "work" / (sha(stable([level, scope, task]))+".json")
+
+    def handoff(self, session, level, scope, task, *, content=None, previous=None):
+        require(name(scope) and name(task) and level in self.paths, "invalid handoff")
+        gate = self.broker
+        with locked(self.lockfile), gate.lock:
+            if gate._access(session, scope, level):
+                return DENIED.copy()
+            books, stamp = gate._snapshot()
+            b = books[level]
+            t = b.tasks.get((scope, task))
+            if not t or t["phase"] in TERMINAL:
+                return DENIED.copy()
+            path = self._work_path(level, scope, task)
+            prior = parse(path.read_bytes()) if path.is_file() else {}
+            if prior.get("generation") != t["generation"]:
+                prior = {}
+            if content is not None:
+                exact(content, HANDOFF)
+                require(all(type(v) is str and len(v) <= 8192 for v in content.values())
+                        and text(content["goal"]), "invalid working memory")
+                require(session.profile.collect and rank(highest(screen(content), session.taint)) <= rank(level),
+                        "unsafe handoff")
+                if previous != prior.get("version"):
+                    raise Stale("handoff changed; reload before editing")
+                require(gate._current(stamp), "newer task state")
+                prior = {"task": task, "generation": t["generation"], "version": token_hex(16),
+                         "content": content}
+                atomic(path, prior)
+            if not prior:
+                return {"status": "absent"}
+            require(gate._current(stamp), "newer task state")
+            session.taint = highest(session.taint, level)
+            return {"status": "ready", **prior}
+
+    def guidance(self, session, scope, *, skill=None):
+        """Only return authorized descriptors unless explicitly loading a skill."""
+        g = self.broker
+        with g.lock:
+            if not g._live(session, scope):
+                return DENIED.copy()
+            level = self.config["scopes"][scope]
+            denied = g._access(session, scope, level)
+            if denied:
+                return denied
+            choices = []
+            for s in self.config["skills"]:
+                if s["scope"] != scope or g._access(session, scope, s["level"]):
+                    continue
+                if s["kind"] == "capability" and session.profile.model in s["satisfied_by"] and skill is None:
+                    continue
+                if skill == s["name"]:
+                    session.taint = highest(session.taint, level, s["level"])
+                    return {"status": "ready", "body": s["body"]}
+                choices.append({"name": s["name"], "trigger": s["trigger"]})
+                level = highest(level, s["level"])
+            if skill is not None:
+                return DENIED.copy()
+            session.taint = highest(session.taint, level)
+            return {"status": "ready", "policy": self.policy, "skills": choices,
+                    "rules": self.config["rules"].get(scope, {})}

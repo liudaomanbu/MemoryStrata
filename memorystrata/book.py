@@ -80,6 +80,7 @@ class Book:
         self.cards = {}
         self.transitions = []
         self.signals = []
+        self.tasks = {}
         self.last = None
         self.scanned = 0
 
@@ -97,7 +98,7 @@ class Book:
         self.events[uid] = event
         handlers = {"capture": self._capture, "assess": self._assess, "withdraw": self._withdraw,
                     "review": self._review, "audit": self._audit, "parameters": self._parameters,
-                    "signal": self._signal}
+                    "signal": self._signal, "task": self._task}
         require(name(event["op"]) and event["op"] in handlers, "unsupported project event")
         touched = handlers[event["op"]](uid, scope, arg)
         changed = {}
@@ -114,7 +115,7 @@ class Book:
 
     def _capture(self, uid, scope, raw):
         exact(raw, "origin edition text targets",
-              "issued authority independent trace source reader context attachment media timezone")
+              "issued authority independent trace source reader context attachment media timezone report")
         require(name(raw["origin"]) and name(raw["edition"]) and text(raw["text"])
                 and names(raw["targets"]), "receipt metadata")
         for k in ("authority", "independent"):
@@ -125,6 +126,9 @@ class Book:
         require(type(zone) is str and ZONE.fullmatch(zone), "invalid local timezone")
         if "issued" in raw and raw["issued"] != "unknown":
             require(type(raw["issued"]) is str and instant(raw["issued"]) <= self.last, "future receipt")
+        if "report" in raw:
+            from .tasks import validate_report
+            validate_report(raw["report"])
         if "attachment" in raw or "media" in raw:
             from .ledger import attachment
             require(raw.get("media") in ("application/pdf", "image/png", "image/jpeg")
@@ -193,6 +197,11 @@ class Book:
             c["id"] == chosen and c["direction"] == "for" for c in active)), "ineligible review target")
         self.reviews[key] = uid
         return {key}
+
+    def _task(self, uid, scope, data):
+        from .tasks import update
+        update(self, uid, scope, data)
+        return set()
 
     def _signal(self, uid, scope, data):
         exact(data, "anchor interaction stage reference")
