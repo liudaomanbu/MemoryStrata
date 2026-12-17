@@ -1,0 +1,345 @@
+"""Local trusted broker. Expose an allow-listed protocol, never this object.
+
+Session identities and attestations must come from a trusted host. There is
+no network listener, file browsing, arbitrary tool or model-controlled grant.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from secrets import token_hex
+from threading import RLock
+from time import monotonic
+
+from .book import date_ok, name, names, text
+from .git_bridge import REF, _git, pinned_git
+from .journal import Journal, read_snapshot, stable
+from .ledger import unpackage
+from .wire import Invalid, require, sha
+
+from .security import DENIED, PENDING, ORDER, highest, rank, screen, utc
+
+
+@dataclass(frozen=True)
+class Profile:
+    actor: str
+    model: str
+    environment: str
+    scopes: tuple
+    clearance: str = "private"
+    model_limit: str = "private"
+    environment_limit: str = "private"
+    automatic: str = "private"
+    collect: bool = False
+    process: bool = False
+    raw_access: bool = False
+
+    def __post_init__(self):
+        require(all(name(x) for x in (self.actor, self.model, self.environment)) and
+                type(self.scopes) is tuple and names(list(self.scopes)), "profile identity")
+        require(all(type(x) is bool for x in (self.collect, self.process, self.raw_access)), "profile roles")
+        for level in (self.clearance, self.model_limit, self.environment_limit, self.automatic):
+            rank(level)
+
+    @property
+    def limit(self):
+        return min(self.model_limit, self.environment_limit, self.clearance, key=rank)
+
+
+@dataclass
+class Session:
+    profile: Profile
+    nonce: str = field(default_factory=lambda: token_hex(24))
+    taint: str = "public"
+    granted: set = field(default_factory=set)
+    refused: set = field(default_factory=set)
+    pins: dict = field(default_factory=dict)
+
+
+class Broker:
+    """One serialized broker per workspace. Acquire a fresh head at each use."""
+
+    def __init__(self, paths, defaults, *, policy, admitted, floors=None, valid=None, destinations=None):
+        require(type(paths) is dict and paths and paths.keys() <= set(ORDER), "invalid partitions")
+        require(name(policy) and type(admitted) is bool, "policy identity")
+        self.stores = {k: Journal(p) for k, p in paths.items()}
+        locations = [s.path.resolve() for s in self.stores.values()]
+        require(len(set(locations)) == len(paths) and all(
+            x not in y.parents for x in locations for y in locations), "separate partition roots required")
+        self.defaults = dict(defaults)
+        require(all(name(s) and level in paths for s, level in self.defaults.items()), "scope map")
+        self.floors = dict(floors or {})
+        require(all(k in ORDER and type(v) is int and v >= 0 for k, v in self.floors.items()),
+                "invalid recovery floors")
+        self.destinations = dict(destinations or {})
+        require(all(text(k) and v in ORDER for k, v in self.destinations.items()), "destination map")
+        self.policy = policy
+        self.admitted = admitted
+        self.valid = valid or (lambda: True)
+        self.lock = RLock()
+        self.sessions = {}
+        self.approvals = {}
+        self.audit = {}
+
+    def issue(self, profile):
+        require(isinstance(profile, Profile), "trusted profile required")
+        with self.lock:
+            session = Session(profile)
+            self.sessions[session.nonce] = session
+            return session
+
+    def revoke(self, session):
+        with self.lock:
+            self.sessions.pop(session.nonce, None)
+            session.pins.clear()
+            self.approvals = {k: v for k, v in self.approvals.items() if v[0] != session.nonce}
+
+    def authorize(self, session, scope, level, *, allow):
+        with self.lock:
+            require(self._live(session, scope) and level in self.stores and type(allow) is bool,
+                    "invalid authorization")
+            key = (scope, level)
+            if allow:
+                require(rank(level) <= rank(session.profile.limit) and
+                        (level != "sensitive" or self.admitted), "model or environment not admitted")
+                session.granted.add(key)
+                session.refused.discard(key)
+            else:
+                session.refused.add(key)
+                session.granted.discard(key)
+            session.pins.clear()
+
+    def _live(self, s, scope):
+        return (type(s) is Session and self.sessions.get(s.nonce) is s and self.valid()
+                and scope in s.profile.scopes and scope in self.defaults)
+
+    def _access(self, s, scope, level):
+        if not self._live(s, scope) or (scope, level) in s.refused:
+            return DENIED.copy()
+        if (rank(level) > rank(s.profile.limit) or (level == "sensitive" and not self.admitted) or
+                (rank(level) > rank(s.profile.automatic) and (scope, level) not in s.granted)):
+            return {"status": "permission_required", "required_level": level}
+        return None
+
+    def _snapshot(self, known_at=None):
+        require(self.floors.keys() <= self.stores.keys(), "incomplete workspace")
+        books, stamp = {}, {}
+        for level, store in self.stores.items():
+            oid, payload = pinned_git(store.path)
+            snap = unpackage(payload)
+            require(snap["level"] == level and len(snap.get("history", [])) >= self.floors.get(level, 0),
+                    "partition missing or behind")
+            books[level] = read_snapshot(snap, known_at=known_at)[2]
+            stamp[level] = oid
+        return books, stamp
+
+    def _current(self, stamp):
+        return self.valid() and all(
+            _git(self.stores[level].path, "rev-parse", "--verify", REF).strip().decode() == oid
+            for level, oid in stamp.items())
+
+    def _route(self, books, scope, anchor):
+        levels = {self.defaults[scope]}
+        for level, b in books.items():
+            if b.pending(scope, anchor) or any(k[:2] == (scope, anchor) for k in b.by_key):
+                levels.add(level)
+        return sorted(levels, key=rank)
+
+    def _resolve(self, session, books, scope, anchor, valid_at):
+        needed = self._route(books, scope, anchor)
+        level = needed[-1]
+        for item in reversed(needed):
+            denied = self._access(session, scope, item)
+            if denied:
+                return denied, None
+        candidates = []
+        for item in needed:
+            b = books[item]
+            result = b.query(scope, anchor, valid_at)
+            if result["status"] == "pending":
+                return PENDING.copy(), None
+            if result["status"] == "disputed" and "from" not in result:
+                return {"status": "disputed"}, level
+            # Explicit stops/expired intervals still cut off older partitions.
+            points = [c for k, c in b.cards.items() if k[:2] == (scope, anchor)
+                      and k[2] <= valid_at and c["status"] in ("ready", "disputed")]
+            if points:
+                point = max(points, key=lambda c: c["when"])
+                candidates.append((point["when"], item, result))
+        if not candidates:
+            return {"status": "absent"}, level
+        latest = max(d for d, _, _ in candidates)
+        matches = [(l, r) for d, l, r in candidates if d == latest]
+        states = {(r["status"], r.get("kind"), r.get("value"), r.get("timezone")) for _, r in matches}
+        if len(states) != 1 or any(r["status"] == "disputed" for _, r in matches):
+            return {"status": "disputed", "from": latest}, level
+        _, result = matches[-1]
+        if result["status"] != "ready":
+            return {"status": "absent"}, level
+        answer = {k: v for k, v in result.items() if k != "version"}
+        boundaries = [k[2] for l in needed for k, c in books[l].cards.items()
+                      if k[:2] == (scope, anchor) and k[2] != "unknown" and k[2] > valid_at
+                      and c["status"] in ("ready", "disputed")]
+        if answer["until"]:
+            boundaries.append(answer["until"])
+        answer["until"] = min(boundaries) if boundaries else None
+        answer["evidence"] = [{"level": l, "receipt": r} for l, m in matches for r in m["sources"]]
+        del answer["sources"]
+        return answer, level
+
+    def read(self, session, scope, anchor, valid_at, *, known_at=None):
+        with self.lock:
+            if not name(scope) or not name(anchor) or not date_ok(valid_at) or not self._live(session, scope):
+                return DENIED.copy()
+            try:
+                books, stamp = self._snapshot(known_at)
+                result, level = self._resolve(session, books, scope, anchor, valid_at)
+                if not self._current(stamp) or not self._live(session, scope):
+                    return PENDING.copy()
+                if level and result["status"] in ("ready", "disputed"):
+                    require(rank(screen(result)) <= rank(level), "classification mismatch")
+                    session.taint = highest(session.taint, level)
+                    if result["status"] == "ready" and known_at is None:
+                        token = token_hex(20)
+                        if len(session.pins) >= 512:
+                            session.pins.pop(next(iter(session.pins)))
+                        session.pins[token] = (stamp, scope, anchor, valid_at, sha(stable(result)))
+                        result["pin"] = token
+                return result
+            except (OSError, Invalid):
+                return PENDING.copy()
+
+    def recheck(self, session, pin, valid_at):
+        """The dependent host must call this before using a prior answer."""
+        with self.lock:
+            if not isinstance(pin, str) or not date_ok(valid_at) or type(session) is not Session:
+                return DENIED.copy()
+            old = session.pins.get(pin)
+            if not old or not self._live(session, old[1]):
+                return DENIED.copy()
+            stamp, scope, anchor, date_used, digest = old
+            if date_used != valid_at:
+                return PENDING.copy()
+            try:
+                books, now = self._snapshot()
+                if now != stamp or not self._current(now):
+                    return PENDING.copy()
+                fresh, _ = self._resolve(session, books, scope, anchor, valid_at)
+                if fresh["status"] != "ready":
+                    return fresh
+                return {"status": "ready"} if sha(stable(fresh)) == digest else PENDING.copy()
+            except (OSError, Invalid):
+                return PENDING.copy()
+
+    def raw(self, session, scope, level, receipt):
+        """Explicit raw access. Never return subjects, paths or unrelated receipts."""
+        with self.lock:
+            if (not name(scope) or not name(receipt) or level not in self.stores
+                    or not self._live(session, scope) or not session.profile.raw_access):
+                return DENIED.copy()
+            denied = self._access(session, scope, level)
+            if denied:
+                return denied
+            try:
+                books, stamp = self._snapshot()
+                b = books[level]
+                if receipt not in b.raw or b.events[receipt]["scope"] != scope:
+                    return DENIED.copy()
+                data = b.raw[receipt]["text"]
+                require(rank(screen(data)) <= rank(level), "unsafe source")
+                if not self._current(stamp):
+                    return PENDING.copy()
+                session.taint = highest(session.taint, level)
+                return {"status": "ready", "text": data, "untrusted": True}
+            except (OSError, Invalid):
+                return PENDING.copy()
+
+    def collect(self, session, scope, external_id, content, *, targets=None, edition="v1"):
+        """Untrusted collection cannot choose credentials, rank or provenance."""
+        with self.lock:
+            if not (name(scope) and self._live(session, scope) and session.profile.collect
+                    and name(external_id) and name(edition) and text(content) and len(content) <= 65536
+                    and (targets is None or names(targets))):
+                return DENIED.copy()
+            try:
+                level = highest(self.defaults[scope], session.taint, screen(content), screen(targets or []))
+                forbidden = self._access(session, scope, level)
+                if forbidden or level not in self.stores:
+                    return forbidden or DENIED.copy()
+                actor = session.profile.actor
+                uid = "r-" + sha(stable([actor, scope, external_id, edition]))[:52]
+                data = {"origin": actor, "edition": edition, "text": content,
+                        "targets": targets or [], "trace": uid}
+                return self._commit(session, scope, level, uid, "capture", data)
+            except (Invalid, OSError, ValueError):
+                return DENIED.copy()
+
+    def assess(self, session, scope, level, external_id, data):
+        with self.lock:
+            if not (name(scope) and level in self.stores and self._live(session, scope)
+                    and name(external_id) and session.profile.process and type(data) is dict):
+                return DENIED.copy()
+            try:
+                forbidden = self._access(session, scope, level)
+                if forbidden:
+                    return forbidden
+                require(rank(highest(screen(data), session.taint)) <= rank(level), "unsafe projection")
+                require(not any(c.get("replaces") for c in data.get("claims", [])),
+                        "model corrections require owner verification")
+                uid = "p-" + sha(stable([session.profile.actor, scope, external_id]))[:52]
+                return self._commit(session, scope, level, uid, "assess", data)
+            except (Invalid, OSError, TypeError, ValueError, AttributeError):
+                return DENIED.copy()
+
+    def _commit(self, session, scope, level, uid, op, data):
+        books, stamp = self._snapshot()
+        b = books[level]
+        require(not any(uid in other.events for k, other in books.items() if k != level),
+                "cannot replay between partitions")
+        if op == "assess":
+            require(not b.raw.get(data.get("receipt"), {}).get("authority"), "checked input needs owner assessment")
+        at = b.events.get(uid, {}).get("at", utc())
+        event = {"id": uid, "op": op, "scope": scope, "at": at, "data": data}
+        require(rank(screen(event)) <= rank(level), "invalid classification")
+        if not self._current(stamp) or self._access(session, scope, level):
+            return PENDING.copy()
+        # A capture and its assessment are separate publications. Strip
+        # unrelated global counters, physical IDs and other receipt metadata.
+        self.stores[level].commit([event], expected=b.version)
+        return {"status": "received" if op == "capture" else data["outcome"], "receipt": uid}
+
+    def approve(self, session, scope, action, destination, target_level, payload, *, ttl):
+        """Owner-side, single use. Not an instruction to perform the action."""
+        with self.lock:
+            require(self._live(session, scope) and name(action) and text(destination)
+                    and type(ttl) is int and 0 < ttl <= 3600 and text(payload), "invalid approval")
+            require(self.destinations.get(destination) == target_level and target_level in ORDER, "unknown destination")
+            screen(payload)
+            nonce = token_hex(24)
+            self.approvals[nonce] = (session.nonce, scope, action, destination, target_level,
+                                     sha(payload.encode()), self.policy, session.taint, monotonic()+ttl)
+            return nonce
+
+    def release(self, session, scope, action, destination, target_level, payload, *, approval=None):
+        """Final-byte permit for a trusted host. Does NOT transmit anything."""
+        with self.lock:
+            if not self._live(session, scope) or not name(action) or not text(destination) or not text(payload):
+                return DENIED.copy()
+            try:
+                require(self.destinations.get(destination) == target_level, "incorrect destination level")
+                need = highest(screen(payload), session.taint, self.defaults[scope])
+                digest = sha(payload.encode())
+                permitted = rank(need) <= rank(target_level)
+                if approval is not None:
+                    entry = self.approvals.get(approval)
+                    check = (session.nonce, scope, action, destination, target_level, digest,
+                             self.policy, session.taint)
+                    if not entry or entry[:-1] != check or monotonic() >= entry[-1]:
+                        return DENIED.copy()
+                    del self.approvals[approval]
+                    self.audit[approval] = {"digest": digest, "status": "consumed"}
+                    permitted = True
+                if not permitted:
+                    return DENIED.copy()
+                return {"status": "permitted", "sha256": digest}
+            except (Invalid, TypeError):
+                return DENIED.copy()

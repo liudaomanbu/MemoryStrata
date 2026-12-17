@@ -9,7 +9,7 @@ import re
 from decimal import Decimal
 
 FORMAT = "memorystrata.p12/1"
-LEVELS = {"private", "sensitive"}
+LEVELS = {"public", "private", "sensitive"}
 
 
 class Invalid(ValueError):

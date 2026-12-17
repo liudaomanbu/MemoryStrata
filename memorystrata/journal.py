@@ -14,6 +14,7 @@ from pathlib import Path
 from . import authority, git_bridge
 from .book import Book, POLICY, exact, name
 from .ledger import Ledger, attachment, empty, instant, package, unpackage
+from .security import rank, screen
 from .wire import Invalid, Reuse, Stale, canonical, decode, digest, encode, require, sha
 
 
@@ -86,6 +87,10 @@ def _project(book, event, changed, head):
 
 
 def _append(snapshot, head, book, event):
+    require(rank(screen(event)) <= rank(head.level), "requires a higher partition")
+    if event.get("op") == "capture" and isinstance(event.get("data"), dict) and "attachment" in event["data"]:
+        require(head.level == "sensitive" and event["data"].get("authority") is True,
+                "opaque media requires operator inspection in a restricted partition")
     changed = book.accept(event)
     req = _project(book, event, changed, head)
     ack = head.append(req)

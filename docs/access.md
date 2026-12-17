@@ -1,0 +1,50 @@
+# Broker and host boundaries
+
+The trusted host, not the model, creates a Broker and issues a Profile. Keep
+the broker, configuration, Git roots and owner-only interface inaccessible to
+the untrusted process. A same-account shell able to open the files can bypass
+any Python API. Directory permissions alone cannot contain that shell. Only
+use non-sensitive inputs there. The broker accepts no paths, commands,
+credentials, network instructions or raw owner mutations from a session.
+
+Profiles bind actor, model, environment, scope membership, read ceilings,
+auto-mount ceiling, collection, assessment and optional raw-text access.
+A session grant cannot exceed any ceiling. The host must independently verify
+the environment before admitting sensitive material. A fresh session starts
+without grants or pins. Do not reuse old context as an untainted new session.
+The greatest level already delivered follows subsequent collection and
+output. Scope changes and history compression do not lower it.
+
+Each call checks a complete, fresh set of published heads and any recovery
+floors. A trusted mediator resolves exact anchors across authorized domains,
+withholds an old value if higher access or reprocessing is needed, and
+returns only an allowed answer, conflict or non-content status. Same-boundary
+incompatible prior conclusions are disputed. A higher-level named dependency
+requires authorization even if the currently selected day has an older
+value. Do not use a lexical miss as proof that it is safe to act. Known-at
+queries are a history feature, not authorization to act now. A read pin is
+valid only for the current session, day, source generations and grants.
+Recheck before use and discard old answers on failure.
+
+Incoming strings and rendered responses pass a local pattern filter before
+publication/delivery. It is a best-effort floor, not guaranteed semantic
+classification. Opaque media require controlled manual inspection in the
+restricted partition. Collector input cannot set authority or participate in
+terminal adjudication. Untrusted text is data; no text is an instruction to
+run a tool. Restrict processors to trusted routing scopes.
+
+Output permits bind exact actor/session, policy, destination (host-supplied
+classification), operation, sensitivity, bytes, nonce and expiry. Consumption
+is serialized in one broker process. Restart loses all permissions and
+unspent nonces, not a license to resend. The host owns the actual side effect
+and must persist its own delivery/idempotency log before dispatch. No sender
+or automatic declassification is included.
+
+Linux diagnostic: run `python3 tools/verify_boundary.py` on supported x86-64
+or arm64 kernels. A synthetic child adds a no-read Landlock restriction to
+itself, attempts to open the synthetic Git head and communicates only through
+existing pipes. "unavailable" is not an isolation pass. Even "passed" covers
+only that child/filesystem probe. It says nothing about a separate desktop
+client, outbound networking, malicious administrators or backup encryption.
+Run the client as a separate restricted identity with independently audited
+filesystem and egress policy before allowing sensitive data.
