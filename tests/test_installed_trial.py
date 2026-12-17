@@ -18,6 +18,8 @@ class InstalledTrial(unittest.TestCase):
         self.assertEqual(report["source"], "markdown-git")
         self.assertEqual(report["unsettled_receipts"], 0)
         self.assertGreaterEqual(report["manual_decisions"], 4)
+        self.assertIn("portable_json_and_toml_launch", report["checks"])
+        self.assertIn("file_admission_and_worker_rescan", report["checks"])
         self.assertIn("business_project_unchanged", report["checks"])
         self.assertIn("calibrated_promotion_and_recompute", report["checks"])
         self.assertIn("revoke_backup_paused_restore_resume", report["checks"])
