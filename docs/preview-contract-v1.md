@@ -1,5 +1,7 @@
 # 预览契约：memorystrata.p12/1
 
+> 本页保留旧版底层回放与迁移试验背景，不是当前项目入口的说明。正式工作区默认使用 Markdown + Git；运行中的项目操作见[项目接口](project-api.md)。
+
 此页描述当前单机合成预览**已实现并可测试**的约定，不是完整产品 schema。协议定义见 [wire.py](../memorystrata/wire.py)，读写规则见 [ledger.py](../memorystrata/ledger.py)。使用受信本机操作员；不同密级标签、作用域和目录本身都不做身份认证。
 
 ## 1. 交换包和字段
