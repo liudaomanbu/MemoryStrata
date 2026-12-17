@@ -170,7 +170,10 @@ def _run(args):
     if cmd == "restore":
         return store.restore(path, read_file(args.input))
     if cmd == "apply":
-        return store.commit(path, decode(read_file(args.input)))
+        mutation = decode(read_file(args.input))
+        require(type(mutation) is dict and mutation.get("policy") != "project-v1",
+                "use the project intake boundary")
+        return store.commit(path, mutation)
     if cmd == "export":
         return write_file(args.out, store.export(path))
     snapshot, head = store.load(path)

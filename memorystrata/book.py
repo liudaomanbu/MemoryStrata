@@ -1,0 +1,369 @@
+"""Project event protocol and deterministic, whole-key settlement.
+
+The trusted operator chooses provenance, policy, review and scope. Proposals
+only cite spans. This module neither executes free text nor authorizes clients.
+"""
+from __future__ import annotations
+
+from collections import defaultdict
+from datetime import date, timedelta
+
+from .calibration import Calibration, name
+from .ledger import ZONE, day, instant
+from .wire import require
+
+POLICY = "project-v1"
+
+
+def exact(obj, required, optional=""):
+    required = set(required.split())
+    require(type(obj) is dict and required <= obj.keys() <= required | set(optional.split()),
+            "unexpected or missing fields")
+
+
+def text(s):
+    return type(s) is str and bool(s.strip())
+
+
+def names(items):
+    return (type(items) is list and all(map(name, items))
+            and len(items) == len(set(items)))
+
+
+def date_ok(s):
+    return type(s) is str and day(s)
+
+
+def ids_for(items):
+    return sorted(c["id"] for c in items)
+
+
+def option(c):
+    return c["kind"], c.get("value"), c.get("until")
+
+
+def check_claim(c, raw):
+    exact(c, "id anchor when fragment grade", "value kind until direction replaces")
+    require(all(name(c[k]) for k in ("id", "anchor", "grade")), "claim identity")
+    require(not raw["targets"] or c["anchor"] in raw["targets"], "outside receipt coverage")
+    require(text(c["fragment"]) and c["fragment"] in raw["text"], "missing source span")
+    when = c["when"]
+    require(when == "unknown" or date_ok(when), "effective date required")
+    kind = c.get("kind", "state")
+    require(kind in ("state", "stop", "event", "pattern")
+            and (("value" not in c) if kind == "stop" else text(c.get("value"))), "claim value or kind")
+    require("until" not in c or (date_ok(c["until"]) and when < c["until"]
+                                and kind not in ("event", "stop")), "invalid interval")
+    require(c.get("direction", "for") in ("for", "against"), "direction")
+    require(names(c.get("replaces", [])) and c["id"] not in c.get("replaces", []), "correction identity")
+    require(not c.get("replaces") or raw.get("authority"), "only checked corrections may retire evidence")
+    if kind == "event":
+        require(when != "9999-12-31", "point exceeds date range")
+
+
+class Book:
+    """Rebuilt from the pinned source stream; no other write path is needed."""
+
+    def __init__(self):
+        self.events = {}
+        self.raw = {}
+        self.queue = {}
+        self.claims = {}
+        self.by_key = defaultdict(list)
+        self.zones = {}
+        self.removed = set()
+        self.reviews = {}
+        self.audits = {}
+        self.roles = {}
+        self.parameters = {}
+        self.models = {}
+        self.cards = {}
+        self.transitions = []
+        self.last = None
+        self.scanned = 0
+
+    @property
+    def version(self):
+        return len(self.events)
+
+    def accept(self, event):
+        """Mutates a private candidate only. On exception discard the book."""
+        exact(event, "id at op scope data")
+        uid, scope, at, arg = (event[k] for k in ("id", "scope", "at", "data"))
+        require(name(uid) and uid not in self.events and name(scope), "event identity or scope")
+        require(type(at) is str and (self.last is None or instant(at) >= self.last), "publication order")
+        self.last = instant(at)
+        self.events[uid] = event
+        handlers = {"capture": self._capture, "assess": self._assess, "withdraw": self._withdraw,
+                    "review": self._review, "audit": self._audit, "parameters": self._parameters}
+        require(name(event["op"]) and event["op"] in handlers, "unsupported project event")
+        touched = handlers[event["op"]](uid, scope, arg)
+        changed = {}
+        for key in sorted(touched):
+            previous = self.cards.get(key)
+            current = self.settle(key)
+            if current != previous:
+                self.cards[key] = current
+                changed[key] = current
+                if previous is None or current["status"] != previous["status"]:
+                    self.transitions.append({"key": list(key), "at": at, "version": self.version,
+                                             "status": current["status"], "causes": current["causes"]})
+        return changed
+
+    def _capture(self, uid, scope, raw):
+        exact(raw, "origin edition text targets",
+              "issued authority independent trace source reader context attachment media timezone")
+        require(name(raw["origin"]) and name(raw["edition"]) and text(raw["text"])
+                and names(raw["targets"]), "receipt metadata")
+        for k in ("authority", "independent"):
+            require(type(raw.get(k, False)) is bool, "receipt attestation")
+        for k in ("trace", "source", "reader", "context"):
+            require(k not in raw or name(raw[k]), "provenance")
+        zone = raw.get("timezone", "UTC")
+        require(type(zone) is str and ZONE.fullmatch(zone), "invalid local timezone")
+        if "issued" in raw and raw["issued"] != "unknown":
+            require(type(raw["issued"]) is str and instant(raw["issued"]) <= self.last, "future receipt")
+        if "attachment" in raw or "media" in raw:
+            from .ledger import attachment
+            require(raw.get("media") in ("application/pdf", "image/png", "image/jpeg")
+                    and "attachment" in raw, "attachment type")
+            exact(raw["attachment"], "sha256 bytes")
+            require(type(raw["attachment"]["bytes"]) is str, "attachment encoding")
+            attachment(raw["attachment"])
+        self.raw[uid] = raw
+        self.queue[uid] = {"status": "received", "seq": len(self.raw)}
+        return set()
+
+    def _assess(self, uid, scope, data):
+        exact(data, "receipt outcome claims", "reason retry")
+        rid, outcome, claims = data["receipt"], data["outcome"], data["claims"]
+        require(name(rid) and rid in self.queue and self.events[rid]["scope"] == scope,
+                "missing or settled receipt")
+        require(type(claims) is list and outcome in ("ok", "degraded", "rejected"), "assessment outcome")
+        self.scanned = max(self.scanned, self.queue[rid]["seq"])
+        if outcome != "ok":
+            require(not claims and text(data.get("reason")) and text(data.get("retry")), "gap details")
+            self.queue[rid].update(status=outcome, reason=data["reason"], retry=data["retry"])
+            return set()
+        raw = self.raw[rid]
+        del self.queue[rid]
+        touched = set()
+        for proposal in claims:
+            check_claim(proposal, raw)
+            cid = proposal["id"]
+            require(cid not in self.claims, "duplicate claim identity")
+            key = scope, proposal["anchor"], proposal["when"]
+            zone = raw.get("timezone", "UTC")
+            require(self.zones.setdefault(key[:2], zone) == zone, "anchor timezone changed")
+            c = {"kind": "state", "direction": "for", **proposal, "key": key,
+                 "receipt": rid, "assessment": uid, "authority": raw.get("authority", False)}
+            self.claims[cid] = c
+            self.by_key[key].append(c)
+            touched.add(key)
+            # A later arrival can resolve a previously missing correction target.
+            touched.update(previous["key"] for previous in self.claims.values()
+                           if cid in previous.get("replaces", []))
+        return touched
+
+    def _withdraw(self, uid, scope, data):
+        exact(data, "claims reason actor")
+        require(names(data["claims"]) and data["claims"] and text(data["reason"])
+                and name(data["actor"]), "withdrawal metadata")
+        keys = set()
+        for cid in data["claims"]:
+            c = self.claims.get(cid)
+            require(c and c["key"][0] == scope and cid not in self.removed, "withdrawal target")
+            self.removed.add(cid)
+            keys.add(c["key"])
+        return keys
+
+    def _review(self, uid, scope, data):
+        exact(data, "anchor when reviewed choose actor reason")
+        require(name(data["anchor"]) and date_ok(data["when"]) and name(data["actor"])
+                and text(data["reason"]) and names(data["reviewed"]), "review fields")
+        key = (scope, data["anchor"], data["when"])
+        require(key in self.by_key and set(data["reviewed"]) == set(ids_for(self.by_key[key])),
+                "review must cover the current evidence")
+        require(not self.pending(scope, key[1]), "review cannot skip pending evidence")
+        active, errors = self.active(key)
+        chosen = data["choose"]
+        require(not errors and (chosen is None or any(
+            c["id"] == chosen and c["direction"] == "for" for c in active)), "ineligible review target")
+        self.reviews[key] = uid
+        return {key}
+
+    def _audit(self, uid, scope, data):
+        exact(data, "anchor sample")
+        row = data["sample"]
+        require(name(data["anchor"]) and type(row) is dict and name(row.get("event"))
+                and row.get("role") in ("prior", "train", "test")
+                and row.get("channel") in ("random", "targeted", "correction")
+                and text(row.get("basis")), "audit origin")
+        require(not row.keys() - {"event", "role", "channel", "basis", "actual", "reported",
+                                  "read", "source", "reader"}, "unexpected audit fields")
+        # Preserve a role across fields/versions, including after a rollback.
+        role = self.roles.setdefault(row["event"], row["role"])
+        require(role == row["role"], "audit role reuse")
+        self.audits[uid] = data
+        return set()
+
+    def _parameters(self, uid, scope, data):
+        exact(data, "anchor previous config audits")
+        key = scope, data["anchor"]
+        require(name(key[1]) and self.parameters.get(key) == data["previous"]
+                and names(data["audits"]), "stale parameter batch")
+        rows = []
+        for item in data["audits"]:
+            require(item in self.audits and self.events[item]["scope"] == scope
+                    and self.audits[item]["anchor"] == key[1], "unrelated calibration")
+            rows.append(self.audits[item]["sample"])
+        self.models[key] = Calibration(data["config"], rows)
+        self.parameters[key] = uid
+        return {k for k in self.by_key if k[:2] == key}
+
+    def pending(self, scope, anchor):
+        return any(self.events[uid]["scope"] == scope and
+                   (not self.raw[uid]["targets"] or anchor in self.raw[uid]["targets"])
+                   for uid in self.queue)
+
+    def progress(self):
+        return {"head": len(self.raw), "scanned": self.scanned, "gaps": sorted(
+            q["seq"] for q in self.queue.values() if q["seq"] <= self.scanned),
+            "pending": len(self.queue)}
+
+    def active(self, key):
+        nodes = {c["id"]: c for c in self.by_key[key] if c["id"] not in self.removed}
+        errors = set()
+        incoming = defaultdict(set)
+        for cid, c in nodes.items():
+            for old in c.get("replaces", []):
+                if old not in self.claims or self.claims[old]["key"] != key:
+                    errors.add("unresolved_correction")
+                elif old in nodes:
+                    incoming[old].add(cid)
+        # Source nodes come first. A retracted correction cannot silently
+        # continue suppressing its own target. Cycles have no tie breaker.
+        remaining = set(nodes)
+        active = set()
+        while remaining:
+            ready = {n for n in remaining if not (incoming[n] & remaining)}
+            if not ready:
+                errors.add("cyclic_correction")
+                break
+            active.update(n for n in ready if not incoming[n] & active)
+            remaining.difference_update(ready)
+        if any(len({option(nodes[x]) for x in peers & active}) > 1 for peers in incoming.values()):
+            errors.add("incompatible_corrections")
+        return [nodes[n] for n in sorted(active)], sorted(errors)
+
+    def observation(self, claim):
+        raw = self.raw[claim["receipt"]]
+        return {"event": claim["receipt"], "value": claim.get("value"),
+                "direction": claim["direction"], "grade": claim["grade"],
+                "source": raw.get("source"), "reader": raw.get("reader"),
+                "trace": raw.get("trace", claim["receipt"]),
+                "independent": raw.get("independent", False)}
+
+    def settle(self, key):
+        scope, anchor, when = key
+        live, errors = self.active(key)
+        review = self.reviews.get(key)
+        decision = self.events[review]["data"] if review else {}
+        reviewed = set(decision.get("reviewed", []))
+        manual = self.claims.get(decision.get("choose"))
+        model = self.models.get(key[:2])
+        obs = [self.observation(c) for c in live]
+        estimate = model.infer(obs) if model else {
+            "probabilities": None, "qualified": [], "reason": "unmeasured"}
+        if estimate["probabilities"] is not None:
+            # Avoid serialising platform-specific final bits from libm.
+            estimate["probabilities"] = {k: round(v, 12) for k, v in estimate["probabilities"].items()}
+        positives = [c for c in live if c["direction"] == "for"]
+        negatives = [c for c in live if c["direction"] == "against"]
+        qualifies = set(estimate["qualified"])
+        # Explicitly rejected propositions cannot revive through another
+        # paraphrase at this exact boundary. A real change has a new key.
+        rejected = {option(self.claims[x]) for x in reviewed
+                    if self.claims[x]["direction"] == "for"} if review and not manual else set()
+        eligible = [c for c in positives if option(c) not in rejected and c.get("value") in qualifies]
+        reasons = set(errors)
+        if manual:
+            for c in live:
+                if c["id"] not in reviewed and c["authority"]:
+                    if (option(c) == option(manual)) == (c["direction"] == "against"):
+                        reasons.add("review_challenged")
+            if not any(option(c) == option(manual) for c in positives):
+                reasons.add("review_support_withdrawn")
+        else:
+            strong = [c for c in positives if c["authority"] and option(c) not in rejected]
+            vetoes = [c for c in negatives if c["authority"]]
+            if len({option(c) for c in strong}) > 1:
+                reasons.add("authorities_disagree")
+            for neg in vetoes:
+                same = [c for c in positives if option(c) == option(neg) and option(c) not in rejected]
+                if not same:
+                    continue
+                supported = model and neg.get("value") in model.infer(
+                    [self.observation(c) for c in same])["qualified"]
+                if supported or any(c["authority"] for c in same):
+                    reasons.add("authority_denial")
+            if len({option(c) for c in eligible}) > 1:
+                reasons.add("competing_inferences")
+            if any(option(a) != option(b) for a in strong for b in eligible):
+                reasons.add("authority_challenges_inference")
+        pick = manual or (eligible[0] if eligible else None)
+        status = "candidate"
+        if not live and not reasons:
+            status = "retracted"
+        elif "unresolved_correction" in reasons or "cyclic_correction" in reasons:
+            status = "pending"
+        elif reasons:
+            status = "disputed"
+        elif pick and when != "unknown":
+            status = "ready"
+        card = {"status": status, "scope": scope, "anchor": anchor, "when": when,
+                "active": ids_for(live), "causes": sorted(reasons),
+                "review": review, "parameters": self.parameters.get(key[:2]), "estimate": estimate}
+        if status == "ready":
+            support = [c for c in positives if option(c) == option(pick)]
+            card.update(kind=pick["kind"], value=pick.get("value"), support=ids_for(support))
+            if pick.get("until"):
+                card["until"] = pick["until"]
+            if pick["kind"] == "event":
+                card["until"] = (date.fromisoformat(when)+timedelta(days=1)).isoformat()
+        return card
+
+    def query(self, scope, anchor, valid_at):
+        require(name(scope) and name(anchor) and date_ok(valid_at), "invalid query")
+        answer = {"status": "absent", "version": self.version}
+        if self.pending(scope, anchor):
+            return {**answer, "status": "pending"}
+        points = []
+        for key, card in self.cards.items():
+            if key[:2] != (scope, anchor):
+                continue
+            if key[2] == "unknown" and card["status"] in ("disputed", "pending"):
+                return {**answer, "status": card["status"]}
+            if card["status"] in ("ready", "disputed", "pending") and key[2] != "unknown":
+                points.append(card)
+        points.sort(key=lambda c: c["when"])
+        applicable = [c for c in points if c["when"] <= valid_at]
+        if not applicable:
+            return answer
+        point = applicable[-1]
+        if point["status"] != "ready":
+            return {**answer, "status": point["status"], "from": point["when"]}
+        end = [c["when"] for c in points if c["when"] > valid_at]
+        if point.get("until"):
+            end.append(point["until"])
+        if point["kind"] == "stop" or (end and valid_at >= min(end)):
+            return answer
+        sources = sorted({self.claims[cid]["receipt"] for cid in point["support"]})
+        return {**answer, "status": "ready", "value": point["value"], "kind": point["kind"],
+                "timezone": self.zones[scope, anchor], "from": point["when"], "until": min(end) if end else None, "sources": sources,
+                "review": point["review"], "parameters": point["parameters"],
+                "confidence": (point["estimate"]["probabilities"] or {}).get(point["value"])}
+
+    def rerun(self):
+        """Independent all-key recomputation, not a reuse of cached cards."""
+        return {k: self.settle(k) for k in self.by_key}
