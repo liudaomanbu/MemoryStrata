@@ -61,6 +61,7 @@ class Session:
     granted: set = field(default_factory=set)
     refused: set = field(default_factory=set)
     pins: dict = field(default_factory=dict)
+    snapshots: dict = field(default_factory=dict)
 
 
 class Broker:
@@ -99,6 +100,7 @@ class Broker:
         with self.lock:
             self.sessions.pop(session.nonce, None)
             session.pins.clear()
+            session.snapshots.clear()
             self.approvals = {k: v for k, v in self.approvals.items() if v[0] != session.nonce}
 
     def authorize(self, session, scope, level, *, allow):
@@ -115,6 +117,7 @@ class Broker:
                 session.refused.add(key)
                 session.granted.discard(key)
             session.pins.clear()
+            session.snapshots.clear()
 
     def _live(self, s, scope):
         return (type(s) is Session and self.sessions.get(s.nonce) is s and self.valid()
