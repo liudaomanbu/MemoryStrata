@@ -1,0 +1,23 @@
+import json
+from pathlib import Path
+from shutil import which
+import subprocess
+import sys
+import unittest
+
+
+@unittest.skipUnless(which("git"), "project acceptance needs Git")
+class InstalledTrial(unittest.TestCase):
+    def test_read_write_external_project(self):
+        script = Path(__file__).resolve().parents[1]/"tools"/"accept_project.py"
+        reply = subprocess.run([sys.executable, "-I", str(script)], capture_output=True, timeout=360)
+        self.assertEqual(reply.returncode, 0, reply.stderr.decode("utf-8", errors="replace")[-2000:])
+        report = json.loads(reply.stdout)
+        self.assertEqual(report["result"], "passed")
+        self.assertTrue(report["synthetic"])
+        self.assertEqual(report["source"], "markdown-git")
+        self.assertEqual(report["unsettled_receipts"], 0)
+        self.assertGreaterEqual(report["manual_decisions"], 4)
+        self.assertIn("business_project_unchanged", report["checks"])
+        self.assertIn("calibrated_promotion_and_recompute", report["checks"])
+        self.assertIn("revoke_backup_paused_restore_resume", report["checks"])
