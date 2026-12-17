@@ -190,6 +190,8 @@ class Console:
         rows = self.owner("history", anchor=key)["timeline"]
         for i, row in enumerate(rows, 1):
             self.say(f"{i}. {row['when']}  {row['status']}  "+show(row.get("value")))
+            if row.get("prior_rejection"):
+                self.say("  自动采信，先前驳回的是其他选项，凭据："+show(row["prior_rejection"]))
             if row["review"]:
                 prior = self.owner("receipt", id=row["review"])
                 self.say("  上次裁决："+prior["at"]+"  理由："+show(prior["data"]["reason"]))
