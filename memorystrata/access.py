@@ -339,6 +339,11 @@ class Broker:
             require(raw and not raw.get("authority") and
                     (session.profile.raw_access or session.profile.actor == raw["origin"]),
                     "checked or unrelated input needs owner assessment")
+            if "source" in raw or "reader" in raw:
+                p = session.profile
+                require(raw["origin"] == p.actor and raw.get("source") == p.source
+                        and raw.get("reader") == p.reader and raw["edition"] == p.edition,
+                        "wrong measurement channel")
         at = b.events.get(uid, {}).get("at", utc())
         event = {"id": uid, "op": op, "scope": scope, "at": at, "data": data}
         require(rank(screen(event)) <= rank(level), "invalid classification")
