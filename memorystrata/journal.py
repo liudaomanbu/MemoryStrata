@@ -95,7 +95,7 @@ def same_submission(event, recorded):
     return stable(event) == stable(recorded)
 
 
-def attestation(book, event, level):
+def attestation(book, event, level, *, original=None):
     """Capture the exact review boundary; never accept a caller's summary."""
     d = event["data"]
     exact(d, "actor anchor when reviewed choose reason", "attestation")
@@ -116,12 +116,30 @@ def attestation(book, event, level):
             "attachment_sha256": raw.get("attachment", {}).get("sha256"),
         })
     chosen = next((row["claim"] for row in sources if row["claim"]["id"] == d["choose"]), None)
-    return {"format": "decision-1", "level": level, "scope": scope, "anchor": anchor,
+    result = {"format": "decision-2", "level": level, "scope": scope, "anchor": anchor,
             "effective": when, "timezone": book.zones[scope, anchor], "recorded": event["at"],
             "by": d["actor"], "reason": d["reason"], "selected": chosen,
             "sources": sources, "previous": previous["review"], "prior_state": previous["status"],
             "prior_value": previous.get("value"), "parameters": previous["parameters"],
-            "conflicts": previous["causes"], "reviewed_version": book.version}
+            "conflicts": previous["causes"]}
+    supplied = d.get("attestation") or {}
+    require(type(supplied) is dict, "invalid decision receipt")
+    if supplied.get("format") == "decision-1" and original is None:
+        return {**result, "format": "decision-1", "reviewed_version": book.version}
+    # Bind the original material of this scope, not a global ordinal
+    # depending on unrelated data or disposable attention signals.
+    result["basis"] = sha(stable([e["id"] for e in book.events.values()
+                                  if e["scope"] == scope and e["op"] != "signal"]))
+    origin = original if original is not None else supplied.get("origin_receipt")
+    if origin is not None:
+        exact(origin, "sha256 reviewed_version")
+        version = origin["reviewed_version"]
+        require(type(version) is int and version >= book.version, "invalid pre-cleanup position")
+        old = {k: v for k, v in result.items() if k != "basis"}
+        old.update(format="decision-1", reviewed_version=version)
+        require(sha(stable(old)) == origin["sha256"], "changed historical review")
+        result["origin_receipt"] = origin
+    return result
 
 
 def _append(snapshot, head, book, event):
@@ -220,6 +238,26 @@ class Journal:
                     raise Reuse("event identity used concurrently") from None
             return [new.receipts[item["id"]] for item in events]
         return replies
+
+    def _recover_empty(self, events, *, filtered=False):
+        """Import validated original events only into a new quarantined workspace."""
+        require((self.path.parent/"incomplete").is_file(), "recovery target already enabled")
+        oid, payload = git_bridge.pinned_git(self.path)
+        base = unpackage(payload)
+        require(not base.get("history"), "recovery target must be empty")
+        if not events:
+            return
+        snapshot, head, book = reconstruct(base["level"], [])
+        for record in events:
+            event = deepcopy(record)
+            if filtered and event["op"] == "review":
+                source = event["data"].get("attestation", {})
+                if source.get("format") == "decision-1":
+                    ref = {"sha256": sha(stable(source)), "reviewed_version": source["reviewed_version"]}
+                    event["data"]["attestation"] = attestation(book, event, head.level, original=ref)
+            _append(snapshot, head, book, event)
+        require(book.cards == book.rerun(), "recovery replay mismatch")
+        git_bridge._publish_git(self.path, snapshot, oid)
 
     def inputs(self):
         """A control-plane recovery package, not a recall/search response."""
