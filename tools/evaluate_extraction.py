@@ -20,7 +20,7 @@ def evaluate(workspace, scope, plan):
 
     require(workspace.config["levels"] == ["private"] and workspace.config["scopes"] == {scope: "private"}
             and workspace.active(), "use one active, ordinary isolated trial scope")
-    exact(plan, "format cases")
+    exact(plan, "format cases", "snapshot")
     cases = plan["cases"]
     require(plan["format"] == "extraction-audit-v1" and type(cases) is list and 0 < len(cases) <= 1000,
             "invalid audit plan")
@@ -28,6 +28,8 @@ def evaluate(workspace, scope, plan):
     receipts, digests, traces = set(), set(), set()
     with locked(workspace.lockfile):
         books, stamp = workspace.broker._snapshot()
+        require("snapshot" not in plan or plan["snapshot"] == stamp["private"],
+                "audit population changed since selection")
         b = books["private"]
         proposals = defaultdict(list)
         for c in b.claims.values():
@@ -116,6 +118,34 @@ def evaluate(workspace, scope, plan):
     return {"format":"extraction-audit-v1","groups":{k:v for k,v in groups.items() if v["sampled"]}}
 
 
+def bind_selection(worksheet, selection):
+    """Reattach channels only after independent labeling; never infer from order."""
+    from memorystrata.book import exact, name
+    from memorystrata.wire import require
+    exact(worksheet,"format snapshot cases")
+    require(type(selection) is dict and selection.get("format")=="selection-receipt-v1"
+            and worksheet["format"]=="blind-extraction-v1" and worksheet["snapshot"]==selection.get("snapshot"),
+            "worksheet and private selection must match")
+    chosen=selection.get("selected")
+    require(type(chosen) is list and type(worksheet["cases"]) is list
+            and 0<len(chosen)==len(worksheet["cases"])<=1000,"incomplete selection")
+    channels={}
+    for row in chosen:
+        rid=row["receipt"]
+        require(name(rid) and rid not in channels and row["channel"] in ("random","targeted"),
+                "invalid selection row")
+        channels[rid]=(row["sha256"],row["channel"])
+    cases=[]
+    for row in worksheet["cases"]:
+        exact(row,"receipt sha256 expect")
+        rid=row["receipt"]
+        require(name(rid) and rid in channels,"unexpected or repeated worksheet row")
+        digest,channel=channels.pop(rid)
+        require(row["sha256"]==digest,"worksheet source changed")
+        cases.append({**row,"channel":channel})
+    return {"format":"extraction-audit-v1","snapshot":worksheet["snapshot"],"cases":cases}
+
+
 def slot(row):
     return (row["anchor"], row["when"], row["kind"], row["direction"], row.get("until"))
 
@@ -126,6 +156,7 @@ def main():
     p.add_argument("--home", type=Path, required=True)
     p.add_argument("--scope", required=True)
     p.add_argument("--labels", type=Path, required=True, help="local independent JSON labels, never published")
+    p.add_argument("--selection", type=Path, help="private selection receipt for a channel-blind worksheet")
     args = p.parse_args()
     try:
         package = args.program.resolve(strict=True) if args.program else Path(__file__).resolve().parents[1]
@@ -135,6 +166,8 @@ def main():
         from memorystrata.workspace import Workspace
         w = Workspace(args.home)
         reference = parse(_selected(args.labels,w,4*1024*1024))
+        if args.selection:
+            reference=bind_selection(reference,parse(_selected(args.selection,w,4*1024*1024)))
         print(json.dumps(evaluate(w,args.scope,reference),indent=2,sort_keys=True))
     except (ImportError, OSError, ValueError, TypeError, KeyError, RuntimeError, RecursionError):
         # User data, paths, excerpts and IDs are not diagnostics.
