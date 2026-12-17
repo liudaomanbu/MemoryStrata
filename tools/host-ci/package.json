@@ -1,0 +1,7 @@
+{
+  "name": "memorystrata-host-check",
+  "private": true,
+  "dependencies": {
+    "@openai/codex": "0.178.0"
+  }
+}
