@@ -42,6 +42,32 @@ def option(c):
     return c["kind"], c.get("value"), c.get("until")
 
 
+def challenges(claim, choice):
+    """A denial may cover a narrower interval than the positive assertion."""
+    if claim["direction"] == "against":
+        return option(claim)[:2] == option(choice)[:2]
+    expected = option(choice)
+    if choice["kind"] == "event":
+        expected = (*expected[:2], None)  # projected end, not an explicit field
+    return option(claim) != expected
+
+
+def qualified(claim):
+    """Check declared applicability, then keep the existing event format.
+
+    The source-span check is independent: a client cannot quote a condition
+    from outside the actual receipt. This cannot detect undeclared omissions.
+    """
+    require(type(claim) is dict, "invalid proposal")
+    parts = claim.get("qualifiers", [])
+    require(type(parts) is list and len(parts) <= 8, "invalid qualification list")
+    for phrase in parts:
+        require(text(phrase) and len(phrase) <= 512 and text(claim.get("fragment"))
+                and text(claim.get("value")) and phrase in claim["fragment"] and phrase in claim["value"],
+                "keep each qualification in both the cited passage and the value")
+    return {k: v for k, v in claim.items() if k != "qualifiers"}
+
+
 def check_claim(c, raw):
     exact(c, "id anchor when fragment grade", "value kind until direction replaces")
     require(all(name(c[k]) for k in ("id", "anchor", "grade")), "claim identity")
@@ -390,16 +416,60 @@ class Book:
                 card["until"] = (date.fromisoformat(when)+timedelta(days=1)).isoformat()
         return card
 
+    def unreviewed(self, key):
+        """New signals at one boundary, without already adjudicated copies."""
+        decision = self.reviews.get(key)
+        covered = set(self.events[decision]["data"]["reviewed"]) if decision else set()
+        seen = {(self.claims[x]["direction"], option(self.claims[x])) for x in covered}
+        for uid in self.cards[key]["active"]:
+            if uid in covered:
+                continue
+            claim = self.claims[uid]
+            if claim["authority"] or (claim["direction"], option(claim)) not in seen:
+                yield claim
+
+    def requires_verification(self, scope, anchor, day, confirmed):
+        """Guard use of a known value without changing the historical ledger.
+
+        Compare against the actual proposition, not a query's inferred next
+        boundary. An event is a point even though its projection has an end.
+        """
+        for key, card in self.cards.items():
+            if key[:2] != (scope, anchor) or not confirmed["when"] <= key[2] <= day:
+                continue
+            estimate = card["estimate"]
+            for c in self.unreviewed(key):
+                if ((c.get("until") and day >= c["until"]) or
+                        (c["kind"] == "event" and day != key[2])):
+                    continue
+                if not challenges(c, confirmed):
+                    continue
+                if c["authority"]:
+                    return True
+                if c["grade"] not in ("direct", "reported"):
+                    continue
+                # A calibrated weak proposal is still just a proposal. An
+                # explicit change without comparable observations is unknown,
+                # not a low probability or a permission to silently proceed.
+                probabilities = estimate["probabilities"]
+                if probabilities is None or self.models[key[:2]].threshold is None:
+                    return True
+                if c["direction"] == "for" and c.get("value") in estimate["qualified"]:
+                    return True
+                # A measured binary denial need not qualify another value.
+                # Apply the same use threshold, never invent positive support.
+                if c["direction"] == "against" and len(probabilities) == 2:
+                    threshold = self.models[key[:2]].threshold
+                    if any(v != c["value"] and p >= threshold for v, p in probabilities.items()):
+                        return True
+        return False
+
     def needs_review(self, key):
         card = self.effective(key)
         if card["status"] != "candidate" or card["review"] is None:
             return card["status"] in ("candidate", "disputed", "pending")
         # The same explicitly rejected statement is not a fresh request.
-        reviewed = self.events[card["review"]]["data"]["reviewed"]
-        denied = {option(self.claims[item]) for item in reviewed if self.claims[item]["direction"] == "for"}
-        return any(item not in reviewed and self.claims[item]["direction"] == "for"
-                   and (self.claims[item]["authority"] or option(self.claims[item]) not in denied)
-                   for item in card["active"])
+        return any(self.unreviewed(key))
 
     def effective(self, key):
         card = self.cards[key]

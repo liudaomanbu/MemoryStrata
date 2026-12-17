@@ -6,6 +6,7 @@ from contextlib import closing
 from datetime import date
 from math import fsum
 import os
+import re
 from pathlib import Path
 import unicodedata
 
@@ -17,6 +18,46 @@ from .wire import Invalid, require, sha
 
 def fold(value):
     return unicodedata.normalize("NFKC", value).casefold()
+
+
+# Lexical clues, not inferred synonyms, classifications or source evidence.
+_CHUNKS = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\U00020000-\U0002fa1f]+|[a-z0-9]+")
+_FILLER = set("什么 哪个 哪些 如何 是否 怎么 哪里 时候 可以 the and for are was this that where when how what".split())
+
+
+def _pieces(text):
+    for match in _CHUNKS.finditer(text):
+        word = match.group()
+        if word.isascii():
+            if len(word) >= 3 and word not in _FILLER:
+                yield word
+        else:
+            for i in range(len(word)-1):
+                pair = word[i:i+2]
+                if pair not in _FILLER:
+                    yield pair
+
+
+def _question(words, query, terms):
+    """Rank explicit text before overlap. Never examine raw or candidate text."""
+    exact = query.strip()
+    wanted = set(_pieces(exact))
+    aliases = {fold(t.strip()) for t in terms}
+    scores = {}
+    for key, value in words.items():
+        if exact in value:
+            scores[key] = (0, 0, "literal")
+            continue
+        count = sum(term in value for term in aliases)
+        if count:
+            scores[key] = (1, -count, "term")
+            continue
+        if not wanted:
+            continue
+        overlap = wanted.intersection(_pieces(value))
+        if overlap:
+            scores[key] = (2, -len(overlap), "overlap")
+    return scores
 
 
 def _grams(s):
@@ -110,10 +151,14 @@ class Navigator:
         self.gate = broker
 
     def recall(self, session, scope, valid_at, *, query="", required=(), lines=8, budget=4096,
-               pinned=(), protected=(), half_life=None, index=None, build=False):
+               pinned=(), protected=(), half_life=None, index=None, build=False,
+               mode="literal", terms=()):
         gate = self.gate
         require(name(scope) and date_ok(valid_at) and type(query) is str and len(query) <= 512,
                 "invalid recall")
+        require(mode in ("literal", "question") and type(terms) in (tuple, list)
+                and len(terms) <= 8 and all(type(t) is str and t.strip() and len(t) <= 64 for t in terms)
+                and (bool(query.strip()) if mode == "question" else not terms), "invalid question or terms")
         require(all(type(x) in (tuple, list) and names(list(x)) for x in (required, pinned, protected)),
                 "invalid focus")
         require(type(lines) is int and 1 <= lines <= 1000 and type(budget) is int and 2 <= budget <= 1048576,
@@ -148,7 +193,13 @@ class Navigator:
                           "embedding": None, "dimension": 0, "pool": None,
                           "view": sha(stable(rows))}
                 term = fold(query)
-                if index is not None and not any(map(protected_level, allowed)):
+                scores = {}
+                if mode == "question":
+                    scores = _question(words, term, terms)
+                    hits = set(scores)
+                    for key in hits | set(required):
+                        rows[key]["match"] = scores[key][2] if key in scores else "required"
+                elif index is not None and not any(map(protected_level, allowed)):
                     if build:
                         index.build(header, words)
                     hits = index.find(header, words, term)
@@ -159,7 +210,8 @@ class Navigator:
                     visible.update(pinned)
                 ordered = sorted((k for k in visible if k in rows),
                                  key=lambda k: (rows[k]["status"] != "disputed", k not in required,
-                                                k not in pinned, -heats[k], k not in protected, k))
+                                                scores.get(k, (3, 0))[:2], k not in pinned,
+                                                -heats[k], k not in protected, k))
                 selected = _trim([rows[k] for k in ordered], lines, budget)
                 if not gate._current(stamp) or not gate._live(session, scope):
                     return PENDING.copy()
@@ -185,7 +237,7 @@ class Navigator:
                 return DENIED.copy()
             try:
                 books, stamp = g._snapshot()
-                rows, levels, warnings = [], {}, []
+                rows, levels, warnings, guarded = [], {}, [], []
                 for key in anchors:
                     answer, level = g._resolve(session, books, scope, key, valid_at)
                     if answer["status"] not in ("ready", "disputed"):
@@ -196,6 +248,8 @@ class Navigator:
                     levels[key] = level
                     if answer["status"] == "disputed":
                         warnings.append(key)
+                    elif answer.get("action_status"):
+                        guarded.append(key)
                     else:
                         rows.append(row)
                 if not g._current(stamp) or not g._live(session, scope):
@@ -205,6 +259,9 @@ class Navigator:
                         return {"status": "budget_exceeded"}
                     session.taint = highest(session.taint, *(levels[k] for k in warnings))
                     return {"status": "disputed", "warnings": warnings}
+                if guarded:
+                    session.taint = highest(session.taint, *(levels[k] for k in guarded))
+                    return {"status": "pending", "reason": "verify_change"}
                 if sum(map(_lines, rows)) > 1000 or len(stable(rows)) > budget:
                     return {"status": "budget_exceeded"}
                 response = {"status": "compiled", "citations": rows, "digest": sha(stable(rows))}

@@ -193,6 +193,15 @@ class Trial:
                             value="green", grade="reported")
             check(ai("assess", **ref, id="recovered", outcome="ok",
                      claims=[proposal])["status"] == "ok", "failed to resume")
+            with self.session(True) as newcomer:
+                last = newcomer("read", **now)
+                check(last["value"] == "blue" and last.get("action_status") == "verify_change",
+                      "new session failed to preserve and flag the previous decision")
+                check(newcomer("check", day=LATE, pin=last["pin"]) ==
+                      {"status": "pending", "reason": "verify_change"}, "new pin wrongly cleared for use")
+                check(newcomer("reflect", anchors=[KEY], day=LATE)["status"] == "pending",
+                      "unresolved change lost in synthesis")
+            self.checks.append("fresh_reader_change_guard")
             self.decide(LATE, "next")
             check(ai("read", **now)["value"] == "green" and
                   ai("read", anchor=KEY, day=EARLY)["value"] == "blue", "timeline lost")
@@ -223,6 +232,14 @@ class Trial:
             files[0].unlink()
             after = ai("recall", day=LATE, query="green")
             check(after == before and after["items"][0]["evidence"], "depends on cache")
+            question = ai("recall", query="Which release strategy?", mode="question", day=LATE)
+            check(question["items"][0]["anchor"] == KEY and question["items"][0]["match"] == "overlap",
+                  "natural question missed the approved answer")
+            self.checks.append("question_navigation")
+            invalid = ai("suggest", id="conditional", day=LATE, anchor="hall", qualifiers=["仅周二"],
+                         text="仅周二可借东厅", value="可借东厅")
+            check(invalid["status"] == "denied", "omitted qualifier passed validation")
+            self.checks.append("declared_condition_preserved")
             view = ai("reflect", anchors=[KEY], day=LATE)
             check(view["status"] == "compiled" and view["citations"] == after["items"], "missing citations")
         self.checks.append("startup_budget_citations_index_removal")

@@ -1,7 +1,7 @@
 """Trusted administrative entry point, separate from all session tools."""
 from __future__ import annotations
 
-from .book import exact, name, option, text
+from .book import challenges, exact, name, text
 from .journal import same_submission, stable
 from .recall import Lexicon, Navigator, review_queue
 from .recovery import Kit
@@ -96,9 +96,7 @@ def operate(w: Workspace, scope, request):
             if old["choose"] is None:
                 continue  # A distinct automatic result has no human choice.
             choice = b.claims[old["choose"]]
-            if any(c["id"] not in old["reviewed"] and c["id"] in b.cards[k]["active"]
-                   and ((option(c) == option(choice)) == (c["direction"] == "against"))
-                   for c in b.by_key[k]):
+            if any(challenges(c, choice) for c in b.unreviewed(k)):
                 cards["new_evidence"].append({"anchor": k[1], "when": k[2]})
         return cards
     if op == "review":

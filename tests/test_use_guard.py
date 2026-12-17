@@ -1,0 +1,175 @@
+"""The last recorded decision is not necessarily clear for current use."""
+from dataclasses import replace
+from pathlib import Path
+from shutil import which
+from tempfile import TemporaryDirectory
+import unittest
+
+from memorystrata.access import Broker, Profile
+from memorystrata.client import Client
+from memorystrata.journal import Journal
+from memorystrata.operator import operate
+from memorystrata.recall import Navigator
+from memorystrata.workspace import Workspace, default_config
+from test_access import ASK, record
+from test_journal import DAY, apply, policy, receipt, review
+
+NEXT = "2032-01-02"
+LATER = "2032-01-03"
+VERIFY = {"status": "pending", "reason": "verify_change"}
+
+
+@unittest.skipUnless(which("git"), "Git required")
+class UseGuard(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.w = Workspace.create(self.root/"vault", default_config("unit"))
+        self.c = Client(self.w, "unit")
+        self.original = self.propose("east", "East", DAY)
+        self.decide(DAY, self.original)
+        self.propose("other", "Paint", NEXT, key="banner")
+
+    def propose(self, uid, value, day, grade="reported", key="hall"):
+        result = self.c.call({"action": "suggest", "id": uid, "anchor": key, "day": day,
+                              "value": value, "text": "Use "+value, "grade": grade})
+        return result["claim"]
+
+    def decide(self, day, pick):
+        slot = {"anchor": "hall", "when": day}
+        draft = operate(self.w, "unit", {"action": "review", **slot})
+        operate(self.w, "unit", {"action": "decide", **slot, "ticket": draft["ticket"],
+                                  "choose": pick, "reason": "checked venue"})
+
+    def read(self, day=NEXT):
+        return self.c.call({"action": "read", "anchor": "hall", "day": day})
+
+    def check(self, answer, day=NEXT):
+        return self.c.call({"action": "check", "pin": answer["pin"], "day": day})
+
+    def test_new_reader_cannot_use_old_booking_while_change_is_unresolved(self):
+        old = self.read()
+        self.assertEqual(self.check(old), {"status": "ready"})
+        raw = self.c.call({"action": "capture", "id": "move", "text": "Use West"})
+        self.assertEqual(self.read()["status"], "pending")
+        self.c.call({"action": "assess", "level": "private", "id": "proposal", "outcome": "ok",
+                     "receipt": raw["receipt"], "claims": [{"anchor": "hall", "when": NEXT,
+                     "id": "second", "grade": "reported", "value": "West", "fragment": "Use West"}]})
+        self.assertEqual(self.check(old)["status"], "pending")
+        self.c = Client(Workspace(self.w.root), "unit")
+        answer = self.read()
+        self.assertEqual((answer["status"], answer["value"]), ("ready", "East"))
+        self.assertEqual(self.check(answer), VERIFY)
+        self.assertEqual(answer["action_status"], "verify_change")
+        self.assertEqual(self.check(self.read(DAY), DAY), {"status": "ready"})
+        for action in ("start", "recall"):
+            result = self.c.call({"action": action, "day": NEXT, "required": ["hall"]})
+            self.assertEqual(result["items"][0]["action_status"], "verify_change")
+            self.assertNotIn("West", str(result))
+            self.assertNotIn(raw["receipt"], str(result))
+        self.assertFalse(self.c.call({"action": "recall", "day": NEXT, "query": "West"})["items"])
+        self.assertEqual(self.c.call({"action": "reflect", "day": NEXT, "anchors": ["hall"]}), VERIFY)
+        self.decide(NEXT, "second")
+        self.assertEqual(self.check(answer)["status"], "pending")
+        self.assertEqual(self.read()["value"], "West")
+        self.assertEqual(self.check(self.read()), {"status": "ready"})
+        self.assertEqual(self.read(DAY)["value"], "East")
+
+    def test_same_day_correction_and_restatement_after_review(self):
+        self.propose("guess", "Basement", DAY, "inferred")
+        self.propose("copy", "East", DAY)
+        self.assertEqual(self.check(self.read()), {"status": "ready"})
+        self.propose("move", "South", DAY, "direct")
+        self.assertEqual(self.check(self.read()), VERIFY)
+        self.decide(DAY, self.original)
+        self.propose("again", "South", DAY)
+        self.assertEqual(self.check(self.read()), {"status": "ready"})
+        self.assertFalse(operate(self.w, "unit", {"action": "queue"})["new_evidence"])
+
+    def test_temporary_denial_is_visible_to_operator(self):
+        raw = self.c.call({"action": "capture", "id": "pause", "text": "Not East until Friday"})
+        claim = {"id": "exception", "anchor": "hall", "when": DAY, "until": LATER,
+                 "grade": "reported", "value": "East", "direction": "against",
+                 "fragment": "Not East until Friday"}
+        self.c.call({"action": "assess", "level": "private", "id": "no-east", "outcome": "ok",
+                     "receipt": raw["receipt"], "claims": [claim]})
+        self.assertEqual(self.check(self.read()), VERIFY)
+        self.assertEqual(self.check(self.read(LATER), LATER), {"status": "ready"})
+        queue = operate(self.w, "unit", {"action": "queue"})
+        self.assertIn({"anchor": "hall", "when": DAY}, queue["new_evidence"])
+        self.decide(DAY, self.original)
+        self.assertEqual(self.check(self.read()), {"status": "ready"})
+
+    def test_rejection_and_withdrawal(self):
+        self.propose("move", "West", NEXT)
+        self.assertEqual(self.check(self.read()), VERIFY)
+        self.decide(NEXT, None)
+        self.propose("copy", "West", NEXT)
+        self.assertEqual(self.check(self.read()), {"status": "ready"})
+        claim = self.propose("another", "South", NEXT)
+        self.assertEqual(self.check(self.read()), VERIFY)
+        version = operate(self.w, "unit", {"action": "status"})["version"]
+        operate(self.w, "unit", {"action": "withdraw", "id": "undo", "claims": [claim],
+                                 "reason": "not supported", "expected": version})
+        self.assertEqual(self.check(self.read()), {"status": "ready"})
+
+    def test_cross_partition_access_before_signal(self):
+        paths = {k: self.root/(k+".git") for k in ("private", "sensitive")}
+        Journal.create(paths["private"], "private").commit(record("a", "East", DAY))
+        Journal.create(paths["sensitive"], "sensitive").commit(receipt("b", "West", when=NEXT))
+        g = Broker(paths, {"unit": "private"}, policy="r1", admitted=True)
+        p = Profile("agent", "small", "sandbox", ("unit",))
+        low = g.issue(p)
+        self.assertEqual(g.read(low, "unit", "channel", NEXT), ASK)
+        self.assertFalse(Navigator(g).recall(low, "unit", NEXT)["items"])
+        self.assertEqual(low.taint, "public")
+        high = g.issue(replace(p, model_limit="sensitive", clearance="sensitive",
+                               environment_limit="sensitive", automatic="sensitive"))
+        self.assertEqual(Navigator(g).reflect(high, "unit", NEXT, ["channel"]), VERIFY)
+        self.assertEqual(high.taint, "sensitive")
+        row = g.read(high, "unit", "channel", NEXT)
+        self.assertNotIn("West", str(row))
+        self.assertEqual(g.recheck(high, row["pin"], NEXT), VERIFY)
+
+
+class Applicability(unittest.TestCase):
+    def flagged(self, rows, day=NEXT):
+        b = apply(rows)
+        answer = b.query("unit", "channel", day)
+        self.assertEqual(answer["status"], "ready")
+        confirmed = b.effective(("unit", "channel", answer["from"]))
+        return b.requires_verification("unit", "channel", day, confirmed)
+
+    def test_timing_and_polarity(self):
+        base = record("a", "East", DAY)
+        for expected, value, args in (
+                (True, "East", {"direction": "against"}),
+                (False, "West", {"direction": "against"}),
+                (True, None, {"kind": "stop"}),
+                (True, "West", {"kind": "event"}),
+                (False, "West", {"when": LATER}),
+                (False, "West", {"when": "unknown"}),
+                (False, "West", {"anchor": "posters"}),
+                (False, "East", {})):
+            with self.subTest(value=value, args=args):
+                self.assertEqual(self.flagged(base+receipt("b", value, **{"when": NEXT, **args})), expected)
+        short = receipt("b", "West", when=NEXT)
+        short[1]["data"]["claims"][0]["until"] = LATER
+        self.assertTrue(self.flagged(base+short))
+        self.assertFalse(self.flagged(base+short, LATER))
+        self.assertFalse(self.flagged(base+receipt("b", "West", kind="event", when=NEXT), LATER))
+        self.assertFalse(self.flagged(base+short+record("c", "East", LATER), LATER))
+
+    def test_calibration_review_and_checked_denial(self):
+        base = policy(threshold=.9)+record("a", "A", DAY)
+        self.assertFalse(self.flagged(base+receipt("b", "B", when=NEXT)))
+        self.assertTrue(self.flagged(base+receipt("b", "B", when=NEXT, checked=True)))
+        self.assertTrue(self.flagged(base+receipt("b", "A", direction="against", when=NEXT, checked=True)))
+        self.assertTrue(self.flagged(base+receipt("c", "Other", when=NEXT)))
+        denial = receipt("b", "A", direction="against", when=NEXT)
+        self.assertFalse(self.flagged(base+denial))
+        self.assertTrue(self.flagged(policy()+record("a", "A", DAY)+denial))
+        self.assertTrue(self.flagged(policy(threshold=None)+record("a", "A", DAY)+denial))
+        base = record("a", "East", DAY)+receipt("b", "West", when=NEXT)
+        self.assertFalse(self.flagged(base+[review(None, ["b"], when=NEXT)]))
+        self.assertTrue(self.flagged(base+[review(None, ["b"], when=NEXT)]
+                                     +receipt("c", "East", when=NEXT, direction="against")))
