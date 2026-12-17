@@ -142,6 +142,8 @@ def run(root, program, codex):
     def admin(**args):
         return json.loads(project_cmd("admin",data=args))
 
+    app_version=command([sys.executable,"-I",str(program),"--version"],env,project).decode().strip()
+    print("Testing installed memorystrata.pyz "+app_version,flush=True)
     project_cmd("init")
     target=project/".codex"/"config.toml"
     config=project_cmd("connect","--format","codex")
@@ -183,7 +185,7 @@ def run(root, program, codex):
         ensure(second.call("read",expect_denied=True,**opts)["status"]=="denied","paused workspace still in use")
     ensure(target.read_bytes()==config, "client config changed unexpectedly")
     return {"result":"passed","synthetic":True,"new_codex_processes":2,"model_turns":0,
-            "project_configuration":True,"cross_session_read_write":True,"pause_checked":True}
+            "app_version":app_version,"project_configuration":True,"cross_session_read_write":True,"pause_checked":True}
 
 
 if __name__=="__main__":

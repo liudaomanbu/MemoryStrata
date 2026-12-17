@@ -6,6 +6,16 @@ on:
       - '.github/workflows/codex-host.yml'
       - 'tools/accept_codex_host.py'
       - 'tools/host-ci/**'
+      - 'memorystrata/**'
+      - 'tools/build_zipapp.py'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/codex-host.yml'
+      - 'tools/accept_codex_host.py'
+      - 'tools/host-ci/**'
+      - 'memorystrata/**'
+      - 'tools/build_zipapp.py'
 
 permissions:
   contents: read
@@ -15,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15-intel]
+        os: [ubuntu-latest, macos-15-intel, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
@@ -26,5 +36,6 @@ jobs:
         with:
           python-version: '3.11'
       - run: npm ci --prefix tools/host-ci --ignore-scripts --no-audit --no-fund
-      - run: python -I tools/build_zipapp.py dist/memorystrata.pyz
-      - run: python -I tools/accept_codex_host.py --program dist/memorystrata.pyz --node-entry tools/host-ci/node_modules/@openai/codex/bin/codex.js
+      - run: python -I tools/build_zipapp.py --bundle dist/trial.zip
+      - run: python -I -c "from zipfile import ZipFile; ZipFile('dist/trial.zip').extractall('dist/installed')"
+      - run: python -I dist/installed/MemoryStrata/tools/accept_codex_host.py --program dist/installed/MemoryStrata/memorystrata.pyz --node-entry tools/host-ci/node_modules/@openai/codex/bin/codex.js
