@@ -97,6 +97,8 @@ class Workspace:
     def __init__(self, root):
         self.root = Path(root).resolve()
         self.lockfile = self.root / "broker.lock"
+        self.identity = parse((self.root/"identity").read_bytes())["vault"]
+        require(name(self.identity), "workspace identity")
         self.state = parse((self.root / "current.json").read_bytes())
         exact(self.state, "config policy paused floors")
         self.policy = self.state["policy"]
@@ -110,16 +112,19 @@ class Workspace:
                              destinations=self.config["destinations"])
 
     @classmethod
-    def create(cls, root, cfg):
+    def create(cls, root, cfg, *, restoring=False):
         validate_config(cfg)
         path = Path(root)
         path.mkdir(mode=0o700)
+        if restoring:
+            (path/"incomplete").write_bytes(b"1")
+        atomic(path/"identity", {"vault": token_hex(16)})
         for sub in ("work", "policies", "cache"):
             (path/sub).mkdir(mode=0o700)
         (path/"broker.lock").write_bytes(b"1")
         for level in cfg["levels"]:
             Journal.create(path/(level+".git"), level)
-        cls._publish(path, cfg, False, {k: 0 for k in cfg["levels"]})
+        cls._publish(path, cfg, restoring, {k: 0 for k in cfg["levels"]})
         return cls(path)
 
     @staticmethod
@@ -130,12 +135,16 @@ class Workspace:
 
     def active(self):
         try:
-            return not self.state["paused"] and parse((self.root/"current.json").read_bytes()) == self.state
+            return (not self.state["paused"] and not (self.root/"incomplete").exists()
+                    and not (self.root/"quarantined").exists()
+                    and parse((self.root/"current.json").read_bytes()) == self.state)
         except (Invalid, OSError):
             return False
 
     def change(self, *, cfg=None, paused=None):
         with locked(self.lockfile):
+            require(not (self.root/"incomplete").exists() and not (self.root/"quarantined").exists(),
+                    "incomplete or quarantined workspace")
             fresh = Workspace(self.root)
             require(fresh.policy == self.policy, "refresh policy before editing")
             cfg = self.config if cfg is None else cfg
