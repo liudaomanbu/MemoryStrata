@@ -46,3 +46,30 @@ python3 -m memorystrata project worker --home "$HOME/strata-test" --scope exampl
 仅向固定的 `127.0.0.1`、确认的端口及 `/v1/chat/completions` 发 JSON；不接受来自内容的 URL、重定向、命令、工具调用或凭据。响应受长度、结构、引用和版本检查。服务不可用、模型不同名、输出不合法等情况保留未结算原文，不存服务异常详情。自动化测试使用独立本机协议替身验证成功及抽检流程；没有测量任何真实模型的准确率。
 
 这种接入没有操作系统隔离保证。不要用于高敏资料。命令不会安装开机任务、不训练模型，也不承诺所有历史会话都会自动出现。其他受信任宿主可以调用 Python 的 `Worker(client, processor).step()` 接入自己的推理逻辑，须自行实施等价的授权、预算、输入和输出控制。
+
+## 拿独立标注核对漏提和漏条件（只读）
+
+在**隔离、低风险、只有一个 private 作用域**的试验库里，用同一处理器版本处理选定的原件。在人工补提、修改、纠偏前冻结试验库。让另一位审阅者先看原文、独立标注，不看处理器输出；不要用生成提议的模型给自己出答案。不知道应提什么，填 `null`；确认没有长期信息，填空数组。这两种情况不是一回事。
+
+把标注单独保存在本机、记忆库以外，不要提交到代码仓库。一个最小标注文件如下。用收件时记下的实际 receipt 和原文 UTF-8 字节的 64 位小写 SHA-256 替换占位符（换行也影响摘要）：
+
+~~~json
+{"format":"extraction-audit-v1","cases":[
+  {"receipt":"replace-with-receipt","sha256":"replace-with-digest","channel":"random","expect":[
+    {"anchor":"hall","when":"2030-06-01","kind":"state","direction":"for",
+     "values":["仅周二可借东厅，检修期间除外"],"qualifiers":["仅周二","检修期间除外"]}
+  ]}
+]}
+~~~
+
+便携包目录下运行（Windows 用 `py -3`）：
+
+~~~sh
+python3 -I tools/evaluate_extraction.py --program memorystrata.pyz --home "/path/to/trial" --scope example --labels "/path/to/reference.json"
+~~~
+
+- 报告按 `random`、`targeted`、`correction` 分开，不混算。分母看 `sampled`、`positive_receipts`、`negative_receipts`、`expected_slots`；`not_judged` 不是正确负例。只比较标注范围，不能据此推算整库准确率。
+- 同一原件、字段、日期、类型、正反方向和可选截止日组成一项。`values` 枚举审阅者实际认可的完整表述；终止为 `[null]`。值未逐字匹配算 `wrong_value`，**不等于**自动判定两个表述语义不同。未标注的同义表达须独立复核，不能看完结果再当作原本的留出标注。
+- 对应提议存在是 `matching_slots`；值匹配、且独立标注的每条条件均逐字存在于拟存值和引文中，才是 `complete_slots`。未标注的条件仍无法靠工具发现。遗漏项、额外提议及缺条件分别为 `missing_slots`、`extra_claims`、`missing_qualifier`；同一项可既值错又缺条件。每项至多匹配一次；同项多条提议取最完整的一条，其余算额外提议。无法拆为唯一项的歧义先由审阅者处理。
+- 已标注应有提议但尚未导入 / 尚待处理的原件，仍留在分母中；分别看 `not_received`、`received_but_pending`。负例须已结算、确实没有提议才是 `settled_empty_negatives`。身份或字节不符直接拒绝，不猜测对应原件。不要用臆造的收件编号代替真实导入记录。`not_received` 也可能是标注的编号填错。
+- 不调用模型、不输出原文、候选值、身份或文件路径，不更新账本、索引、参数或授权。统计的是该快照中的原始提议，不是最终裁决的正确率，也不能证明处理器身份、来源独立或操作系统隔离。要求每个原件摘要及可查来源链最多取一份；不同来源碰巧用相同文字也不在同一批重复计数。无法自动识别的同一事件由审阅者事先合组。对外分享前仍应审查小样本计数的敏感性。
