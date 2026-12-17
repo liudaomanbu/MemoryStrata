@@ -49,6 +49,20 @@ class QuestionTests(unittest.TestCase):
         self.assertEqual(self.keys("西厅", required=["classes"], lines=1), ["classes"])
         self.assertEqual(self.query("西厅", required=["venue"], budget=10), {"status": "budget_exceeded"})
 
+    def test_modal_words_alone_do_not_match_the_wrong_subject(self):
+        self.w.broker.stores["private"].commit(
+            key("a-pool", "泳池允许佩戴泳镜。Swimming allowed today.") +
+            key("z-hall", "会议厅安排茶歇。Coffee break in the auditorium."))
+        self.assertEqual(self.keys("会议厅是否允许茶歇？"), ["z-hall"])
+        self.assertEqual(self.keys("Is coffee allowed?", lines=1), ["z-hall"])
+        self.assertEqual(self.keys("Can I use the auditorium?"), ["z-hall"])
+        self.assertFalse(self.keys("Is parking allowed?"))
+        self.assertFalse(self.keys("是否允许滑板？"))
+        self.assertEqual(self.keys("允许"), ["a-pool"])
+        self.assertEqual(self.keys("是否允许？"), ["a-pool"])
+        self.assertEqual(self.keys("允许", mode="literal"), ["a-pool"])
+        self.assertEqual(self.keys("Are visitors allowed?", terms=["allowed"]), ["a-pool"])
+
     def test_restricted_and_unknown(self):
         self.w.broker.stores["sensitive"].commit(key("venue", "restricted hall"))
         self.assertFalse(self.keys("常用会场在哪里？", terms=["hall"]))

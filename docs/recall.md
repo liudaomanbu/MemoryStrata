@@ -59,6 +59,11 @@ take priority. Next come full substring matches, explicit term substrings
 and then shared pieces, preferring more distinct matches within a group.
 Pieces are adjacent Han pairs and ASCII alphanumeric runs of length three
 or more, excluding a short filler list, after NFKC and case folding.
+For overlap only, if the question also has topic words, matching only a
+generic modal term like “allowed” is insufficient. For example, swimming
+being allowed does not answer “Is coffee allowed?”. This is a short,
+explicit language heuristic, not a general parser. It never decides whether
+a permission is granted. Explicit terms and full literal hits still work.
 A question row's `match` is `literal`, `term`, `overlap`, or `required` for
 an unmatched dependency. This is a lexical hint, not a synonym guarantee or
 a confidence estimate. A miss is not evidence of absence. Retry with the

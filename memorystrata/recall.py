@@ -24,6 +24,12 @@ def fold(value):
 _CHUNKS = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\U00020000-\U0002fa1f]+|[a-z0-9]+")
 _FILLER = set("什么 哪个 哪些 如何 是否 怎么 哪里 时候 可以 the and for are was this that where when how what".split())
 
+_MODAL = set(("能否 允许 许可 需要 必须 应该 可能 支持 禁止 不许 不能 同意 可否 "
+              "can may might could would should allow allowed permitted must need required").split())
+# Strip Chinese question scaffolding *before* forming topic pairs: otherwise
+# a phrase like 是否允许 invents a cross-word 否允, mistaken for a subject.
+_HAN_SCAFFOLD = re.compile("|".join(sorted(t for t in _MODAL | _FILLER if not t.isascii())))
+
 
 def _pieces(text):
     for match in _CHUNKS.finditer(text):
@@ -42,6 +48,7 @@ def _question(words, query, terms):
     """Rank explicit text before overlap. Never examine raw or candidate text."""
     exact = query.strip()
     wanted = set(_pieces(exact))
+    topics = set(_pieces(_HAN_SCAFFOLD.sub(" ", exact))) - _MODAL
     aliases = {fold(t.strip()) for t in terms}
     scores = {}
     for key, value in words.items():
@@ -55,7 +62,7 @@ def _question(words, query, terms):
         if not wanted:
             continue
         overlap = wanted.intersection(_pieces(value))
-        if overlap:
+        if overlap and (not topics or not topics.isdisjoint(overlap)):
             scores[key] = (2, -len(overlap), "overlap")
     return scores
 
