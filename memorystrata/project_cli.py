@@ -21,6 +21,7 @@ def register(commands):
         ("serve", "scoped JSON Lines session on stdin/stdout"),
         ("mcp", "scoped MCP tools on stdin/stdout"),
         ("worker", "digest the private queue, structured-only unless a local endpoint is approved"),
+        ("intake", "owner-only preview and import of one selected original"),
         ("admin", "trusted owner only: one JSON action on stdin"),
         ("console", "trusted owner only: interactive review and workspace controls"),
         ("restore", "trusted owner only: restore to a new paused workspace"),
@@ -33,6 +34,14 @@ def register(commands):
             p.add_argument("--admitted", action="store_true", help="restricted environment independently verified")
             continue
         p.add_argument("--scope", default="project")
+        if verb == "intake":
+            p.add_argument("--file", type=Path, required=True)
+            p.add_argument("--id", required=True)
+            p.add_argument("--level")
+            p.add_argument("--context")
+            p.add_argument("--edition", default="v1")
+            p.add_argument("--inspection", type=Path)
+            p.add_argument("--approve")
         if verb == "worker":
             p.add_argument("--once", action="store_true")
             p.add_argument("--interval", type=int, default=10)
@@ -69,6 +78,11 @@ def run(args):
             return {"status": "initialized", "policy": w.policy,
                     "authority": "markdown-git", "scopes": sorted(w.config["scopes"])}
         w = Workspace(args.home)
+        if args.verb == "intake":
+            from .intake import intake
+            return intake(w, args.scope, path=args.file, external=args.id, level=args.level,
+                          edition=args.edition, inspection=args.inspection,
+                          context=args.context, approve=args.approve)
         if args.verb == "console":
             from .console import run_console
             return run_console(w, args.scope)

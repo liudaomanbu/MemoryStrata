@@ -48,6 +48,12 @@ def check_claim(c, raw):
     require(not raw["targets"] or c["anchor"] in raw["targets"], "outside receipt coverage")
     require(text(c["fragment"]) and c["fragment"] in raw["text"], "missing source span")
     when = c["when"]
+    if "rows" in raw.get("report", {}):
+        report = raw["report"]
+        row = report["rows"].get(c["anchor"])
+        require(row and row["fragment"] == c["fragment"] and c.get("value") == row["value"]
+                and when == report["sampled"] and c.get("direction", "for") == "for",
+                "claim did not match the inspected field")
     require(when == "unknown" or date_ok(when), "effective date required")
     kind = c.get("kind", "state")
     require(kind in ("state", "stop", "event", "pattern")
@@ -131,6 +137,9 @@ class Book:
         if "report" in raw:
             from .tasks import validate_report
             validate_report(raw["report"])
+            if "rows" in raw["report"]:
+                require(all(row["fragment"] in raw["text"].splitlines() for row in raw["report"]["rows"].values()),
+                        "field does not match a checked transcript line")
         if "attachment" in raw or "media" in raw:
             from .ledger import attachment
             require(raw.get("media") in ("application/pdf", "image/png", "image/jpeg")

@@ -9,11 +9,26 @@ TERMINAL = ("completed", "dropped")
 
 
 def validate_report(data):
-    exact(data, "subject batch category sampled units locator")
+    exact(data, "subject batch category sampled units locator", "pages checked_pages rows")
     require(all(name(data[k]) for k in ("subject", "batch", "category"))
             and date_ok(data["sampled"]) and text(data["locator"]) and type(data["units"]) is dict
             and data["units"] and all(name(k) and text(v) for k, v in data["units"].items()),
             "incomplete source metadata")
+    if {"pages", "checked_pages", "rows"} & data.keys():
+        total, pages, rows = data.get("pages"), data.get("checked_pages"), data.get("rows")
+        require(type(total) is int and 1 <= total <= 10000 and type(pages) is list and
+                all(type(i) is int and 1 <= i <= total for i in pages)
+                and len(set(pages)) == len(pages) and type(rows) is dict and rows.keys() == data["units"].keys(),
+                "incomplete or inconsistent page metadata")
+        for key, row in rows.items():
+            exact(row, "page location label value fragment checked")
+            require(type(row["page"]) is int and row["page"] in pages and row["checked"] is True
+                    and all(text(row[field]) and len(row[field].splitlines()) == 1
+                            for field in ("location", "label", "value", "fragment"))
+                    and row["fragment"] == " ".join([row["label"], row["value"], data["units"][key]]),
+                    "ambiguous or mismatched row")
+        require(len({(row["page"], row["location"]) for row in rows.values()}) == len(rows),
+                "more than one field at the same location")
 
 
 def update(book, uid, scope, data):
@@ -69,9 +84,17 @@ def missing(book, task, day):
             continue
         verified = False
         for sid in result["sources"]:
-            rec = book.raw[sid].get("report")
+            raw = book.raw[sid]
+            rec = raw.get("report")
             if not _matches(rec, task["match"]) or rec["units"].get(key) != wanted:
                 continue
+            if "attachment" in raw and "rows" not in rec:
+                continue
+            if "rows" in rec:
+                row = rec["rows"].get(key)
+                if (not row or len(rec["checked_pages"]) != rec["pages"] or
+                        row["value"] != result["value"] or rec["sampled"] != result["from"]):
+                    continue
             # Ambiguity never closes two waiting tasks from one report.
             candidates = [t for t in book.tasks.values() if t["scope"] == scope
                           and t["phase"] in ("awaiting_evidence", "completed")
