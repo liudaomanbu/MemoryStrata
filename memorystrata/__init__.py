@@ -1,2 +1,2 @@
 """Local evidence-based memory ledger and project broker."""
-__version__ = "0.3.0b3"
+__version__ = "0.3.0b4"
