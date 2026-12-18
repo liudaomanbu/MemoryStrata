@@ -30,6 +30,7 @@ _PENDING_REASONS = {
     "incomplete_target_coverage": "没覆盖所有已声明字段。请选 P 一并核对，勿关闭缺口。",
     "owner_field_required": "候选没对应到原文已有或事先核对的字段。请选 P，按原文选段并确认字段。",
     "context_or_review_needed": "需要补足条件或核对原件，不能当作没有长期信息。",
+    "no_supported_candidate": "这次没提取到候选，不是没有需要记忆的内容。看完原文后选 P 补提，或选 N 人工确认。",
     "processor_failed": "本轮处理未完成。可人工核对；若多条都这样，再检查已授权的本机处理器。",
 }
 

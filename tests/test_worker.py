@@ -231,6 +231,89 @@ class Digestion(unittest.TestCase):
                 server.shutdown()
                 thread.join(timeout=5)
 
+    def test_undated_empty_without_targets_needs_an_owner_to_close_the_receipt(self):
+        requests = []
+        magic = "已决定：2020-05-03 起通道改成绿色，夜间仍走原通道。"
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                request = parse(self.rfile.read(int(self.headers["Content-Length"])))
+                self.server.requests.append(request)
+                answer = {"outcome": "ok", "claims": []}
+                raw = stable({"model": "fixture", "choices": [{"finish_reason": "stop", "message": {
+                    "role": "assistant", "content": json.dumps(answer)}}]})
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        earlier = self.send("earlier", "remember 2020-05-02 channel: blue")
+        self.assertEqual(Worker(self.c).step(), {"ok": 1})
+        known = next(iter(self.book().claims.values()))
+        info = operate(self.w, "unit", {"action": "review", "anchor": "channel", "when": known["when"]})
+        operate(self.w, "unit", {"action": "decide", "anchor": "channel", "when": known["when"],
+                 "ticket": info["ticket"], "choose": known["id"], "reason": "verified fictional input"})
+        self.assertEqual(self.book().query("unit", "channel", "2020-05-03")["value"], "blue")
+        negative = self.send("negative", "有人问：大家下午几点来开会？")
+        missed = self.send("missed", magic)
+        self.assertEqual(self.book().query("unit", "channel", "2020-05-03")["status"], "pending")
+
+        with HTTPServer(("127.0.0.1", 0), Handler) as server:
+            server.requests = requests
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                port = str(server.server_port)
+                answers = iter(["9", "fixture", port, "YES", ""])
+                Console(self.w, "unit", ask=lambda _: next(answers), say=lambda _: None).loop()
+                cmd = [sys.executable, "-B", "-m", "memorystrata", "project", "worker", "--once",
+                       "--review-undated", "--home", self.w.root, "--scope", "unit",
+                       "--local-port", port, "--profile", "digest", "--timeout", "5"]
+                for attempt in range(2):
+                    reply = subprocess.run(cmd, capture_output=True, timeout=45)
+                    self.assertEqual(reply.returncode, 0, reply.stderr)
+                    self.assertEqual(json.loads(reply.stdout)["results"], {"degraded": 2})
+                    self.assertNotIn(magic.encode(), reply.stdout)
+                    b = self.book()
+                    self.assertEqual(set(b.queue), {negative, missed})
+                    self.assertEqual(set(b.claims), {known["id"]})
+                    for rid in (negative, missed):
+                        self.assertEqual(b.queue[rid]["reason"], "no_supported_candidate")
+                        self.assertIn("不是没有需要记忆的内容", pending_reason(b.queue[rid]))
+                    self.assertEqual(b.query("unit", "channel", "2020-05-03")["status"], "pending")
+                    if attempt == 0:
+                        first_generation = b.version
+                    else:
+                        self.assertEqual(b.version, first_generation)
+                self.assertEqual(len(requests), 4)
+                self.assertTrue(all(r["response_format"]["json_schema"]["name"] == "standing_decisions"
+                                    for r in requests))
+
+                reopened = Workspace(self.w.root)
+                answers = iter(["N", ""])
+                Console(reopened, "unit", ask=lambda _: next(answers), say=lambda _: None).intake(negative)
+                self.assertEqual(self.book().version, first_generation)
+
+                answers = iter(["N", "YES"])
+                Console(reopened, "unit", ask=lambda _: next(answers), say=lambda _: None).intake(negative)
+                self.assertEqual(set(self.book().queue), {missed})
+                self.assertEqual(self.book().query("unit", "channel", "2020-05-03")["status"], "pending")
+
+                answers = iter(["P", "channel", "", "1", "2020-05-03", "YES"])
+                Console(reopened, "unit", ask=lambda _: next(answers), say=lambda _: None).intake(missed)
+                final = self.book()
+                self.assertFalse(final.queue)
+                later = next(c for c in final.claims.values() if c["receipt"] == missed)
+                self.assertEqual(later["value"], magic)
+                self.assertEqual(final.claims[known["id"]]["receipt"], earlier)
+                self.assertEqual(final.effective(("unit", "channel", later["when"]))["status"], "candidate")
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+
     def test_loopback_does_not_guess_the_date_of_a_standing_decision(self):
         replies = iter([
             {},
