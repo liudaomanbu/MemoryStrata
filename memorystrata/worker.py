@@ -146,6 +146,10 @@ def _same_decision_passage(spans, original, pos):
     return quote
 
 
+class _OwnerFieldNeeded(Invalid):
+    """A local suggestion cannot ground its proposed field in the original."""
+
+
 def _standing_assessment(result, spans, targets, *, original=None):
     exact(result, "outcome claims")
     require(result["outcome"] in ("ok", "degraded") and type(result["claims"]) is list
@@ -160,9 +164,10 @@ def _standing_assessment(result, spans, targets, *, original=None):
         if targets:
             require(name(anchor) and anchor in targets, "standing decision outside selected field")
         else:
-            require(name(anchor) and "." in anchor and bool(re.search(
-                    r"(?<![a-z0-9._-])"+re.escape(anchor)+r"(?![a-z0-9._-])", quote)),
-                    "ungrounded standing decision")
+            require(name(anchor), "ungrounded standing decision")
+            if "." not in anchor or not re.search(
+                    r"(?<![a-z0-9._-])"+re.escape(anchor)+r"(?![a-z0-9._-])", quote):
+                raise _OwnerFieldNeeded("ungrounded standing decision")
         require(when == "unknown" or (date_ok(when) and when in quote), "date is not in selected passage")
         if original is not None and len(targets) == 1:
             quote = _same_decision_passage(spans, original, pos)
@@ -348,6 +353,11 @@ class Worker:
             if data["outcome"] == "ok" and not covers_targets(b.raw[rid], data["claims"]):
                 data = {"outcome": "degraded", "claims": [], "reason": "incomplete_target_coverage",
                         "retry": "review all declared targets or obtain owner assessment"}
+        except _OwnerFieldNeeded:
+            # Note only a fixed review action; never store the guessed field,
+            # the model output, or an unsupported scope change.
+            data = {"outcome": "degraded", "claims": [], "reason": "owner_field_required",
+                    "retry": "review the original and identify its affected fields"}
         except Exception:
             # Do not persist exceptions or untrusted model output on failure.
             data = {"outcome": "degraded", "claims": [], "reason": "processor_failed",
