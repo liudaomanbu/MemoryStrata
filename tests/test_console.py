@@ -107,6 +107,17 @@ class OperatorConsole(unittest.TestCase):
         self.client.call({**suggest("other-field", "enter on the west side"), "anchor": "other"})
         self.assertNotIn("prior_decision", operate(reopened, "unit", {**same, "anchor": "other"}))
 
+    def test_undated_candidate_has_a_separate_dating_confirmation(self):
+        self.client.call({**suggest("undated", "West"), "day": "unknown"})
+        before = operate(self.w, "unit", {"action": "status"})["version"]
+        self.enter("1", "1", "D", "1", DAY, "", "")
+        self.assertEqual(operate(self.w, "unit", {"action": "status"})["version"], before)
+        output = self.enter("1", "1", "D", "1", DAY, "Checked the approved schedule", "YES", "")
+        self.assertIn("已保留原引用", output)
+        self.assertEqual(self.client.call(ask())["status"], "absent")
+        self.assertIn("已记录裁决", self.enter("1", "1", "1", "checked separately", "YES", ""))
+        self.assertEqual(self.client.call(ask())["value"], "West")
+
     def test_owner_backup(self):
         self.enter("7", str(self.root/"kit"), "YES", str(self.root/"daily"), "YES", "")
         self.assertTrue((self.root/"daily"/"manifest").is_file())
