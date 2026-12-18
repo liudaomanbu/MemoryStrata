@@ -24,16 +24,60 @@ def client():
         print("unavailable", flush=True)
         return
     os.close(fd)
-    try:
-        with open(path, "rb"):
-            raise RuntimeError("unexpected raw access")
-    except PermissionError:
-        print("raw denied", flush=True)
-    print("query", flush=True)
-    result = json.loads(sys.stdin.readline())
-    if result != {"status": "permission_required", "required_level": "sensitive"}:
-        raise RuntimeError("unexpected broker response")
+    def raw_denied():
+        try:
+            with open(path, "rb"):
+                raise RuntimeError("unexpected raw access")
+        except PermissionError:
+            pass
+
+    for phase in ("initial", "granted", "revoked"):
+        raw_denied()
+        print(phase, flush=True)
+        result = json.loads(sys.stdin.readline())
+        if phase == "initial":
+            assert_exact(result, {"status": "permission_required", "required_level": "sensitive"})
+        elif phase == "granted":
+            assert_exact(result, {"status": "ready", "value": "confirmed protected fixture"})
+        else:
+            assert_exact(result, {"status": "denied"})
+    raw_denied()
     print("passed", flush=True)
+
+
+def assert_exact(got, expected):
+    if got != expected:
+        raise RuntimeError("unexpected broker response")
+
+
+def checked_fact(journal, key, day, value):
+    fragment = f"From {day}: {value}."
+    inputs = (
+        ("receive", "capture", {"origin": "fixture", "edition": "v1", "text": fragment, "targets": ["key"]}),
+        ("process", "assess", {"receipt": f"{key}-receive", "outcome": "ok", "claims": [
+            {"id": key, "anchor": "key", "when": day, "grade": "reported", "value": value, "fragment": fragment}]}),
+        ("decide", "review", {"actor": "owner", "anchor": "key", "when": day, "reviewed": [key],
+                              "choose": key, "reason": "synthetic owner check"}),
+    )
+    journal.commit([{"id": f"{key}-{ident}", "op": op, "scope": "demo", "at": "2030-01-03T00:00:00Z",
+                     "data": data} for ident, op, data in inputs])
+
+
+def authorized_steps(gate, session):
+    """Authorization commands belong to the trusted parent, never the child."""
+    query = (session, "demo", "key", "2030-01-03")
+    yield "initial", gate.read(*query)
+    gate.authorize(session, "demo", "sensitive", allow=True)
+    selected = gate.read(*query)
+    pin = selected.get("pin")
+    if not pin or gate.recheck(session, pin, "2030-01-03") != {"status": "ready"} \
+            or session.taint != "sensitive":
+        raise RuntimeError("granted fact lacked a current scoped proof")
+    yield "granted", {k: selected[k] for k in ("status", "value")}
+    gate.authorize(session, "demo", "sensitive", allow=False)
+    if gate.recheck(session, pin, "2030-01-03") != {"status": "denied"} or session.taint != "sensitive":
+        raise RuntimeError("revoked proof reused or delivered taint cleared prematurely")
+    yield "revoked", gate.read(*query)
 
 
 def run():
@@ -45,13 +89,12 @@ def run():
     from memorystrata.journal import Journal
     with TemporaryDirectory() as tmp:
         paths = {k: Path(tmp) / (k+".git") for k in ("private", "sensitive")}
-        Journal.create(paths["private"])
-        restricted = Journal.create(paths["sensitive"], "sensitive")
-        restricted.commit([{"id": "notice", "at": "2030-01-01T00:00:00Z", "op": "capture",
-                            "scope": "demo", "data": {"text": "synthetic canary only",
-                            "targets": ["key"], "origin": "local", "edition": "v1"}}])
-        gate = Broker(paths, {"demo": "private"}, policy="one", admitted=False)
-        session = gate.issue(Profile("tester", "client", "test", ("demo",)))
+        checked_fact(Journal.create(paths["private"]), "old", "2030-01-01", "previous fixture")
+        checked_fact(Journal.create(paths["sensitive"], "sensitive"), "current", "2030-01-02",
+                     "confirmed protected fixture")
+        gate = Broker(paths, {"demo": "private"}, policy="one", admitted=True)
+        session = gate.issue(Profile("tester", "client", "test", ("demo",), clearance="sensitive",
+                                     model_limit="sensitive", environment_limit="sensitive"))
         marker = paths["sensitive"] / "HEAD"
         if not marker.read_bytes():
             raise RuntimeError("missing synthetic control")
@@ -61,10 +104,14 @@ def run():
             response = child.stdout.readline().strip()
             if response == "unavailable":
                 return response
-            if response != "raw denied" or child.stdout.readline().strip() != "query":
-                raise RuntimeError("direct-access check failed")
-            data = gate.read(session, "demo", "key", "2030-01-01")
-            print(json.dumps(data), file=child.stdin, flush=True)
+            steps = authorized_steps(gate, session)
+            for expected in ("initial", "granted", "revoked"):
+                phase, data = next(steps)
+                if response != expected or phase != expected:
+                    raise RuntimeError("direct-access check failed")
+                print(json.dumps(data), file=child.stdin, flush=True)
+                if expected != "revoked":
+                    response = child.stdout.readline().strip()
             if child.stdout.readline().strip() != "passed" or child.wait(timeout=10):
                 raise RuntimeError("broker test failed")
         return "passed"
