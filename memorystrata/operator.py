@@ -1,10 +1,11 @@
 """Trusted administrative entry point, separate from all session tools."""
 from __future__ import annotations
 
+from . import git_bridge
 from .book import challenges, exact, name, text
 from .ledger import effective_time, exact_effective
-from .journal import same_submission, stable
-from .recall import Lexicon, Navigator, historical_urgent, review_queue
+from .journal import read_snapshot, same_submission, stable
+from .recall import Lexicon, Navigator, historical_urgent, review_queue, urgent_update
 from .recovery import Kit
 from .security import protected, utc
 from .tasks import status
@@ -80,6 +81,36 @@ def _date_candidate(w, book, level, scope, data):
     return {**result, "status": "dated_candidate"}
 
 
+def _review_update(w, store, level, scope, data):
+    exact(data, "anchor when", "since")
+    anchor, when = data["anchor"], data["when"]
+    require(name(anchor) and (when == "unknown" or effective_time(when)),
+            "urgent update requires one key and effective boundary")
+    oid, snapshot = git_bridge.pinned_snapshot(store.path)
+    _, head, current = read_snapshot(snapshot)
+
+    def cursor(version):
+        prefix = snapshot["history"][version-1]["receipt"] if version else None
+        return {"version": version, "digest": sha(stable([
+            "urgent-update-v1", w.identity, w.policy, level, scope, anchor, when,
+            version, prefix]))}
+
+    before = None
+    if "since" in data:
+        old = data["since"]
+        exact(old, "version digest")
+        version = old["version"]
+        require(type(version) is int and 0 <= version <= head.version and old == cursor(version),
+                "review cursor does not match this publication history or policy")
+        before = current if version == head.version else read_snapshot(snapshot, version=version)[2]
+    result = urgent_update(before, current, scope, anchor, when)
+    latest = cursor(head.version)
+    require(git_bridge.still_published(store.path, oid) and w.active(),
+            "refresh the workspace after a publication or policy change")
+    return {"status": "urgent_update", "anchor": anchor, "when": when,
+            **result, "cursor": latest}
+
+
 def operate(w: Workspace, scope, request):
     """Operator only. Never pass an arbitrary client payload to this function."""
     require(type(request) is dict and name(request.get("action")), "administrative action required")
@@ -110,6 +141,8 @@ def operate(w: Workspace, scope, request):
     level = data.pop("level", w.config["scopes"][scope])
     require(level in w.paths, "unknown partition")
     store = w.broker.stores[level]
+    if op == "review-update":
+        return _review_update(w, store, level, scope, data)
     if op == "review-history":
         exact(data, "anchor when version")
         require(name(data["anchor"]) and effective_time(data["when"])
