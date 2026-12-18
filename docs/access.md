@@ -66,3 +66,14 @@ can demand a higher level but cannot recognize all confidential meanings.
 No level permits admission of secrets. Treat raw Git history, temporary
 files and the policy bundle as protected by their actual operating-system
 boundary. A per-user ACL may not exclude a process running as that user.
+
+## 复现实测：冷进程与同会话读取
+
+只使用工具自行生成的虚构原件。先用小样例确认命令，再在有足够资源的测试机上显式选择 1,000 或 10,000 份。大样例可能花数分钟，且接近现有 Git 归档限制；不要换成真实目录，也不要因拒绝而扩大应用上限。
+
+```sh
+python3 -I tools/measure_project.py --program memorystrata.pyz \
+  --originals 103 --samples 3 --cold-samples 3
+```
+
+独立进程测量包含 Python 启动、Git 读取与校验，不表示系统文件缓存已清空。同会话读、首次批量导入和补扫分别报告。另记录 Git 归档字节数，以及系统支持时测试 Python 进程的峰值 KiB（不含每个 Git 子进程）。少量样本的 P95 只是描述，不是生产 SLA。比较版本时，用同一主机和同一原件数重复运行，检查补扫后无漏收、无重复效果，且历史结论仍可验证。

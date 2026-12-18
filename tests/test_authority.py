@@ -13,8 +13,8 @@ import unittest
 from unittest.mock import patch
 
 from memorystrata import authority, demo, git_bridge, storage
-from memorystrata.ledger import Invalid, Reuse, Stale, package
-from memorystrata.wire import encode, sha
+from memorystrata.ledger import Invalid, Reuse, Stale, package, unpackage
+from memorystrata.wire import canonical, digest, encode, sha
 
 
 @unittest.skipUnless(which("git"), "Git required for default authority")
@@ -69,6 +69,17 @@ class Authority(unittest.TestCase):
             authority.migrate(self.db, self.git)
         with self.assertRaises(Invalid):
             authority.load(self.db)
+
+    def test_envelope_reuses_identical_bytes_only_after_full_replay(self):
+        snapshot = storage.from_operations(self.ops[:8])
+        checked = canonical(snapshot, "snapshot")
+        expected = encode({"snapshot": checked, "sha256": digest(checked)})
+        self.assertEqual(package(snapshot), expected)
+        self.assertEqual(encode(unpackage(expected)), encode(checked))
+        damaged = deepcopy(snapshot)
+        damaged["history"][-1]["receipt"]["payload_sha256"] = "0" * 64
+        with self.assertRaisesRegex(Invalid, "changed operation receipt"):
+            package(damaged)
 
     def test_writers_compete_at_ref(self):
         original = git_bridge._publish_git

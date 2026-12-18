@@ -366,7 +366,11 @@ def _checked_package(s):
     """Stamp one canonical snapshot after independently replaying every portable receipt."""
     s = canonical(s, "snapshot")
     replay(s)
-    return s, encode({"snapshot": s, "sha256": digest(s)})
+    # Preserve the exact bytes that were hashed. Rewalking the full snapshot
+    # to place it in this fixed two-field envelope added no second validation.
+    raw = encode(s)
+    fingerprint = sha(raw).encode("ascii")
+    return s, b'{"snapshot":' + raw + b',"sha256":"' + fingerprint + b'"}'
 
 
 def package(s):

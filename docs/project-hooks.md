@@ -17,10 +17,10 @@
    python3 -I memorystrata.pyz project connect --home "$HOME/strata-test" --scope example --format hooks --root "/absolute/path/to/trial-project"
    ```
 
-2. 检查打印的命令和路径。只在当前项目本地，按 [Codex 官方 Hooks 文档](https://developers.openai.com/codex/hooks) 合并到 `.codex/hooks.json`。勿覆盖已有钩子、不要重复注册、不要提交本机配置、不要用全局配置。若只需启动提醒，**仅保留 SessionStart**，不配 UserPromptSubmit。宿主未支持、拒绝本地命令或路径不适配时使用普通 MCP，不要为试验放宽可信范围。
+2. 检查打印的命令和路径。只在当前项目本地，按 [Codex 官方 Hooks 文档](https://developers.openai.com/codex/hooks) 合并到 `.codex/hooks.json`。 Codex 发现配置不等于会运行。使用相应客户端的钩子审核界面（CLI 中是 `/hooks`），只审核并信任你核对过的那两条项目命令；修改定义后重新审核。不要关闭整个信任检查。勿覆盖已有钩子、不要重复注册、不要提交本机配置、不要用全局配置。若只需启动提醒，**仅保留 SessionStart**，不配 UserPromptSubmit。宿主未支持、拒绝本地命令或路径不适配时使用普通 MCP，不要为试验放宽可信范围。
 3. 从项目根发起新会话，确认运行记录中出现启动事件、随后实际发生 `memory_start` 调用。主动压缩或恢复后，再查一次。不要仅凭模型口头保证判断工具是否生效。
 4. 若启用了收件，用无敏感内容的独立测试库，先发一条普通提示，再只发一条 `记忆：remember 2020-04-01 packaging: local`。核查控制台 4 的原件或控制台 1 的候选，只应出现选中的材料。重发不等于技术重试：新轮次是新收件，同一次事件重复投递才复用回执。一次收件不会自行赋予可信度。
 5. 已由钩子收件时，使用获准客户端的 `memory_pending`、`memory_assess` 处理**同一回执**，或者由操作员核实。不要再次 `memory_capture` 或 `memory_suggest`。也可用[单行处理器](worker.md)，与客户端二选一。确认后另开会话，实际调用 `memory_read` 和 `memory_check`。失败或没有工具时按待核处理。
 6. 停用：在控制台选 8，确认暂停。移除仅本次添加的钩子和服务配置，停止手动启动的 worker，重开会话核查。保留独立账本及最新备份，不要删除历史来撤销一条判断。
 
-仓库用合成事件在真实子进程中检验生成的命令和回执，不把这项测试当成所有宿主版本都已实测的保证。
+仓库用合成事件在真实子进程中检验生成命令和回执，也让支持该路径的实际 Codex 宿主发现两条尚未信任的项目钩子。后者不批准或执行钩子、不调用模型，与真实宿主在会话中实际触发或模型主动选工具的试验分开。

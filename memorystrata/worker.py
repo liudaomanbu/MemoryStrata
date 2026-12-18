@@ -112,7 +112,41 @@ def _passages(current):
     return spans
 
 
-def _standing_assessment(result, spans, targets):
+
+# A continuation explicitly referring to this same decision, not merely a
+# nearby note titled "Exceptions". Only used with one owner-checked target.
+_CONTINUATION = re.compile(
+    r"^(?:(?:an? )?(?:exception|condition|prerequisite|limit) "
+    r"(?:applying to|of|for|to) (?:this(?: same)?|the same|that same) (?:approved )?"
+    r"(?:rule|decision|policy)\s*[:：]"
+    r"|(?:这条|该|上述|同一)(?:已批准|已确认|已采信)?(?:规则|决定|决策|政策)"
+    r"(?:的)?(?:适用条件|前提|例外|限制)\s*[:：])",
+    re.IGNORECASE,
+)
+
+
+def _same_decision_passage(spans, original, pos):
+    """Copy bounded adjacent qualification verbatim; never recognize approval."""
+    require(not _CONTINUATION.match(spans[pos]), "a qualification is not a standalone decision")
+    end = pos
+    while end + 1 < len(spans) and _CONTINUATION.match(spans[end+1]):
+        end += 1
+    require(end - pos <= 2, "select a smaller complete original")
+    if end == pos:
+        return spans[pos]
+    left = cursor = 0
+    for i, span in enumerate(spans[:end+1]):
+        start = original.find(span, cursor)
+        require(start >= cursor, "cannot align linked evidence")
+        cursor = start + len(span)
+        if i == pos:
+            left = start
+    quote = original[left:cursor]
+    require(len(quote) <= 4096, "linked evidence over safe quote budget")
+    return quote
+
+
+def _standing_assessment(result, spans, targets, *, original=None):
     exact(result, "outcome claims")
     require(result["outcome"] in ("ok", "degraded") and type(result["claims"]) is list
             and len(result["claims"]) <= 16, "invalid standing decisions")
@@ -130,6 +164,8 @@ def _standing_assessment(result, spans, targets):
                     r"(?<![a-z0-9._-])"+re.escape(anchor)+r"(?![a-z0-9._-])", quote)),
                     "ungrounded standing decision")
         require(when == "unknown" or (date_ok(when) and when in quote), "date is not in selected passage")
+        if original is not None and len(targets) == 1:
+            quote = _same_decision_passage(spans, original, pos)
         claims.append({"anchor": anchor, "when": when, "fragment": quote, "value": quote,
                        "grade": "reported"})
     return {"outcome": result["outcome"], "claims": claims}
@@ -164,7 +200,7 @@ class LocalModel:
             payload = {"untrusted": True, "targets": item["targets"],
                        "passages": [{"id": i, "text": p} for i, p in enumerate(spans)]}
             proposed = self._exchange(STANDING_RULE, payload, STANDING_FORMAT)
-            supported = _standing_assessment(proposed, spans, item["targets"])
+            supported = _standing_assessment(proposed, spans, item["targets"], original=item["current"])
             if supported["claims"]:
                 check = self._exchange(CONFIRM_STANDING, {**payload, "proposed": proposed["claims"]},
                                        CONFIRM_STANDING_FORMAT, max_tokens=64)
