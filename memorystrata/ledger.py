@@ -332,10 +332,15 @@ def replay(s, *, version=None, known_at=None):
     return p
 
 
-def package(s):
+def _checked_package(s):
+    """Stamp one canonical snapshot after independently replaying every portable receipt."""
     s = canonical(s, "snapshot")
     replay(s)
-    return encode({"snapshot": s, "sha256": digest(s)})
+    return s, encode({"snapshot": s, "sha256": digest(s)})
+
+
+def package(s):
+    return _checked_package(s)[1]
 
 
 def unpackage(data):
