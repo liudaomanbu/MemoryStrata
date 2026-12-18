@@ -13,7 +13,7 @@ from pathlib import Path
 
 from . import authority, git_bridge
 from .book import Book, POLICY, exact, name
-from .ledger import Ledger, attachment, empty, instant, package, unpackage
+from .ledger import Ledger, attachment, empty, instant, package
 from .security import protected, rank, screen
 from .wire import Invalid, Reuse, Stale, canonical, decode, digest, encode, require, sha
 
@@ -150,10 +150,19 @@ def attestation(book, event, level, *, original=None):
 
 
 def _append(snapshot, head, book, event, *, publish=False):
+    inspected = event
     if event.get("op") == "review" and isinstance(event.get("data"), dict) and "attestation" in event["data"]:
-        require(stable(event["data"]["attestation"]) == stable(attestation(book, event, head.level)),
+        expected = attestation(book, event, head.level)
+        require(stable(event["data"]["attestation"]) == stable(expected),
                 "review receipt does not match the reviewed version")
-    require(rank(screen(event)) <= rank(head.level), "requires a higher partition")
+        if "basis" in expected:
+            # Only the recomputed scope-prefix digest is protocol material.
+            # Coincidental digit runs in it do not describe a person. The
+            # authenticated event bytes, all source/reason text and every
+            # other field still retain their original validation.
+            inspected = {**event, "data": {**event["data"], "attestation": {
+                k: v for k, v in expected.items() if k != "basis"}}}
+    require(rank(screen(inspected)) <= rank(head.level), "requires a higher partition")
     if event.get("op") == "capture" and isinstance(event.get("data"), dict) and "attachment" in event["data"]:
         require(protected(head.level) and event["data"].get("authority") is True,
                 "opaque media requires operator inspection in a restricted partition")
@@ -225,6 +234,12 @@ def validate_lineage(book, event):
                             "use a new group for a different axis, version, condition or grade")
 
 
+def recovery_packet(level, events):
+    """Serialize already verified owner-side inputs in the original format."""
+    obj = {"protocol": POLICY, "level": level, "events": list(events)}
+    return stable({"journal": obj, "sha256": sha(stable(obj))})
+
+
 class Journal:
     """Owner-only interface. Broker sessions must use narrower operations."""
 
@@ -237,12 +252,13 @@ class Journal:
         return cls(path)
 
     def read(self, *, version=None, known_at=None):
-        return read_snapshot(unpackage(authority.export(self.path)), version=version, known_at=known_at)[2]
+        _, snapshot = git_bridge.pinned_snapshot(self.path)
+        return read_snapshot(snapshot, version=version, known_at=known_at)[2]
 
     def commit(self, events, *, expected=None):
         require(type(events) is list and events, "batch required")
-        oid, payload = git_bridge.pinned_git(self.path)
-        snapshot, head, book = read_snapshot(unpackage(payload))
+        oid, raw_snapshot = git_bridge.pinned_snapshot(self.path)
+        snapshot, head, book = read_snapshot(raw_snapshot)
         old = head.version
         replies = []
         for event in events:
@@ -271,12 +287,12 @@ class Journal:
             return replies
         require(book.cards == book.rerun(), "affected-key mismatch")
         try:
-            git_bridge._publish_git(self.path, snapshot, oid)
+            git_bridge._publish_git(self.path, snapshot, oid, after=old)
         except Invalid:
-            current, now = git_bridge.pinned_git(self.path)
+            current, verified = git_bridge.pinned_snapshot(self.path)
             if current == oid:
                 raise
-            _, new, winner = read_snapshot(unpackage(now))
+            _, new, winner = read_snapshot(verified)
             for item in events:
                 if item["id"] not in winner.events:
                     raise Stale("published project base changed") from None
@@ -288,8 +304,7 @@ class Journal:
     def _recover_empty(self, events, *, filtered=False):
         """Import validated original events only into a new quarantined workspace."""
         require((self.path.parent/"incomplete").is_file(), "recovery target already enabled")
-        oid, payload = git_bridge.pinned_git(self.path)
-        base = unpackage(payload)
+        oid, base = git_bridge.pinned_snapshot(self.path)
         require(not base.get("history"), "recovery target must be empty")
         if not events:
             return
@@ -307,9 +322,9 @@ class Journal:
 
     def inputs(self):
         """A control-plane recovery package, not a recall/search response."""
-        _, head, book = read_snapshot(unpackage(authority.export(self.path)))
-        obj = {"protocol": POLICY, "level": head.level, "events": list(book.events.values())}
-        return stable({"journal": obj, "sha256": sha(stable(obj))})
+        _, snapshot = git_bridge.pinned_snapshot(self.path)
+        _, head, book = read_snapshot(snapshot)
+        return recovery_packet(head.level, book.events.values())
 
     @classmethod
     def rebuild(cls, path, payload):

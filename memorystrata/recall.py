@@ -289,6 +289,25 @@ def _urgency(c):
     return c["status"] in ("disputed", "pending")
 
 
+def _review_item(book, key, card):
+    evidence = sorted(book.by_key[key], key=lambda x: x["id"])
+    return {"anchor": key[1], "when": key[2], "status": card["status"], "version": book.version,
+            "reviewed": [x["id"] for x in evidence], "causes": card["causes"],
+            "evidence": [{"id": x["id"], "source": x["receipt"], "fragment": x["fragment"],
+                          "value": x.get("value"), "direction": x["direction"]}
+                         for x in evidence if x["id"] in card["active"]]}
+
+
+def historical_urgent(book, scope, anchor, when):
+    """Replay one owner's historical diagnostic, never a current review ticket."""
+    key = (scope, anchor, when)
+    if key in book.cards and book.needs_review(key):
+        card = book.effective(key)
+        if _urgency(card):
+            return _review_item(book, key, card)
+    return None
+
+
 def review_queue(book, scope, *, quota=0, focus=None, ranking=None, alternate=None, ignored=0):
     """Owner-only. Never pass a review queue to the ordinary search client.
 
@@ -303,11 +322,7 @@ def review_queue(book, scope, *, quota=0, focus=None, ranking=None, alternate=No
         c = book.effective(key)
         if key[0] != scope or not book.needs_review(key):
             continue
-        item = {"anchor": key[1], "when": key[2], "status": c["status"], "version": book.version,
-                "reviewed": sorted(x["id"] for x in book.by_key[key]), "causes": c["causes"],
-                "evidence": [{"id": x["id"], "source": x["receipt"], "fragment": x["fragment"],
-                              "value": x.get("value"), "direction": x["direction"]}
-                             for x in sorted(book.by_key[key], key=lambda x: x["id"]) if x["id"] in c["active"]]}
+        item = _review_item(book, key, c)
         item["ticket"] = sha(stable(list(key)))[:32]
         if _urgency(c):
             urgent.append(item)

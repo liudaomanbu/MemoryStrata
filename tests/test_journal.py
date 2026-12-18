@@ -5,11 +5,13 @@ from pathlib import Path
 from shutil import which
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
-from memorystrata import authority, storage
+from memorystrata import authority, git_bridge, storage
 from memorystrata.book import Book
-from memorystrata.journal import Journal, read_snapshot
-from memorystrata.wire import Invalid, Reuse, Stale
+from memorystrata.journal import Journal, _append, attestation, read_snapshot, reconstruct
+from memorystrata.security import screen
+from memorystrata.wire import Invalid, Reuse, Stale, digest
 
 DAY = "2032-01-01"
 
@@ -172,6 +174,35 @@ class Transitions(unittest.TestCase):
         self.assertEqual(answer(apply(receipt("a", "A", when="unknown")))["status"], "absent")
 
 
+class VerifiedReviewPrefix(unittest.TestCase):
+    def test_a_recomputed_scope_prefix_is_not_treated_as_source_text(self):
+        # This synthetic scope sequence produced a coincidental numeric shape
+        # match in a generated digest. No source content is a personal ID.
+        ids = [f"{kind}{n}" for n in range(1, 3259)
+               for kind in ("raw-evidence-", "read-evidence-", "human-")]
+        ids += ["raw-evidence-3259", "read-evidence-3259"]
+        collision = digest(ids)
+        self.assertEqual(screen(collision), "sensitive")
+        snapshot, head, book = reconstruct("private", receipt("synthetic", "allowed for trials"))
+        decision = review("synthetic", ["synthetic"])
+        with patch.object(book, "review_basis", return_value=collision):
+            decision["data"]["attestation"] = attestation(book, decision, "private")
+            bad = deepcopy(decision)
+            bad["data"]["attestation"]["basis"] = "f" * 64
+            with self.assertRaisesRegex(Invalid, "does not match"):
+                _append(snapshot, head, book, bad, publish=True)
+            unsafe = deepcopy(decision)
+            unsafe["data"]["reason"] = collision
+            unsafe["data"]["attestation"] = attestation(book, unsafe, "private")
+            with self.assertRaisesRegex(Invalid, "higher partition"):
+                _append(snapshot, head, book, unsafe, publish=True)
+            self.assertEqual(book.version, 2)
+            ack = _append(snapshot, head, book, decision, publish=True)
+        self.assertEqual(ack["version"], 3)
+        self.assertEqual(book.events[decision["id"]]["data"]["attestation"]["basis"], collision)
+        self.assertEqual(book.query("unit","channel",DAY)["value"], "allowed for trials")
+
+
 @unittest.skipUnless(which("git"), "Git required")
 class PersistentJournal(unittest.TestCase):
     def setUp(self):
@@ -206,6 +237,28 @@ class PersistentJournal(unittest.TestCase):
         legacy = self.root/"test.sqlite"
         storage.restore(legacy, portable)
         self.assertEqual(answer(read_snapshot(storage.load(legacy)[0])[2])["status"], "disputed")
+
+    def test_suffix_staging_matches_complete_tree_and_refuses_wrong_prefix(self):
+        events = receipt("increment", "checked")
+        events.append(review("increment", ["increment"]))
+        self.journal.commit(events[:1])
+        previous, previous_bytes = git_bridge.pinned_git(self.journal.path)
+        _, _, pre_review = reconstruct("private", events[:2])
+        events[-1]["data"]["attestation"] = attestation(pre_review, events[-1], "private")
+        snapshot, _, _ = reconstruct("private", events)
+        paths = self.journal.path
+        full = git_bridge._stage(paths, snapshot, previous)
+        incremental = git_bridge._stage(paths, snapshot, previous, after=1)
+        trees = [git_bridge._git(paths, "rev-parse", commit+"^{tree}")
+                 for commit in (full, incremental)]
+        self.assertEqual(trees[0], trees[1])
+        self.assertEqual(git_bridge._read(paths, full), git_bridge._read(paths, incremental))
+        with self.assertRaises(Invalid):
+            git_bridge._stage(paths, snapshot, previous, after=2)
+        self.assertEqual(git_bridge.pinned_git(paths), (previous, previous_bytes))
+        self.journal.commit(events[1:], expected=1)
+        latest, _ = git_bridge.pinned_git(paths)
+        self.assertEqual(git_bridge._git(paths, "rev-parse", latest+"^{tree}"), trees[0])
 
     def test_published_calibration_history_unknown_and_review(self):
         steps = policy()+receipt("a", "A")

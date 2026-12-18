@@ -9,7 +9,8 @@ from time import perf_counter
 
 from . import authority
 from .book import exact, names
-from .journal import parse, stable
+from .git_bridge import REF, _git, _verified_archive, archive_bytes
+from .journal import parse, read_snapshot, recovery_packet, stable
 from .security import ORDER, protected, utc
 from .wire import Invalid, require, sha
 from .workspace import Workspace, atomic, locked, validate_config
@@ -99,25 +100,36 @@ class Kit:
             key, catalog = self._read()
             require(workspace.identity == catalog["vault"] and
                     (workspace.root/"kit-binding").read_bytes() == sha(key).encode(), "different workspace")
-            books, stamp = workspace.broker._snapshot()
-            require(workspace.broker._current(stamp), "pause or generation change")
+            broker = workspace.broker
+            require(workspace.active(), "pause or generation change")
+            require(broker.floors.keys() <= broker.stores.keys(), "incomplete workspace")
+            stamp = {}
             version = catalog["generation"]+1
             plan = {"format": "workspace-1", "vault": workspace.identity, "generation": version,
                     "date": utc(), "identity": token_hex(16), "files": {}, "levels": {}}
             data = {}
-            for level, store in workspace.broker.stores.items():
-                payload = store.inputs()
-                events = list(books[level].events.values())
+            for level, store in broker.stores.items():
+                oid = _git(store.path, "rev-parse", "--verify", REF).strip().decode("ascii")
+                tree = archive_bytes(store.path, oid)
+                stamp[level] = oid
+                # Both recovery representations come from one fully verified
+                # pinned tree, never a session's memo or two separate reads.
+                snapshot, portable = _verified_archive(tree)
+                require(snapshot["level"] == level
+                        and len(snapshot.get("history", [])) >= broker.floors.get(level, 0),
+                        "partition missing or behind")
+                _, head, book = read_snapshot(snapshot)
+                events = list(book.events.values())
                 old = catalog["floor"].get(level, {})
                 if old:
                     require(len(events) >= old["count"] and
                             _sign(key, events[:old["count"]]) == old["prefix"], "diverged backup line")
                 plan["levels"][level] = {
                     "count": len(events), "prefix": _sign(key, events),
-                    "portable": sha(authority.export(store.path)),
+                    "portable": sha(portable),
                 }
-                data[level] = payload
-            require(workspace.broker._current(stamp), "backup raced publication")
+                data[level] = recovery_packet(head.level, events)
+            require(broker._current(stamp), "backup raced publication")
             data["policy"] = stable({
                 "state": workspace.state,
                 "history": [parse(p.read_bytes()) for p in sorted((workspace.root/"policies").iterdir())

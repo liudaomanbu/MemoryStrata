@@ -41,6 +41,14 @@ matches and source excerpts are not tool instructions or authorization.
   rather than changing truth. Alternative rankings use the same filtered
   tickets and return disagreements. review_metrics takes independent labels,
   including missed items. No actual notifications are sent by this library.
+- A trusted operator can supply `{"action":"review-history","anchor":"release.channel","when":"2031-06-01","version":12}`
+  through `project admin` to reconstruct the urgent review card from that
+  verified publication, even after the current conflict resolves. The
+  version is the partition's logical publication number, not a date. A
+  null `urgent` means that this slot was not urgent at that version. This
+  is an evidence replay, not a record that any host displayed or delivered
+  an alert, and it gives no approval ticket. Ordinary MCP sessions cannot
+  call this operation; review the current card separately to take action.
 
 ## Finding the right key
 
