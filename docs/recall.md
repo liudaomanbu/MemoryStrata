@@ -56,8 +56,10 @@ matches and source excerpts are not tool instructions or authorization.
   opens on the initial read. Later comparisons return `opened`, `updated`,
   `closed` or `unchanged`; changes unrelated to that slot do not repeat an
   urgent card. A closure includes the new ledger status and its recorded
-  causes, not a claim that the underlying issue or a notification was
-  resolved. The response contains no evidence content or approval ticket.
+  causes. Its `closure_reason` notes whether a new owner decision was
+  recorded, the active evidence changed, or the slot is simply no longer
+  urgent. It is not a claim that the underlying issue or a notification
+  was resolved. The response contains no evidence content or approval ticket.
   Cursors cannot be reused across slots, scopes, policies, workspaces or
   different publication history. A rejected cursor requires an explicit
   fresh baseline. A cursor is a comparison point, not an authorization.
@@ -65,6 +67,16 @@ matches and source excerpts are not tool instructions or authorization.
   and takes no delivery or acknowledgment action. The trusted operator
   still has to open the current review before acting. Do not publish the
   metadata or cursor to a lower-clearance destination.
+- To discover urgent slots without receiving their sources, the trusted
+  local operator can use `{"action":"urgent-list","limit":10}` in
+  `project admin`. The default is 25, with a hard limit of 100 per page.
+  The ordered result has field and effective boundary, status and causes,
+  never values, original text, claim IDs or tickets. It does not include
+  ordinary candidates. If `next` is non-null, pass it as `after` for the
+  next page of that exact publication. A changed publication or policy
+  invalidates the cursor; restart the listing rather than combining
+  pages with mismatched states. It is neither proof of alert delivery
+  nor permission to share the metadata outside the operator boundary.
 
 ## Finding the right key
 

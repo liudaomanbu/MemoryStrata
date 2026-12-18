@@ -5,7 +5,7 @@ from . import git_bridge
 from .book import challenges, exact, name, text
 from .ledger import effective_time, exact_effective
 from .journal import read_snapshot, same_submission, stable
-from .recall import Lexicon, Navigator, historical_urgent, review_queue, urgent_update
+from .recall import Lexicon, Navigator, historical_urgent, review_queue, urgent_metadata, urgent_update
 from .recovery import Kit
 from .security import protected, utc
 from .tasks import status
@@ -111,6 +111,31 @@ def _review_update(w, store, level, scope, data):
             **result, "cursor": latest}
 
 
+def _urgent_list(w, store, level, scope, data):
+    exact(data, "", "limit after")
+    limit = data.get("limit", 25)
+    require(type(limit) is int and 1 <= limit <= 100, "urgent page limit must be 1–100")
+    oid, snapshot = git_bridge.pinned_snapshot(store.path)
+    book = read_snapshot(snapshot)[2]
+
+    def cursor(anchor, when):
+        return {"anchor": anchor, "when": when, "digest": sha(stable([
+            "urgent-list-v1", w.identity, w.policy, level, scope, oid, anchor, when]))}
+
+    after = "", ""
+    if "after" in data:
+        old = data["after"]
+        exact(old, "anchor when digest")
+        after = old["anchor"], old["when"]
+        require(name(after[0]) and (after[1] == "unknown" or effective_time(after[1]))
+                and old == cursor(*after), "urgent page cursor changed; start a new listing")
+    items, more = urgent_metadata(book, scope, after, limit)
+    next_page = cursor(items[-1]["anchor"], items[-1]["when"]) if more else None
+    require(git_bridge.still_published(store.path, oid) and w.active(),
+            "refresh the workspace after a publication or policy change")
+    return {"status": "urgent_list", "version": book.version, "items": items, "next": next_page}
+
+
 def operate(w: Workspace, scope, request):
     """Operator only. Never pass an arbitrary client payload to this function."""
     require(type(request) is dict and name(request.get("action")), "administrative action required")
@@ -143,6 +168,8 @@ def operate(w: Workspace, scope, request):
     store = w.broker.stores[level]
     if op == "review-update":
         return _review_update(w, store, level, scope, data)
+    if op == "urgent-list":
+        return _urgent_list(w, store, level, scope, data)
     if op == "review-history":
         exact(data, "anchor when version")
         require(name(data["anchor"]) and effective_time(data["when"])

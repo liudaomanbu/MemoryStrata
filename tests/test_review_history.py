@@ -9,7 +9,7 @@ from memorystrata.git_bridge import pinned_git, pinned_snapshot
 from memorystrata.operator import operate
 from memorystrata.wire import Invalid
 from memorystrata.workspace import Workspace, default_config
-from test_journal import DAY, receipt, review
+from test_journal import DAY, event, receipt, review
 
 
 @unittest.skipUnless(which("git"), "requires Git")
@@ -78,6 +78,8 @@ class ReviewHistoryTest(unittest.TestCase):
             closed = poll(latest)
             self.assertEqual((closed["change"], closed["urgent"], closed["current_status"]),
                              ("closed", False, "ready"))
+            self.assertEqual(closed["closure_reason"], "new_owner_review")
+            self.assertNotIn("checked originals", str(closed))
             self.assertEqual(poll(closed)["change"], "unchanged")
             self.assertEqual(poll(blank)["change"], "unchanged")  # compares endpoints
             client = Client(w, "unit")
@@ -129,3 +131,72 @@ class ReviewHistoryTest(unittest.TestCase):
             refreshed.change(paused=True)
             with self.assertRaises(Invalid):
                 operate(refreshed, "unit", query)
+
+    def test_withdrawal_can_close_an_urgent_card_without_fabricating_an_owner_review(self):
+        with TemporaryDirectory() as root:
+            w = Workspace.create(Path(root) / "vault", default_config("unit"))
+            store = w.broker.stores["private"]
+            store.commit(receipt("a", "A", checked=True) + receipt("b", "B", checked=True))
+            request = {"action":"review-update", "anchor":"channel", "when":DAY}
+            opened = operate(w, "unit", request)
+            self.assertTrue(opened["urgent"])
+            store.commit([event("withdraw-b", "withdraw", actor="owner", claims=["b"],
+                                reason="invented withdrawal reason")])
+            result = operate(w, "unit", {**request, "since":opened["cursor"]})
+            self.assertEqual((result["change"], result["urgent"]), ("closed", False))
+            self.assertEqual(result["closure_reason"], "active_evidence_changed")
+            self.assertNotIn("invented withdrawal reason", str(result))
+
+    def test_urgent_listing_paginates_only_metadata_and_rejects_stale_or_foreign_pages(self):
+        with TemporaryDirectory() as root:
+            cfg = default_config("unit")
+            cfg["scopes"]["other"] = "private"
+            w = Workspace.create(Path(root) / "vault", cfg)
+            journal = w.broker.stores["private"]
+            entries = []
+            for n, anchor in enumerate(("c-key", "a-key", "b-key", "foreign-key")):
+                conflicting = receipt(f"left-{n}", "fictional-left-value", anchor, checked=True)
+                conflicting += receipt(f"right-{n}", "fictional-right-value", anchor, checked=True)
+                if anchor == "foreign-key":
+                    conflicting = [{**e,"scope":"other"} for e in conflicting]
+                entries.extend(conflicting)
+            entries.extend(receipt("nonurgent", "must-not-list-ordinary", "ordinary"))
+            journal.commit(entries)
+            initial = pinned_git(journal.path)
+            ask = {"action":"urgent-list", "limit":2}
+            first = operate(w, "unit", ask)
+            self.assertEqual(first["status"], "urgent_list")
+            self.assertEqual([row["anchor"] for row in first["items"]], ["a-key","b-key"])
+            for item in first["items"]:
+                self.assertEqual(set(item), {"anchor","when","status","causes"})
+                self.assertEqual((item["when"], item["status"]), (DAY,"disputed"))
+            self.assertNotIn("fictional-left-value", str(first))
+            self.assertNotIn("left-1", str(first))
+            self.assertNotIn("foreign-key", str(first))
+            self.assertNotIn("ordinary", str(first))
+            next_page = {**ask, "after":first["next"]}
+            second = operate(w, "unit", next_page)
+            self.assertEqual(first["version"], second["version"])
+            self.assertEqual([row["anchor"] for row in second["items"]], ["c-key"])
+            self.assertIsNone(second["next"])
+            for scope, req in [
+                ("other", next_page), ("unit", {**ask, "limit":True}),
+                ("unit", {**ask, "limit":0}), ("unit", {**ask, "limit":101}),
+                ("unit", {**next_page, "after":{**first["next"],"anchor":"a-key"}}),
+            ]:
+                with self.subTest(scope=scope, req=req), self.assertRaises(Invalid):
+                    operate(w, scope, req)
+            client = Client(w, "unit")
+            try:
+                self.assertNotIn("urgent-list", SCHEMA)
+                self.assertEqual(client.call(ask), {"status":"denied"})
+            finally:
+                client.close()
+            self.assertEqual(pinned_git(journal.path), initial)
+            journal.commit(receipt("independent", "anything", anchor="unrelated"))
+            with self.assertRaises(Invalid):
+                operate(w, "unit", next_page)
+            restarted = operate(w, "unit", ask)
+            refreshed = w.change()
+            with self.assertRaises(Invalid):
+                operate(refreshed, "unit", {**ask,"after":restarted["next"]})
