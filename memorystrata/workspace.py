@@ -251,8 +251,9 @@ class Workspace:
                     continue
                 if skill is not None and skill != s["name"]:
                     continue
-                if s["kind"] == "capability" and session.profile.model in s["satisfied_by"] and skill is None:
-                    continue
+                # The configured model name does not attest the actual
+                # host capability. Keep the authorized descriptor available;
+                # the body still requires a scoped, explicit skill lookup.
                 if skill == s["name"]:
                     session.taint = highest(session.taint, level, s["level"])
                     return {"status": "ready", "body": s["body"]}
