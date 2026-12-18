@@ -1,7 +1,8 @@
 """Trusted administrative entry point, separate from all session tools."""
 from __future__ import annotations
 
-from .book import challenges, date_ok, exact, name, text
+from .book import challenges, exact, name, text
+from .ledger import effective_time, exact_effective
 from .journal import same_submission, stable
 from .recall import Lexicon, Navigator, review_queue
 from .recovery import Kit
@@ -39,7 +40,7 @@ def _stamp(book, scope, uid, op, data):
 def _date_candidate(w, book, level, scope, data):
     exact(data, "anchor claim when ticket reason")
     anchor, cid, when, ticket, reason = (data[k] for k in ("anchor", "claim", "when", "ticket", "reason"))
-    require(not protected(level) and name(anchor) and name(cid) and date_ok(when)
+    require(not protected(level) and name(anchor) and name(cid) and effective_time(when)
             and text(ticket) and text(reason) and len(reason) <= 4096,
             "verified date and reason required")
     pending = book.claims.get(cid)
@@ -61,7 +62,8 @@ def _date_candidate(w, book, level, scope, data):
     capture = {"origin": "owner-date-review", "edition": "v1", "text": material, "targets": [anchor],
                "trace": raw.get("trace", pending["receipt"]), "timezone": book.zones[scope, anchor]}
     cited = {"id": proposal, "anchor": anchor, "when": when, "grade": "reported",
-             "kind": pending["kind"], "value": pending["value"], "fragment": pending["fragment"]}
+             "kind": pending["kind"], "value": pending["value"],
+             "fragment": material if exact_effective(when) else pending["fragment"]}
     assess = {"receipt": sourced, "outcome": "ok", "claims": [cited]}
     withdraw = {"actor": "owner", "claims": [cid], "reason": f"Effective date reviewed in {sourced}."}
     events = [_stamp(book, scope, eid, op, body) for eid, op, body in (

@@ -4,7 +4,8 @@ from __future__ import annotations
 from copy import deepcopy
 from secrets import token_hex
 
-from .book import date_ok, name, names
+from .book import name, names
+from .ledger import effective_time
 from .journal import stable
 from .security import DENIED, PENDING, highest, rank, screen
 from .tasks import status
@@ -41,7 +42,7 @@ def _work(workspace, scope, shown):
 
 def refresh(client, snapshot, day):
     s, scope, g = client.session, client.scope, client.gate
-    if not date_ok(day) or type(snapshot) is not str or snapshot not in s.snapshots:
+    if not effective_time(day) or type(snapshot) is not str or snapshot not in s.snapshots:
         return PENDING.copy()
     stored_scope, valid_at, heads, shown, last = s.snapshots[snapshot]
     if scope != stored_scope or day != valid_at or not g._current(heads):
@@ -52,7 +53,7 @@ def refresh(client, snapshot, day):
 
 
 def startup(client, day, *, required=(), lines=8, budget=4096, task=None):
-    require(date_ok(day) and type(required) in (list, tuple) and names(list(required)) and
+    require(effective_time(day) and type(required) in (list, tuple) and names(list(required)) and
             type(lines) is int and 1 <= lines <= 1000 and type(budget) is int and 1 <= budget <= 1048576
             and (task is None or name(task)), "invalid startup budget")
     s, scope, g, w = client.session, client.scope, client.gate, client.w

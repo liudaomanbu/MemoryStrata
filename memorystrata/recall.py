@@ -10,7 +10,8 @@ import re
 from pathlib import Path
 import unicodedata
 
-from .book import date_ok, name, names
+from .book import name, names
+from .ledger import effective_time
 from .journal import stable
 from .security import DENIED, PENDING, highest, protected as protected_level, rank, screen
 from .wire import Invalid, require, sha
@@ -128,7 +129,7 @@ def attention(book, scope, anchor, asof, half_life=None):
         counters[tag] += 1
         if tag in ("adopted", "mentioned"):
             used.setdefault(data["interaction"], e["at"][:10])
-    days = date.fromisoformat(asof)
+    days = date.fromisoformat(asof[:10])
     heat = 0.0
     if half_life is not None:
         require(type(half_life) is int and half_life > 0, "positive half life required")
@@ -167,7 +168,7 @@ class Navigator:
                pinned=(), protected=(), half_life=None, index=None, build=False,
                mode="literal", terms=()):
         gate = self.gate
-        require(name(scope) and date_ok(valid_at) and type(query) is str and len(query) <= 512,
+        require(name(scope) and effective_time(valid_at) and type(query) is str and len(query) <= 512,
                 "invalid recall")
         require(mode in ("literal", "question") and type(terms) in (tuple, list)
                 and len(terms) <= 8 and all(type(t) is str and t.strip() and len(t) <= 64 for t in terms)
@@ -240,7 +241,7 @@ class Navigator:
 
     def reflect(self, session, scope, valid_at, anchors, *, budget=8192):
         """Compile explicit base citations; there is no view-as-source API."""
-        require(name(scope) and date_ok(valid_at) and names(anchors) and anchors
+        require(name(scope) and effective_time(valid_at) and names(anchors) and anchors
                 and type(budget) is int and 2 <= budget <= 1048576, "named atomic inputs required")
         # A broad recall returns extra facts and marks them delivered. Select
         # only explicit dependencies, in one generation, before changing taint.

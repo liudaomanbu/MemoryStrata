@@ -6,11 +6,11 @@ only cite spans. This module neither executes free text nor authorizes clients.
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import date, timedelta
 from hashlib import sha256
 
 from .calibration import Calibration, name
-from .ledger import ZONE, day, instant
+from .ledger import (EFFECTIVE_UTC_ZONES, ZONE, cites_effective, day, effective_tick,
+                     effective_time, exact_effective, instant)
 from .wire import encode, require
 
 POLICY = "project-v1"
@@ -95,17 +95,23 @@ def check_claim(c, raw):
         require(row and row["fragment"] == c["fragment"] and c.get("value") == row["value"]
                 and when == report["sampled"] and c.get("direction", "for") == "for",
                 "claim did not match the inspected field")
-    require(when == "unknown" or date_ok(when), "effective date required")
+    require(when == "unknown" or effective_time(when), "effective date or UTC timestamp required")
+    require(not exact_effective(when) or (raw.get("timezone", "UTC") in EFFECTIVE_UTC_ZONES
+                                          and cites_effective(when, c["fragment"])),
+            "exact effective time requires an explicit UTC timestamp in the source")
     kind = c.get("kind", "state")
     require(kind in ("state", "stop", "event", "pattern")
             and (("value" not in c) if kind == "stop" else text(c.get("value"))), "claim value or kind")
-    require("until" not in c or (date_ok(c["until"]) and when < c["until"]
-                                and kind not in ("event", "stop")), "invalid interval")
+    require("until" not in c or (effective_time(when) and effective_time(c["until"])
+                                and exact_effective(when) == exact_effective(c["until"])
+                                and when < c["until"] and kind not in ("event", "stop")
+                                and (not exact_effective(c["until"]) or cites_effective(c["until"], c["fragment"]))),
+            "invalid interval or unsupported exact end")
     require(c.get("direction", "for") in ("for", "against"), "direction")
     require(names(c.get("replaces", [])) and c["id"] not in c.get("replaces", []), "correction identity")
     require(not c.get("replaces") or raw.get("authority"), "only checked corrections may retire evidence")
     if kind == "event":
-        require(when != "9999-12-31", "point exceeds date range")
+        require(when not in ("9999-12-31", "9999-12-31T23:59:59Z"), "point exceeds time range")
 
 
 class Book:
@@ -120,6 +126,7 @@ class Book:
         self.claims = {}
         self.by_key = defaultdict(list)
         self._slots = defaultdict(list)
+        self._precise_slots = set()
         self._corrections_by_target = defaultdict(set)
         self.zones = {}
         self.removed = set()
@@ -178,6 +185,8 @@ class Book:
                 self.cards[key] = current
                 if previous is None:
                     self._slots[key[:2]].append(key)
+                    if exact_effective(key[2]):
+                        self._precise_slots.add(key[:2])
                 changed[key] = current
                 if previous is None or current["status"] != previous["status"]:
                     self.transitions.append({"key": list(key), "at": at, "version": self.version,
@@ -267,7 +276,7 @@ class Book:
 
     def _review(self, uid, scope, data):
         exact(data, "anchor when reviewed choose actor reason", "attestation")
-        require(name(data["anchor"]) and date_ok(data["when"]) and name(data["actor"])
+        require(name(data["anchor"]) and effective_time(data["when"]) and name(data["actor"])
                 and text(data["reason"]) and names(data["reviewed"]), "review fields")
         key = (scope, data["anchor"], data["when"])
         require(key in self.by_key and set(data["reviewed"]) == set(ids_for(self.by_key[key])),
@@ -460,7 +469,7 @@ class Book:
             if pick.get("until"):
                 card["until"] = pick["until"]
             if pick["kind"] == "event":
-                card["until"] = (date.fromisoformat(when)+timedelta(days=1)).isoformat()
+                card["until"] = effective_tick(when)
         return card
 
     def unreviewed(self, key):
@@ -537,11 +546,30 @@ class Book:
             return {**current, "status": "disputed", "causes": ["review_support_withdrawn"]}
         return card
 
+    def precision_needed(self, scope, anchor, valid_at):
+        """Do not silently upgrade a civil day to a known instant, or vice versa."""
+        exact_query = exact_effective(valid_at)
+        if not exact_query and (scope, anchor) not in self._precise_slots:
+            return False
+        if exact_query and self.zones.get((scope, anchor), "UTC") not in EFFECTIVE_UTC_ZONES:
+            return True
+        day_query = valid_at[:10]
+        for key in self.slots(scope, anchor):
+            card = self.effective(key)
+            if card["status"] == "retracted" or (card["status"] == "candidate" and not self.needs_review(key)):
+                continue
+            for boundary in (key[2], card.get("until", "")):
+                if boundary[:10] == day_query and exact_effective(boundary) != exact_query:
+                    return True
+        return False
+
     def query(self, scope, anchor, valid_at):
-        require(name(scope) and name(anchor) and date_ok(valid_at), "invalid query")
+        require(name(scope) and name(anchor) and effective_time(valid_at), "invalid query")
         answer = {"status": "absent", "version": self.version}
         if self.pending(scope, anchor):
             return {**answer, "status": "pending"}
+        if self.precision_needed(scope, anchor, valid_at):
+            return {**answer, "status": "pending", "reason": "time_precision_required"}
         points = []
         for key in self.slots(scope, anchor):
             card = self.effective(key)

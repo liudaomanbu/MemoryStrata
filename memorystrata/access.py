@@ -11,7 +11,8 @@ from secrets import token_hex
 from threading import RLock
 from time import monotonic
 
-from .book import date_ok, name, names, qualified, text
+from .book import name, names, qualified, text
+from .ledger import effective_time
 from .git_bridge import REF, _git, archive_bytes, snapshot_archive
 from .journal import Journal, read_snapshot, stable
 from .wire import Invalid, require, sha
@@ -187,6 +188,8 @@ class Broker:
             b = books[item]
             result = b.query(scope, anchor, valid_at)
             if result["status"] == "pending":
+                if result.get("reason") == "time_precision_required":
+                    return {"status": "pending", "reason": "time_precision_required"}, None
                 return PENDING.copy(), None
             if result["status"] == "disputed" and "from" not in result:
                 return {"status": "disputed"}, level
@@ -222,7 +225,7 @@ class Broker:
 
     def read(self, session, scope, anchor, valid_at, *, known_at=None):
         with self.lock:
-            if not name(scope) or not name(anchor) or not date_ok(valid_at) or not self._live(session, scope):
+            if not name(scope) or not name(anchor) or not effective_time(valid_at) or not self._live(session, scope):
                 return DENIED.copy()
             try:
                 books, stamp = self._snapshot(known_at)
@@ -245,7 +248,7 @@ class Broker:
     def recheck(self, session, pin, valid_at):
         """The dependent host must call this before using a prior answer."""
         with self.lock:
-            if not isinstance(pin, str) or not date_ok(valid_at) or type(session) is not Session:
+            if not isinstance(pin, str) or not effective_time(valid_at) or type(session) is not Session:
                 return DENIED.copy()
             old = session.pins.get(pin)
             if not old or not self._live(session, old[1]):
