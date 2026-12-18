@@ -46,3 +46,14 @@ Keep control of the whole directory including temporary objects and backups.
   whole snapshot. SHA checks catch corruption, not malicious administrators.
   Rotation, secure deletion and rollback-protected restores require policy
   beyond this format. Do not use these low-level commands as a policy broker.
+
+## Independent compatibility check for project archives
+
+The fictional `test_project_portable_adapter.py` also sends current
+project snapshots for two distinct partitions through the independent
+legacy SQLite importer and back into fresh Markdown/Git repositories.
+It compares portable bytes, raw events, review decisions, scope separation,
+publication cutoffs and an invented attachment's exact bytes and digest.
+The original refs must not move. This is a format check, not a switch of the
+project's authoritative storage, a recovery procedure for a protected
+workspace, or permission to store protected files in an unencrypted DB.

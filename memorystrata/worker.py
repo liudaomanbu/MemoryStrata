@@ -266,7 +266,9 @@ class LocalModel:
 def structured(item):
     """Exact, single-line opt-in notation, never an NLP heuristic."""
     original = item["current"]
-    match = re.fullmatch(r"remember (\d{4}-\d{2}-\d{2}) ([a-z0-9._-]+): ([^\r\n]+)", original)
+    match = re.fullmatch(
+        r"remember (\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}Z)?) ([a-z0-9._-]+): ([^\r\n]+)",
+        original)
     if not match:
         return {"outcome": "degraded", "claims": []}
     when, key, value = match.groups()
