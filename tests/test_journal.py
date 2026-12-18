@@ -68,6 +68,30 @@ def apply(events):
 
 
 class Transitions(unittest.TestCase):
+    def test_scoped_slots_pending_and_forward_corrections_match_complete_replay(self):
+        c = receipt("fix", "B", checked=True, replaces=["a"])
+        owned = receipt("a", "A", checked=True)
+        later = receipt("late", "C", anchor="other", day=2)
+        foreign = receipt("foreign", "D", day=2)
+        for entry in foreign:
+            entry["scope"] = "neighbor"
+        raw = event("open", "capture", day=2, origin="fixture", edition="v1",
+                    text="An unresolved item", targets=[])
+        gap = event("not-ready", "assess", day=2, receipt="open", outcome="degraded", claims=[],
+                    reason="context missing", retry="ask owner")
+        done = event("clarified", "assess", day=2, receipt="open", outcome="ok", claims=[])
+        book = Book()
+        for e in [*c, *owned, *later, *foreign, raw, gap, done]:
+            book.accept(e)
+            self.assertEqual(book.cards, book.rerun())
+            for scope in ("unit", "neighbor", "elsewhere"):
+                for anchor in ("channel", "other", "unseen"):
+                    key = scope, anchor
+                    self.assertEqual(book.slots(*key), tuple(k for k in book.cards if k[:2] == key))
+                    self.assertEqual(book.pending(*key), any(
+                        book.events[rid]["scope"] == scope and (not book.raw[rid]["targets"]
+                            or anchor in book.raw[rid]["targets"]) for rid in book.queue))
+
     def test_conflict_correction_order_and_partial_coverage(self):
         raw = [receipt("a", "A", checked=True), receipt("b", "B", checked=True),
                receipt("cor", "B", checked=True, replaces=["a"])]
