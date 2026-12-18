@@ -6,13 +6,14 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
-from memorystrata.intake import intake
+from memorystrata.intake import batch_intake, intake
 from memorystrata.client import Client
 from memorystrata.journal import parse, stable
 from memorystrata.operator import operate
 from memorystrata.tasks import status
-from memorystrata.wire import Invalid, sha
+from memorystrata.wire import Invalid, Reuse, sha
 from memorystrata.worker import Worker
 from memorystrata.workspace import Workspace, default_config
 
@@ -91,6 +92,92 @@ class Import(unittest.TestCase):
         self.assertEqual(plan["targets"], ["room"])
         res = subprocess.run(cmd+["--approve", plan["approve"]], capture_output=True, check=True, timeout=40)
         self.assertEqual(parse(res.stdout)["status"], "received")
+
+    def test_selected_batch_is_one_publication_and_retries_are_idempotent(self):
+        self.file.write_bytes("第一份合成说明\r\n保留换行".encode())
+        other = self.root/"other.txt"
+        other.write_text("Second sample", encoding="utf-8")
+        manifest = self.root/"manifest.json"
+        rows = [{"id":"one", "path":str(self.file), "targets":["room"]},
+                {"id":"two", "path":str(other), "context":"trial"}]
+        manifest.write_bytes(stable({"files":rows}))
+        preview = batch_intake(self.w, "unit", manifest=manifest)
+        self.assertNotIn(str(self.root), str(preview))
+        self.assertEqual([r["sha256"] for r in preview["files"]],
+                         [sha(self.file.read_bytes()), sha(other.read_bytes())])
+        journal = self.w.broker.stores["private"]
+        def physical_commits():
+            return int(subprocess.run(["git","--git-dir",str(journal.path),"rev-list","--count","published"],
+                                      capture_output=True, check=True, timeout=20).stdout)
+        before = physical_commits()
+        self.assertEqual(journal.read().version, 0)
+        ticket = preview["approve"]
+        manifest.write_bytes(stable({"files":rows[::-1]}))
+        with self.assertRaises(Invalid):
+            batch_intake(self.w, "unit", manifest=manifest, approve=ticket)
+        manifest.write_bytes(stable({"files":rows}))
+        other.write_text("Changed", encoding="utf-8")
+        with self.assertRaises(Invalid):
+            batch_intake(self.w, "unit", manifest=manifest, approve=ticket)
+        self.assertEqual(physical_commits(), before)
+        other.write_text("Second sample", encoding="utf-8")
+        with patch("memorystrata.git_bridge._publish_git", side_effect=Invalid("simulated publish fault")):
+            with self.assertRaises(Invalid):
+                batch_intake(self.w, "unit", manifest=manifest, approve=ticket)
+        self.assertEqual(journal.read().version, 0)
+        cmd = [sys.executable, "-B", "-m", "memorystrata", "project", "intake-batch",
+               "--home", self.w.root, "--scope", "unit", "--manifest", manifest, "--approve", ticket]
+        runners = [subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE) for _ in range(2)]
+        try:
+            digests = []
+            for proc in runners:
+                out, err = proc.communicate(timeout=40)
+                self.assertEqual(proc.returncode, 0, err)
+                digests.append(parse(out))
+        finally:
+            for proc in runners:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.communicate(timeout=10)
+        outcome = digests[0]
+        self.assertEqual(outcome, digests[1])
+        self.assertEqual(outcome["status"], "received")
+        self.assertEqual(outcome, batch_intake(self.w, "unit", manifest=manifest, approve=ticket))
+        self.assertEqual(physical_commits(), before+1)
+        b = journal.read()
+        first, second = outcome["receipts"]
+        self.assertEqual(b.raw[first]["text"].encode(), self.file.read_bytes())
+        self.assertEqual(b.raw[first]["targets"], ["room"])
+        self.assertEqual(b.raw[second]["context"], "trial")
+        self.assertEqual(b.version, 2)
+        self.assertEqual(Client(self.w, "unit").call({"action":"intake-batch", "files":[]}), {"status":"denied"})
+        # The new row is evaluated first, but a reused identity later in the
+        # batch must still leave the published head completely unchanged.
+        fresh = self.root/"fresh.txt"
+        fresh.write_text("New independent original", encoding="utf-8")
+        other.write_text("Different original under the same identity", encoding="utf-8")
+        manifest.write_bytes(stable({"files":[{"id":"fresh","path":str(fresh)}, rows[1]]}))
+        changed = batch_intake(self.w, "unit", manifest=manifest)
+        with self.assertRaises(Reuse):
+            batch_intake(self.w, "unit", manifest=manifest, approve=changed["approve"])
+        self.assertEqual(physical_commits(), before+1)
+        self.assertEqual(journal.read().version, 2)
+
+    def test_selected_batch_rejects_repeated_raw_and_attachments(self):
+        self.file.write_text("Identical fixture", encoding="utf-8")
+        copy = self.root/"copy.txt"
+        copy.write_bytes(self.file.read_bytes())
+        manifest = self.root/"batch.json"
+        for entries in (
+            [{"id":"one","path":str(self.doc)}],
+            [{"id":"one","path":str(self.file)}, {"id":"two","path":str(copy)}],
+            [{"id":"one","path":"selected.md"}],
+            [{"id":"one","path":str(self.file),"targets":[]}],
+        ):
+            manifest.write_bytes(stable({"files": entries}))
+            with self.assertRaises(Invalid):
+                batch_intake(self.w, "unit", manifest=manifest)
+        self.assertEqual(self.w.broker.stores["private"].read().version, 0)
 
     def test_owner_checked_targets_bind_the_receipt_and_keep_partial_work_pending(self):
         c = Client(self.w, "unit")
