@@ -34,15 +34,16 @@ class WorkspaceTests(unittest.TestCase):
             Workspace.create(self.w.root, self.w.config)
         updated = deepcopy(self.w.config)
         updated["rules"]["unit"] = {"style": "short"}
+        updated["profiles"]["local"]["model"] = "declared-v1"
         updated["skills"] = [
             {"name": name, "kind": kind, "scope": "unit", "level": "private",
-             "satisfied_by": ["unspecified"], "trigger": "test", "body": "details"}
+             "satisfied_by": ["declared-v1", "unspecified"], "trigger": "test", "body": "details"}
             for name, kind in (("guide", "procedure"), ("extra", "capability"))]
         fresh = self.w.change(cfg=updated)
         self.assertEqual(self.w.guidance(self.client, "unit")["status"], "denied")
         active = fresh.issue()
         result = fresh.guidance(active, "unit")
-        self.assertEqual([s["name"] for s in result["skills"]], ["guide"])
+        self.assertEqual([s["name"] for s in result["skills"]], ["guide", "extra"])
         self.assertNotIn("details", str(result))
         self.assertEqual(fresh.guidance(active, "unit", skill="extra")["body"], "details")
         stopped = fresh.change(paused=True)

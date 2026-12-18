@@ -48,3 +48,10 @@ Guidance supplies allowed rule values and skill descriptors. A procedure is
 not blocked just because a model is capable; explicitly named resources are
 still checked against scope and level. No rule, skill or temporary override
 grants read, write or external action privileges.
+
+A configured model name (including a vendor alias) does not prove what the
+host is serving or that the model can safely replace a procedure. Keep
+authorized capability descriptions visible until an independently verified
+capability check exists. Existing `satisfied_by` metadata remains readable
+for compatibility; it does not hide a skill on its own. Retrieving the body
+still requires the original scope and clearance, and cannot grant actions.
