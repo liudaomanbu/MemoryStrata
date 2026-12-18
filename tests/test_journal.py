@@ -70,6 +70,33 @@ def apply(events):
 
 
 class Transitions(unittest.TestCase):
+    def test_project_history_replay_compares_exact_order_and_bytes(self):
+        original, _, _ = reconstruct("private", receipt("a", "A") + [review("a", ["a"])])
+        verified, _, book = read_snapshot(original)
+        self.assertEqual(verified, original)
+        self.assertEqual(book.query("unit", "channel", DAY)["value"], "A")
+        # Returned data do not alias the verified input's event bytes.
+        book.raw["raw-a"]["text"] = "change just this book"
+        self.assertEqual(read_snapshot(original)[2].raw["raw-a"]["text"], "On 2032-01-01: for A.")
+        for alter in ("entry-order","request-order","wrong-receipt","extra-entry","history-not-array"):
+            data = deepcopy(original)
+            entry = data["history"][-1]
+            if alter == "entry-order":
+                data["history"][-1] = {"receipt":entry["receipt"],"request":entry["request"]}
+            elif alter == "request-order":
+                entry["request"] = dict(reversed(list(entry["request"].items())))
+            elif alter == "wrong-receipt":
+                entry["receipt"]["affected"].append("unverified receipt detail")
+            elif alter == "extra-entry":
+                entry["unexpected"] = None
+            else:
+                data["history"] = tuple(data["history"])
+            with self.subTest(alter=alter), self.assertRaises(Invalid):
+                read_snapshot(data)
+        # A deliberately selected earlier cutoff is still an earlier
+        # project view, not verification of later entries.
+        self.assertEqual(read_snapshot(original, version=2)[2].query("unit", "channel", DAY)["status"], "absent")
+
     def test_scoped_slots_pending_and_forward_corrections_match_complete_replay(self):
         c = receipt("fix", "B", checked=True, replaces=["a"])
         owned = receipt("a", "A", checked=True)

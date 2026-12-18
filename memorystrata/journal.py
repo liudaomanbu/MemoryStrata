@@ -149,7 +149,7 @@ def attestation(book, event, level, *, original=None):
     return result
 
 
-def _append(snapshot, head, book, event, *, publish=False):
+def _append(snapshot, head, book, event, *, publish=False, expected_entry=None):
     inspected = event
     if event.get("op") == "review" and isinstance(event.get("data"), dict) and "attestation" in event["data"]:
         expected = attestation(book, event, head.level)
@@ -168,23 +168,34 @@ def _append(snapshot, head, book, event, *, publish=False):
                 "opaque media requires operator inspection in a restricted partition")
     changed = book.accept(event, publish=publish)
     req = _project(book, event, changed, head)
-    ack = head.append(req)
+    ack, request_bytes, receipt_bytes = head._append(req)
+    if expected_entry is not None:
+        # Compare exact bytes of both independently reconstructed objects.
+        # The Ledger just produced their canonical wire bytes for the chain;
+        # walking a second whole copy of the history is unnecessary.
+        require(request_bytes == encode(expected_entry["request"])
+                and receipt_bytes == encode(expected_entry["receipt"]), "unverified project projection")
     snapshot.setdefault("history", []).append({"request": req, "receipt": ack})
     return ack
 
 
-def reconstruct(level, events):
-    """Rebuild all Markdown and decision links using immutable inputs only."""
+def _reconstruct(level, entries):
     head, book, snapshot = Ledger(level), Book(), empty(level)
-    for event in events:
-        _append(snapshot, head, book, deepcopy(event))
+    for event, expected_entry in entries:
+        _append(snapshot, head, book, event, expected_entry=expected_entry)
     require(book.cards == book.rerun(), "incremental projection differs from whole-key replay")
     return snapshot, head, book
+
+
+def reconstruct(level, events):
+    """Rebuild all Markdown and decision links using immutable inputs only."""
+    return _reconstruct(level, ((deepcopy(event), None) for event in events))
 
 
 def read_snapshot(s, *, version=None, known_at=None):
     require(version is None or known_at is None, "one cutoff only")
     history = s.get("history", [])
+    require(type(history) is list, "invalid publication history")
     require(version is None or type(version) is int and 0 <= version <= len(history), "invalid version")
     if known_at is not None:
         require(type(known_at) is str, "timestamp required")
@@ -192,14 +203,17 @@ def read_snapshot(s, *, version=None, known_at=None):
         history = [item for item in history if instant(item["request"]["published_at"]) <= cutoff]
     elif version is not None:
         history = history[:version]
-    events = []
-    for entry in history:
-        op = entry["request"]
-        require(op["policy"] == POLICY and len(op.get("sources", [])) == 1, "not a project stream")
-        events.append(parse(attachment(op["sources"][0])))
-    snapshot, head, book = reconstruct(s["level"], events)
-    require(encode(snapshot.get("history", [])) == encode(history), "unverified project projection")
-    return snapshot, head, book
+    def entries():
+        for entry in history:
+            # The whole-array wire comparison also checked the entry keys
+            # and their order; preserve that check before using the pair.
+            require(type(entry) is dict and tuple(entry) == ("request", "receipt"),
+                    "unverified project projection")
+            op = entry["request"]
+            require(op["policy"] == POLICY and len(op.get("sources", [])) == 1, "not a project stream")
+            yield parse(attachment(op["sources"][0])), entry
+
+    return _reconstruct(s["level"], entries())
 
 
 def validate_lineage(book, event):
