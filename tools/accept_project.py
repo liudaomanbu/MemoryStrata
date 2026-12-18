@@ -12,6 +12,8 @@ from time import perf_counter
 
 EARLY, LATE = "2020-04-01", "2020-04-02"
 KEY = "release.strategy"
+PRECISE = "delivery.window"
+FIRST_SECOND, NEXT_SECOND = "2020-04-04T08:10:15Z", "2020-04-04T16:20:30Z"
 
 
 def check(expression, hint):
@@ -388,6 +390,50 @@ class Trial:
         check(all(path.read_bytes() == data for path, data in fixtures.items()), "selected source was modified")
         self.checks.extend(["selected_batch_atomic_and_read_only", "unknown_date_value_review_cross_session"])
 
+    def precise_history(self):
+        """Verify real-time ordering and a separate observation cutoff."""
+        def add(index, when, value):
+            excerpt = f"Effective {when}: {value}."
+            rid, cid = f"timed-source-{index}", f"timed-claim-{index}"
+            self.publish(
+                {"id":rid, "op":"capture", "data":{
+                 "origin":"checked-fixture", "edition":"v1", "text":excerpt, "targets":[PRECISE]}},
+                {"id":f"timed-assess-{index}", "op":"assess", "data":{
+                 "receipt":rid, "outcome":"ok", "claims":[{"id":cid,"anchor":PRECISE,"when":when,
+                   "fragment":excerpt,"value":value,"grade":"reported"}]}})
+            return cid
+
+        def confirm(when, cid):
+            draft = self.admin("review", anchor=PRECISE, when=when)
+            result = self.admin("decide", anchor=PRECISE, when=when, choose=cid,
+                                ticket=draft["ticket"], reason="verified synthetic time and value")
+            check(result["status"] == "recorded", "precise decision not recorded")
+            self.decisions += 1
+            return self.admin("receipt", id=result["decision"])["at"]
+
+        previous = add(1, FIRST_SECOND, "morning window")
+        known = confirm(FIRST_SECOND, previous)
+        with self.session(True) as earlier:
+            remembered = earlier("read", anchor=PRECISE, day=NEXT_SECOND)
+            check(remembered["value"] == "morning window", "historical state was unavailable")
+            check(earlier("read", anchor=PRECISE, day=NEXT_SECOND[:10])
+                  == {"status": "pending", "reason": "time_precision_required"}, "coarse date guessed an hour")
+            replacement = add(2, NEXT_SECOND, "evening window")
+            check(earlier("check", day=NEXT_SECOND, pin=remembered["pin"])["status"] == "pending",
+                  "late evidence left a usable old pin")
+            check(earlier("read", anchor=PRECISE, day=NEXT_SECOND)["action_status"] == "verify_change",
+                  "the unconfirmed same-day change was usable")
+        confirm(NEXT_SECOND, replacement)
+        with self.session(True) as later:
+            before = later("read", anchor=PRECISE, day="2020-04-04T16:20:29Z")
+            after = later("read", anchor=PRECISE, day=NEXT_SECOND)
+            frozen = later("read", anchor=PRECISE, day=NEXT_SECOND, known_at=known)
+            check(before["value"] == "morning window" and before["until"] == NEXT_SECOND
+                  and after["value"] == "evening window", "same-day effective transition changed")
+            check(frozen["value"] == "morning window" and "pin" not in frozen,
+                  "later evidence silently rewrote previous knowledge or issued an action pin")
+        self.checks.append("exact_effective_second_and_separate_knowledge")
+
     def recovery(self):
         kit, archive = str(self.root/"key"), str(self.root/"archive")
         self.admin("kit", path=kit)
@@ -410,6 +456,10 @@ class Trial:
         check(answer["value"] == "green", "restored conclusion wrong")
         check(self.command("send", {"action": "read", "anchor": KEY, "day": EARLY})["value"] == "navy",
               "lost reviewed Markdown correction")
+        first = self.command("send", {"action":"read","anchor":PRECISE,"day":FIRST_SECOND})
+        next_value = self.command("send", {"action":"read","anchor":PRECISE,"day":NEXT_SECOND})
+        check(first["value"] == "morning window" and next_value["value"] == "evening window",
+              "the restored exact effective timeline changed")
         self.checks.append("revoke_backup_paused_restore_resume")
 
     def run(self):
@@ -427,6 +477,7 @@ class Trial:
         self.tasks()
         self.confidence()
         self.review_backlog()
+        self.precise_history()
         self.recovery()
         check(list(self.work.iterdir()) == [fixture] and fixture.read_bytes() == contents, "project was modified")
         self.checks.append("business_project_unchanged")
