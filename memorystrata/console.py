@@ -74,6 +74,24 @@ class Console:
         require(name(key), "请使用不超过 64 位的小写英文、数字、点、横线或下划线")
         return key
 
+    def known_fields(self, prefix, version):
+        require(name(prefix) and len(prefix) >= 3, "请至少输入 3 位有效的字段前缀")
+        require(self.w.active(), "此工作区的授权已变更，请重新打开")
+        b = self.w.broker.stores["private"].read(version=version)
+        keys = sorted({key[1] for key, uid in b.reviews.items()
+                       if key[0] == self.scope and key[1].startswith(prefix)
+                       and b.events[uid]["data"]["choose"] is not None})
+        require(self.w.active(), "此工作区的授权已变更，请重新打开")
+        if not keys:
+            self.say("没有匹配的已审字段。可以换个前缀或直接输入字段名。")
+            return None
+        self.say("这些只是本作用域曾人工采信的字段，不代表本原件与它们相关。")
+        for i, key in enumerate(keys[:12], 1):
+            self.say(f"{i}. {key}")
+        if len(keys) > 12:
+            self.say("只列前 12 个匹配，可以换更具体的前缀。")
+        return self.choose(keys[:12], "明确选用已有字段的编号，留空返回手输：")
+
     def choose(self, items, prompt="输入编号，留空返回："):
         value = self.ask(prompt).strip()
         if not value:
@@ -240,9 +258,13 @@ class Console:
         if not keys:
             self.say("没有预先限定字段。请列完原件涉及的长期判断；不能确认时退出，不要关闭待核。")
             while len(keys) < 16:
-                key = self.ask("受影响的记忆键，留空结束：").strip()
+                key = self.ask("受影响的记忆键；/前缀查已有字段；留空结束：").strip()
                 if not key:
                     break
+                if key.startswith("/"):
+                    key = self.known_fields(key[1:], version)
+                    if key is None:
+                        continue
                 require(name(key) and key not in keys, "字段无效或重复")
                 keys.append(key)
         if not keys:

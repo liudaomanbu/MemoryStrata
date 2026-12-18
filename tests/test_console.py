@@ -115,6 +115,53 @@ class OperatorConsole(unittest.TestCase):
         self.assertEqual(self.client.call(ask())["status"], "absent")
         self.assertEqual(self.client.call({**ask(), "anchor": "coats"})["status"], "absent")
 
+    def test_unknown_fields_can_reuse_only_owner_checked_names_without_auto_approval(self):
+        self.client.call({**suggest("old-name", "prior-private-room-value"), "anchor":"agenda.room"})
+        self.enter("1", "1", "1", "checked", "YES", "")
+        self.client.call({**suggest("denied-name", "prior-private-backup-value"), "anchor":"agenda.backup"})
+        self.enter("1", "1", "NO", "rejected", "YES", "")
+        self.client.call({**suggest("guess-name", "unreviewed-private-guess"), "anchor":"agenda.model-guess"})
+        original = "Future events will use the second hall only when it is reserved."
+        new = self.client.call({"action":"capture", "id":"fresh-original", "text":original})
+        store = self.w.broker.stores["private"]
+        version = store.read().version
+        shown = self.enter("4", "1", "P", "/agenda", "", "", "")
+        self.assertIn("1. agenda.room", shown)
+        self.assertNotIn("agenda.backup", shown)
+        self.assertNotIn("agenda.model-guess", shown)
+        self.assertNotIn("prior-private-room-value", shown)
+        self.assertNotIn("unreviewed-private-guess", shown)
+        self.assertEqual(store.read().version, version)
+        self.assertIn(new["receipt"], store.read().queue)
+        shown = self.enter("4", "1", "P", "/agenda", "1", "", "1", DAY, "YES", "")
+        self.assertIn("全部候选", shown)
+        b = store.read()
+        self.assertEqual(b.version, version+1)
+        self.assertEqual(b.raw[new["receipt"]]["targets"], [])
+        self.assertEqual(b.raw[new["receipt"]]["text"], original)
+        fresh = [c for c in b.claims.values() if c["receipt"] == new["receipt"]]
+        self.assertEqual(len(fresh), 1)
+        self.assertEqual((fresh[0]["key"], fresh[0]["fragment"]), (("unit","agenda.room",DAY), original))
+        self.assertNotEqual(self.client.call({**ask(), "anchor":"agenda.room"}).get("value"), original)
+
+    def test_known_fields_never_list_other_scope_or_future_reviews(self):
+        from test_journal import DAY as filed_day, receipt, review
+        cfg = default_config("unit")
+        cfg["scopes"]["other"] = "private"
+        isolated = Workspace.create(self.root/"two-scopes", cfg)
+        store = isolated.broker.stores["private"]
+        first = receipt("foreign", "foreign", "agenda.foreign")
+        first += [review("foreign", ["foreign"], uid="foreign-review", anchor="agenda.foreign")]
+        store.commit([{**e, "scope":"other"} for e in first])
+        own = receipt("own", "own", "agenda.own")
+        own += [review("own", ["own"], uid="own-review", anchor="agenda.own", when=filed_day)]
+        store.commit(own)
+        output = []
+        console = Console(isolated, "unit", ask=lambda _: "1", say=output.append)
+        self.assertIsNone(console.known_fields("agenda", 3))
+        self.assertEqual(console.known_fields("agenda", 6), "agenda.own")
+        self.assertNotIn("agenda.foreign", "\n".join(output))
+
     def test_task_and_pause(self):
         self.enter("6", "one", "finish", "", "2", "begin", "YES", "")
         self.enter("6", "one", "5", "verified", "YES", "")
