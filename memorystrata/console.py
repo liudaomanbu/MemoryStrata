@@ -278,7 +278,7 @@ class Console:
             quote = self.choose(options, f"{key} 取哪一段？留空取消所有更改：")
             if quote is None:
                 return
-            day = self.ask(f"{key} 的已核实生效日 YYYY-MM-DD（留空表示未知）：").strip() or "unknown"
+            day = self.ask(f"{key} 的已核实生效日 YYYY-MM-DD 或原文明确标出的 UTC 秒时刻（留空表示未知）：").strip() or "unknown"
             require(day == "unknown" or effective_time(day), "日期无效")
             proposals.append({"id": uid(), "anchor": key, "when": day,
                               "fragment": quote, "value": quote, "grade": "reported"})

@@ -162,6 +162,20 @@ class OperatorConsole(unittest.TestCase):
         self.assertEqual(console.known_fields("agenda", 6), "agenda.own")
         self.assertNotIn("agenda.foreign", "\n".join(output))
 
+    def test_manual_passage_can_propose_an_explicit_utc_second_but_not_guess_one(self):
+        at = "2032-03-18T10:11:12Z"
+        original = "Final theatre schedule takes effect at "+at+"."
+        source = self.client.call({"action":"capture", "id":"precise-original", "text":original})
+        ledger = self.w.broker.stores["private"]
+        before = ledger.read().version
+        self.enter("4", "1", "P", "schedule", "", "1", "2032-03-18T10:11:13Z", "YES", "")
+        self.assertEqual(ledger.read().version, before)
+        self.assertIn(source["receipt"], ledger.read().queue)
+        result = self.enter("4", "1", "P", "schedule", "", "1", at, "YES", "")
+        self.assertIn("全部候选", result)
+        self.assertEqual(ledger.read().version, before+1)
+        self.assertEqual(ledger.read().effective(("unit","schedule",at))["status"], "candidate")
+
     def test_task_and_pause(self):
         self.enter("6", "one", "finish", "", "2", "begin", "YES", "")
         self.enter("6", "one", "5", "verified", "YES", "")
