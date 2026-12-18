@@ -172,7 +172,7 @@ class Broker:
     def _route(self, books, scope, anchor):
         levels = {self.defaults[scope]}
         for level, b in books.items():
-            if b.pending(scope, anchor) or any(k[:2] == (scope, anchor) for k in b.by_key):
+            if b.pending(scope, anchor) or b.slots(scope, anchor):
                 levels.add(level)
         return sorted(levels, key=rank)
 
@@ -192,8 +192,8 @@ class Broker:
             if result["status"] == "disputed" and "from" not in result:
                 return {"status": "disputed"}, level
             # Explicit stops/expired intervals still cut off older partitions.
-            points = [c for k, c in b.cards.items() if k[:2] == (scope, anchor)
-                      and k[2] <= valid_at and c["status"] in ("ready", "disputed")]
+            points = [b.cards[k] for k in b.slots(scope, anchor) if k[2] <= valid_at
+                      and b.cards[k]["status"] in ("ready", "disputed")]
             if points:
                 point = max(points, key=lambda c: c["when"])
                 candidates.append((point["when"], item, result))
@@ -208,9 +208,9 @@ class Broker:
         if result["status"] != "ready":
             return {"status": "absent"}, level
         answer = {k: v for k, v in result.items() if k != "version"}
-        boundaries = [k[2] for l in needed for k, c in books[l].cards.items()
-                      if k[:2] == (scope, anchor) and k[2] != "unknown" and k[2] > valid_at
-                      and c["status"] in ("ready", "disputed")]
+        boundaries = [k[2] for l in needed for k in books[l].slots(scope, anchor)
+                      if k[2] != "unknown" and k[2] > valid_at
+                      and books[l].cards[k]["status"] in ("ready", "disputed")]
         if answer["until"]:
             boundaries.append(answer["until"])
         answer["until"] = min(boundaries) if boundaries else None

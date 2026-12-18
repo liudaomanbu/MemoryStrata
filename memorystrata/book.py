@@ -116,8 +116,11 @@ class Book:
         self._review_prefixes = _ReviewPrefixes()
         self.raw = {}
         self.queue = {}
+        self._pending_counts = defaultdict(int)
         self.claims = {}
         self.by_key = defaultdict(list)
+        self._slots = defaultdict(list)
+        self._corrections_by_target = defaultdict(set)
         self.zones = {}
         self.removed = set()
         self.reviews = {}
@@ -172,6 +175,8 @@ class Book:
             current = self.settle(key)
             if current != previous:
                 self.cards[key] = current
+                if previous is None:
+                    self._slots[key[:2]].append(key)
                 changed[key] = current
                 if previous is None or current["status"] != previous["status"]:
                     self.transitions.append({"key": list(key), "at": at, "version": self.version,
@@ -206,6 +211,8 @@ class Book:
             attachment(raw["attachment"])
         self.raw[uid] = raw
         self.queue[uid] = {"status": "received", "seq": len(self.raw)}
+        for anchor in raw["targets"] or [None]:
+            self._pending_counts[scope, anchor] += 1
         return set()
 
     def _assess(self, uid, scope, data):
@@ -221,6 +228,11 @@ class Book:
             return set()
         raw = self.raw[rid]
         del self.queue[rid]
+        for anchor in raw["targets"] or [None]:
+            idx = scope, anchor
+            self._pending_counts[idx] -= 1
+            if not self._pending_counts[idx]:
+                del self._pending_counts[idx]
         touched = set()
         for proposal in claims:
             check_claim(proposal, raw)
@@ -235,8 +247,9 @@ class Book:
             self.by_key[key].append(c)
             touched.add(key)
             # A later arrival can resolve a previously missing correction target.
-            touched.update(previous["key"] for previous in self.claims.values()
-                           if cid in previous.get("replaces", []))
+            touched.update(self._corrections_by_target.get(cid, ()))
+            for target in c.get("replaces", ()):
+                self._corrections_by_target[target].add(key)
         return touched
 
     def _withdraw(self, uid, scope, data):
@@ -322,9 +335,11 @@ class Book:
         return {k for k in self.by_key if k[:2] == key}
 
     def pending(self, scope, anchor):
-        return any(self.events[uid]["scope"] == scope and
-                   (not self.raw[uid]["targets"] or anchor in self.raw[uid]["targets"])
-                   for uid in self.queue)
+        return bool(self._pending_counts.get((scope, None)) or self._pending_counts.get((scope, anchor)))
+
+    def slots(self, scope, anchor):
+        """Only cards replayed from this specific scope and anchor."""
+        return tuple(self._slots.get((scope, anchor), ()))
 
     def progress(self):
         return {"head": len(self.raw), "scanned": self.scanned, "gaps": sorted(
@@ -465,10 +480,11 @@ class Book:
         Compare against the actual proposition, not a query's inferred next
         boundary. An event is a point even though its projection has an end.
         """
-        for key, card in self.cards.items():
+        for key in self.slots(scope, anchor):
             undated = key[2] == "unknown"
-            if key[:2] != (scope, anchor) or not (undated or confirmed["when"] <= key[2] <= day):
+            if not (undated or confirmed["when"] <= key[2] <= day):
                 continue
+            card = self.cards[key]
             estimate = card["estimate"]
             for c in self.unreviewed(key):
                 if ((c.get("until") and day >= c["until"]) or
@@ -526,10 +542,8 @@ class Book:
         if self.pending(scope, anchor):
             return {**answer, "status": "pending"}
         points = []
-        for key in self.cards:
+        for key in self.slots(scope, anchor):
             card = self.effective(key)
-            if key[:2] != (scope, anchor):
-                continue
             if key[2] == "unknown" and card["status"] in ("disputed", "pending"):
                 return {**answer, "status": card["status"]}
             if card["status"] in ("ready", "disputed", "pending") and key[2] != "unknown":
