@@ -4,7 +4,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from .book import date_ok, name, text
+from .book import name, text
+from .ledger import effective_time
 from .intake import _selected
 from .journal import parse, stable
 from .operator import _draft, _stamp
@@ -13,7 +14,7 @@ from .wire import Invalid, require, sha
 
 
 def _baseline(w, book, scope, anchor, day):
-    require(name(anchor) and date_ok(day), "choose an anchor and its effective date")
+    require(name(anchor) and effective_time(day), "choose an anchor and its effective date")
     current = book.query(scope, anchor, day)
     require(current["status"] == "ready" and current["kind"] == "state"
             and current["from"] == day, "choose an accepted state at its exact boundary")

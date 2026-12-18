@@ -151,6 +151,42 @@ class UseGuard(unittest.TestCase):
         self.assertNotIn("West", str(row))
         self.assertEqual(g.recheck(high, row["pin"], NEXT), VERIFY)
 
+    def test_owner_dates_a_proposal_without_retyping_or_auto_approving(self):
+        claim = self.propose("old-date-unset", "West", "unknown")
+        admin = lambda action, **p: operate(self.w, "unit", {"action": action, **p})
+        slot = {"anchor": "hall", "when": "unknown"}
+        seen = admin("review", **slot)
+        draft = {"anchor": "hall", "when": NEXT, "claim": claim, "ticket": seen["ticket"],
+                 "reason": "Read the signed schedule; effective 2 January"}
+        self.assertEqual(self.c.call({"action":"date-candidate", **draft}), {"status":"denied"})
+        with self.assertRaises(Invalid):
+            admin("date-candidate", **{**draft, "when": "tomorrow"})
+        self.propose("concurrent", "More", NEXT, key="other")
+        with self.assertRaisesRegex(Invalid, "stale"):
+            admin("date-candidate", **draft)
+        draft["ticket"] = admin("review", **slot)["ticket"]
+        journal = self.w.broker.stores["private"]
+        before = journal.read()
+        original_rid = before.claims[claim]["receipt"]
+        dated = admin("date-candidate", **draft)
+        self.assertEqual(dated["status"], "dated_candidate")
+        self.assertEqual(admin("date-candidate", **draft), {**dated, "status": "already_dated"})
+        with self.assertRaises(Invalid):
+            admin("date-candidate", **{**draft, "reason": "a different reason cannot reuse confirmation"})
+        replayed = journal.read()
+        self.assertEqual(replayed.version, before.version+3)
+        self.assertEqual(replayed.events[original_rid], before.events[original_rid])
+        self.assertEqual(replayed.raw[dated["receipt"]]["trace"], before.raw[original_rid]["trace"])
+        self.assertIn(original_rid, replayed.raw[dated["receipt"]]["text"])
+        self.assertIn(draft["reason"], replayed.raw[dated["receipt"]]["text"])
+        self.assertIn(claim, replayed.removed)
+        self.assertEqual(replayed.claims[dated["claim"]]["fragment"], before.claims[claim]["fragment"])
+        self.assertEqual(self.read()["value"], "East")
+        self.assertEqual(self.check(self.read()), VERIFY)
+        self.decide(NEXT, dated["claim"])
+        self.assertEqual(self.read(DAY)["value"], "East")
+        self.assertEqual(self.read(NEXT)["value"], "West")
+
 
 class Applicability(unittest.TestCase):
     def flagged(self, rows, day=NEXT):

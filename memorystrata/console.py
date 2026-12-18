@@ -5,11 +5,13 @@ from copy import deepcopy
 from datetime import date
 import json
 from pathlib import Path
+import re
 from secrets import token_hex
 import sys
 import unicodedata
 
-from .book import date_ok, name, text
+from .book import name, text
+from .ledger import effective_time
 from .client import Client
 from .operator import operate
 from .wire import Invalid, require
@@ -47,8 +49,8 @@ class Console:
         return self.owner("submit", expected=version, events=events)
 
     def day(self):
-        day = self.ask("实际生效日 YYYY-MM-DD（留空为今天）：").strip() or date.today().isoformat()
-        require(date_ok(day), "日期无效")
+        day = self.ask("实际生效日 YYYY-MM-DD 或 UTC 秒时刻（留空为今天）：").strip() or date.today().isoformat()
+        require(effective_time(day), "日期无效")
         return day
 
     def anchor(self):
@@ -98,11 +100,27 @@ class Console:
             self.say("  引文："+show(row["fragment"]))
             self.original(row["receipt"])
         if when == "unknown":
-            self.say("生效日未定，不能确认。可以用 W 撤回原提议，查清日期后再添加。")
+            self.say("生效日未定，不能确认。D 补已核实的生效日；W 撤回原提议。")
         else:
             self.say("数字：认可其中一条；NO：驳回这一组；W：撤回其中一条依据。")
         action = self.ask("请输入选择，留空保持原状：").strip()
         if not action:
+            return
+        if action == "D" and when == "unknown":
+            selected = self.choose(items, "给哪条原文补生效日？输入编号，留空返回：")
+            if not selected:
+                return
+            require(selected["id"] in card["active"] and selected["direction"] == "for",
+                    "该依据不能用于补日期")
+            day = self.ask("输入已核实的生效日 YYYY-MM-DD 或 UTC 秒时刻；留空不改：").strip()
+            if not day:
+                return
+            require(effective_time(day), "日期无效")
+            reason = self.ask("填写可回查的日期证据；留空取消：").strip()
+            if reason and self.agree(f"{anchor} / {day}：仅补日期，暂不作正式裁决？"):
+                self.owner("date-candidate", anchor=anchor, claim=selected["id"], when=day,
+                           ticket=info["ticket"], reason=reason)
+                self.say("已保留原引用并加入带日期的候选。请从待审列表单独确认是否采信。")
             return
         withdrawal = action == "W"
         require(withdrawal or when != "unknown", "未核实日期不能确认")
@@ -157,8 +175,14 @@ class Console:
         if receipt:
             raw = self.original(receipt)
             original = raw["data"]["text"]
-            choice = self.ask("输入 F 提一条判断，N 确认不含长期信息，留空取消：").strip()
+            choice = self.ask("P 选原文逐项补提，F 单字段，N 确认不含长期信息，留空取消：").strip()
+            if choice == "P":
+                self.review_passages(raw, version)
+                return
             if choice not in ("F", "N"):
+                return
+            if choice == "F" and len(raw["data"]["targets"]) > 1:
+                self.say("原件涉及多个已声明字段。请用 P 一起复核，避免漏掉其他字段。")
                 return
             if choice == "N":
                 if self.agree("确认已阅原件，没有需要记忆的内容？"):
@@ -185,6 +209,47 @@ class Console:
         self.submit(version, events)
         self.say("已记录提议。下方单独确认是否采信；不确认不会抹掉已提交的原件和候选。")
         self.review(key, day)
+
+    def review_passages(self, raw, version):
+        """Owner-only fallback for explicitly checked ordinary text."""
+        source = raw["data"]
+        require(not source.get("authority") and not
+                ({"attachment", "reader", "source"} & source.keys()),
+                "只支持未经标定的普通文本；特殊来源须用独立审核流程")
+        original = source["text"]
+        sections = [part.strip() for part in re.split(r"\r?\n[ \t]*\r?\n+", original) if part.strip()]
+        options = [original]+[x for x in sections[:16] if x != original]
+        keys = list(source["targets"])
+        require(len(keys) <= 16, "字段过多，请分开核对原件")
+        if not keys:
+            self.say("没有预先限定字段。请列完原件涉及的长期判断；不能确认时退出，不要关闭待核。")
+            while len(keys) < 16:
+                key = self.ask("受影响的记忆键，留空结束：").strip()
+                if not key:
+                    break
+                require(name(key) and key not in keys, "字段无效或重复")
+                keys.append(key)
+        if not keys:
+            return
+        self.say("1. 采用整份原文；若限定词分散，请选这一项。")
+        for number, part in enumerate(options[1:], 2):
+            label = part[:230]+("…" if len(part) > 230 else "")
+            self.say(f"{number}. 第 {number-1} 段：{show(label)}")
+        proposals = []
+        for key in keys:
+            quote = self.choose(options, f"{key} 取哪一段？留空取消所有更改：")
+            if quote is None:
+                return
+            day = self.ask(f"{key} 的已核实生效日 YYYY-MM-DD（留空表示未知）：").strip() or "unknown"
+            require(day == "unknown" or effective_time(day), "日期无效")
+            proposals.append({"id": uid(), "anchor": key, "when": day,
+                              "fragment": quote, "value": quote, "grade": "reported"})
+        for proposal in proposals:
+            self.say(proposal["anchor"]+" / "+proposal["when"]+"： "+show(proposal["value"]))
+        if self.agree("原件影响的字段已全部复核，按上表写入候选，本次不批准任何结论？"):
+            self.submit(version, [{"id": uid(), "op": "assess", "data": {
+                "receipt": raw["id"], "claims": proposals, "outcome": "ok"}}])
+            self.say("全部候选已写入同一个原件回执。用待审列表核对；日期未知不会沿用今天。")
 
     def pending(self):
         rows = self.owner("queue")["pending"]

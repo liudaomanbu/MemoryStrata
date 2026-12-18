@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from .book import challenges, exact, name, text
+from .ledger import effective_time, exact_effective
 from .journal import same_submission, stable
 from .recall import Lexicon, Navigator, review_queue
 from .recovery import Kit
@@ -34,6 +35,49 @@ def _stamp(book, scope, uid, op, data):
     if old and not same_submission(event, old):
         raise Reuse("owner request changed on retry")
     return event
+
+
+def _date_candidate(w, book, level, scope, data):
+    exact(data, "anchor claim when ticket reason")
+    anchor, cid, when, ticket, reason = (data[k] for k in ("anchor", "claim", "when", "ticket", "reason"))
+    require(not protected(level) and name(anchor) and name(cid) and effective_time(when)
+            and text(ticket) and text(reason) and len(reason) <= 4096,
+            "verified date and reason required")
+    pending = book.claims.get(cid)
+    require(pending and pending["key"] == (scope, anchor, "unknown")
+            and pending["kind"] in ("state", "pattern") and pending["direction"] == "for",
+            "select an undated standing proposal in this scope")
+    raw = book.raw[pending["receipt"]]
+    require(not raw.get("authority") and "attachment" not in raw, "owner text proposal required")
+    base = "date-"+sha(stable([w.identity, w.policy, level, scope, ticket]))[:44]
+    sourced = base+"-source"
+    proposal = base+"-claim"
+    # Retain the source and cited wording. The newly checked date is the
+    # operator's evidence, not something retroactively attributed to the
+    # original source. The two receipts share one lineage, never two votes.
+    material = (f"Operator-verified effective date: {when}\n"
+                f"Source receipt: {pending['receipt']}\n"
+                f"Date evidence: {reason}\n\n{pending['fragment']}")
+    require(len(material) <= 65536, "select a smaller complete quoted passage")
+    capture = {"origin": "owner-date-review", "edition": "v1", "text": material, "targets": [anchor],
+               "trace": raw.get("trace", pending["receipt"]), "timezone": book.zones[scope, anchor]}
+    cited = {"id": proposal, "anchor": anchor, "when": when, "grade": "reported",
+             "kind": pending["kind"], "value": pending["value"],
+             "fragment": material if exact_effective(when) else pending["fragment"]}
+    assess = {"receipt": sourced, "outcome": "ok", "claims": [cited]}
+    withdraw = {"actor": "owner", "claims": [cid], "reason": f"Effective date reviewed in {sourced}."}
+    events = [_stamp(book, scope, eid, op, body) for eid, op, body in (
+        (sourced, "capture", capture), (base+"-assessment", "assess", assess),
+        (base+"-withdrawal", "withdraw", withdraw))]
+    recorded = [e["id"] in book.events for e in events]
+    result = {"receipt": sourced, "claim": proposal, "anchor": anchor, "when": when}
+    if all(recorded):
+        return {**result, "status": "already_dated"}
+    require(not any(recorded), "incomplete date review identity")
+    draft = _draft(w, book, level, scope, anchor, "unknown")
+    require(ticket == draft["ticket"] and cid in draft["card"]["active"], "stale date review ticket")
+    w.owner(level, events, expected=book.version)
+    return {**result, "status": "dated_candidate"}
 
 
 def operate(w: Workspace, scope, request):
@@ -109,6 +153,8 @@ def operate(w: Workspace, scope, request):
     if op == "review":
         exact(data, "anchor when")
         return _draft(w, b, level, scope, **data)
+    if op == "date-candidate":
+        return _date_candidate(w, b, level, scope, data)
     if op == "decide":
         exact(data, "anchor when ticket choose reason")
         require(text(data["ticket"]) and text(data["reason"]), "confirmation required")

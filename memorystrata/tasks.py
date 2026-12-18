@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 from .book import date_ok, exact, name, text
+from .ledger import effective_time
 from .wire import require
 
 PHASES = ("exploring", "planned", "active", "awaiting_evidence", "paused", "completed", "dropped")
 TERMINAL = ("completed", "dropped")
+EXACT_ACCEPTANCE = "utc-second-v1"
 
 
 def validate_report(data):
@@ -31,8 +33,18 @@ def validate_report(data):
                 "more than one field at the same location")
 
 
+def uses_exact_acceptance(book, scope, data):
+    if (not name(scope) or type(data) is not dict or data.get("phase") != "completed"
+            or not name(data.get("task"))):
+        return False
+    prior = book.tasks.get((scope, data["task"]))
+    requirements = prior["requirements"] if prior else data.get("requirements", {})
+    return type(requirements) is dict and any(
+        (scope, anchor) in book._precise_slots for anchor in requirements)
+
+
 def update(book, uid, scope, data, *, publish=False):
-    exact(data, "task phase previous reason", "goal requirements match confirm reopen")
+    exact(data, "task phase previous reason", "goal requirements match confirm reopen acceptance_clock")
     tid, phase = data["task"], data["phase"]
     require(name(tid) and phase in PHASES and text(data["reason"]), "invalid task")
     task = book.tasks.get((scope, tid))
@@ -57,11 +69,18 @@ def update(book, uid, scope, data, *, publish=False):
             task["generation"] = uid
     if phase == "awaiting_evidence":
         require(task["requirements"], "name the expected evidence")
+    modern_clock = "acceptance_clock" in data
+    if modern_clock or (publish and uses_exact_acceptance(book, scope, data)):
+        require(data.get("acceptance_clock") == EXACT_ACCEPTANCE and uses_exact_acceptance(book, scope, data),
+                "invalid task acceptance clock")
     if phase == "completed":
         require(data.get("confirm") is True, "a milestone does not complete the task")
-        # Keep the rules for replaying original historical events. Latest
-        # publication and status must additionally agree with memory_check.
-        require(not missing(book, task, book.events[uid]["at"][:10], for_use=publish),
+        at = book.events[uid]["at"]
+        # Older events keep their original date-only replay. New precise
+        # acceptances are pinned to the actual publication second, not to a
+        # date supplied by the tool caller. Date-only dependencies stay coarse.
+        require(not missing(book, task, at[:10], for_use=publish or modern_clock,
+                            observed_at=at[:19]+"Z" if modern_clock else None),
                 "acceptance criteria not met")
     task.update(event=uid, phase=phase, reason=data["reason"])
     task["history"].append(uid)
@@ -73,15 +92,16 @@ def _matches(rec, match):
             and match["start"] <= rec["sampled"] <= match["end"])
 
 
-def missing(book, task, day, *, for_use=False):
+def missing(book, task, day, *, for_use=False, observed_at=None):
     todo = []
     scope = task["scope"]
     for key, wanted in task["requirements"].items():
-        result = book.query(scope, key, day)
+        at = observed_at if observed_at is not None and (scope, key) in book._precise_slots else day
+        result = book.query(scope, key, at)
         if result["status"] != "ready":
             todo.append(key)
             continue
-        if for_use and book.requires_verification(scope, key, day,
+        if for_use and book.requires_verification(scope, key, at,
                                                  book.effective((scope, key, result["from"]))):
             todo.append(key)
             continue
@@ -115,7 +135,7 @@ def missing(book, task, day, *, for_use=False):
 
 
 def status(book, scope, task_id, day):
-    require(date_ok(day) and (scope, task_id) in book.tasks, "unknown task")
+    require(effective_time(day) and (scope, task_id) in book.tasks, "unknown task")
     task = book.tasks[scope, task_id]
     todo = missing(book, task, day, for_use=True)
     phase = task["phase"]

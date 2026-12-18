@@ -66,6 +66,33 @@ class OperatorConsole(unittest.TestCase):
         self.enter("4", "1", "N", "YES", "")
         self.assertEqual(self.client.call(ask())["value"], "A")
 
+    def test_review_passages_cannot_partially_close_a_multi_field_original(self):
+        first = "Use the west hall only by reservation."
+        second = "Coat room is closed if the staff are away."
+        original = first+"\n\n"+second
+        # Operator-predeclared fields, not hints supplied by an automated client.
+        self.w.owner("private", [{
+            "id": "original", "at": "2026-01-01T00:00:00Z", "scope": "unit", "op": "capture", "data": {
+                "origin": "owner-file", "edition": "v1", "text": original,
+                "targets": ["channel", "coats"]}}],
+            expected=0)
+        self.assertIn("涉及多个", self.enter("4", "1", "F", ""))
+        self.assertIn("第 2 段", self.enter("4", "1", "P", "2", "", "", ""))
+        self.assertEqual(self.client.call(ask())["status"], "pending")
+        self.assertEqual(self.w.broker.stores["private"].read().version, 1)
+        self.enter("4", "1", "P", "2", "", "3", DAY, "", "")
+        self.assertEqual(self.w.broker.stores["private"].read().version, 1)
+        self.assertIn("全部候选", self.enter("4", "1", "P", "2", "", "3", DAY, "YES", ""))
+        book = self.w.broker.stores["private"].read()
+        self.assertEqual(book.version, 2)
+        self.assertEqual(book.raw["original"]["text"], original)
+        self.assertEqual({(c["key"][1], c["key"][2], c["fragment"], c["value"], c["receipt"])
+                          for c in book.claims.values()},
+                         {("channel", "unknown", first, first, "original"),
+                          ("coats", DAY, second, second, "original")})
+        self.assertEqual(self.client.call(ask())["status"], "absent")
+        self.assertEqual(self.client.call({**ask(), "anchor": "coats"})["status"], "absent")
+
     def test_task_and_pause(self):
         self.enter("6", "one", "finish", "", "2", "begin", "YES", "")
         self.enter("6", "one", "5", "verified", "YES", "")
@@ -106,6 +133,17 @@ class OperatorConsole(unittest.TestCase):
         self.assertNotIn("prior_decision", operate(reopened, "unit", {**same, "when": "2033-07-01"}))
         self.client.call({**suggest("other-field", "enter on the west side"), "anchor": "other"})
         self.assertNotIn("prior_decision", operate(reopened, "unit", {**same, "anchor": "other"}))
+
+    def test_undated_candidate_has_a_separate_dating_confirmation(self):
+        self.client.call({**suggest("undated", "West"), "day": "unknown"})
+        before = operate(self.w, "unit", {"action": "status"})["version"]
+        self.enter("1", "1", "D", "1", DAY, "", "")
+        self.assertEqual(operate(self.w, "unit", {"action": "status"})["version"], before)
+        output = self.enter("1", "1", "D", "1", DAY, "Checked the approved schedule", "YES", "")
+        self.assertIn("已保留原引用", output)
+        self.assertEqual(self.client.call(ask())["status"], "absent")
+        self.assertIn("已记录裁决", self.enter("1", "1", "1", "checked separately", "YES", ""))
+        self.assertEqual(self.client.call(ask())["value"], "West")
 
     def test_owner_backup(self):
         self.enter("7", str(self.root/"kit"), "YES", str(self.root/"daily"), "YES", "")
