@@ -112,10 +112,20 @@ def import_git(path, payload):
     return commit
 
 
+def _pinned_commit(path):
+    return _git(path, "rev-parse", "--verify", REF).strip().decode("ascii")
+
+
 def pinned_git(path):
-    """Read one physically pinned verified view and its local ref token."""
-    oid = _git(path, "rev-parse", "--verify", REF).strip().decode("ascii")
+    """Read one physically pinned verified portable view and its local ref token."""
+    oid = _pinned_commit(path)
     return oid, _read(path, oid)
+
+
+def pinned_snapshot(path):
+    """Use the same verified tree, without reparsing its freshly encoded envelope."""
+    oid = _pinned_commit(path)
+    return oid, snapshot_archive(archive_bytes(path, oid))
 
 
 def _publish_git(path, snapshot, expected, *, after=0):
