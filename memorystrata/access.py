@@ -19,6 +19,10 @@ from .wire import Invalid, require, sha
 
 from .security import DENIED, PENDING, ORDER, highest, protected, rank, screen, utc
 
+MAX_VERIFIED_TREE_BYTES = 16 * 1024 * 1024
+MAX_DIRECT_ENTRIES = 32
+MAX_DIRECT_BYTES = 8192
+
 
 @dataclass(frozen=True)
 class Profile:
@@ -63,6 +67,7 @@ class Session:
     refused: set = field(default_factory=set)
     pins: dict = field(default_factory=dict)
     snapshots: dict = field(default_factory=dict)
+    direct_reads: dict = field(default_factory=dict)
 
 
 class Broker:
@@ -104,6 +109,7 @@ class Broker:
             self._verified.clear()
             session.pins.clear()
             session.snapshots.clear()
+            session.direct_reads.clear()
             self.approvals = {k: v for k, v in self.approvals.items() if v[0] != session.nonce}
 
     def authorize(self, session, scope, level, *, allow):
@@ -122,10 +128,13 @@ class Broker:
                 session.granted.discard(key)
             session.pins.clear()
             session.snapshots.clear()
+            session.direct_reads.clear()
 
     def _live(self, s, scope):
         if not self.valid():
             self._verified.clear()
+            for issued in self.sessions.values():
+                issued.direct_reads.clear()
             return False
         return (type(s) is Session and self.sessions.get(s.nonce) is s
                 and scope in s.profile.scopes and scope in self.defaults)
@@ -138,18 +147,23 @@ class Broker:
             return {"status": "permission_required", "required_level": level}
         return None
 
-    def _snapshot(self, known_at=None):
+    def _archive(self, level):
+        path = self.stores[level].path
+        oid = _git(path, "rev-parse", "--verify", REF).strip().decode("ascii")
+        return oid, archive_bytes(path, oid)
+
+    def _snapshot(self, known_at=None, *, preloaded=None):
         require(self.floors.keys() <= self.stores.keys(), "incomplete workspace")
         books, stamp = {}, {}
         allow_cache = known_at is None and bool(self.sessions) and not any(map(protected, self.stores))
-        for level, store in self.stores.items():
-            oid = _git(store.path, "rev-parse", "--verify", REF).strip().decode("ascii")
-            raw = archive_bytes(store.path, oid)
+        for level in self.stores:
+            oid, raw = (preloaded[level] if preloaded is not None and level in preloaded
+                        else self._archive(level))
             stamp[level] = oid
             # Same ref alone is not enough: a missing or damaged object must
             # fail closed even while the previous view is warm. Never persist
             # the verified view or share mutable objects with callers.
-            reuse = allow_cache and len(raw) <= 16 * 1024 * 1024
+            reuse = allow_cache and len(raw) <= MAX_VERIFIED_TREE_BYTES
             key = (oid, sha(raw), self.floors.get(level, 0), self.policy) if reuse else None
             cached = self._verified.get(level)
             if reuse and cached and cached[0] == key:
@@ -223,13 +237,39 @@ class Broker:
             answer["action_status"] = "verify_change"
         return answer, level
 
+    def _direct_view(self, session, scope, anchor, valid_at, known_at=None):
+        # Large ordinary projects cannot retain an entire replayed Book. A
+        # small authorized answer from this same live session is different:
+        # its exact pinned on-disk tar bytes must still be verified each time.
+        preloaded, fingerprint = None, None
+        key = (scope, anchor, valid_at)
+        if (known_at is None and self.stores.keys() == {"private"}
+                and self.defaults[scope] == "private" and not self._access(session, scope, "private")):
+            oid, raw = self._archive("private")
+            preloaded = {"private": (oid, raw)}
+            if len(raw) > MAX_VERIFIED_TREE_BYTES:
+                fingerprint = (self.policy, session.profile, oid, sha(raw), tuple(sorted(self.floors.items())))
+                saved = session.direct_reads.get(key)
+                if saved and saved[0] == fingerprint:
+                    return deepcopy(saved[1]), "private", {"private": oid}
+                session.direct_reads.pop(key, None)
+        books, stamp = self._snapshot(known_at, preloaded=preloaded)
+        result, level = self._resolve(session, books, scope, anchor, valid_at)
+        if (fingerprint is not None and level == "private" and result["status"] == "ready"
+                and len(stable(result)) <= MAX_DIRECT_BYTES and rank(screen(result)) <= rank(level)
+                and self._current(stamp)
+                and not self._access(session, scope, "private")):
+            if len(session.direct_reads) >= MAX_DIRECT_ENTRIES:
+                session.direct_reads.pop(next(iter(session.direct_reads)))
+            session.direct_reads[key] = (fingerprint, deepcopy(result))
+        return result, level, stamp
+
     def read(self, session, scope, anchor, valid_at, *, known_at=None):
         with self.lock:
             if not name(scope) or not name(anchor) or not effective_time(valid_at) or not self._live(session, scope):
                 return DENIED.copy()
             try:
-                books, stamp = self._snapshot(known_at)
-                result, level = self._resolve(session, books, scope, anchor, valid_at)
+                result, level, stamp = self._direct_view(session, scope, anchor, valid_at, known_at)
                 if not self._current(stamp) or not self._live(session, scope):
                     return PENDING.copy()
                 if level and result["status"] in ("ready", "disputed"):
@@ -257,10 +297,9 @@ class Broker:
             if date_used != valid_at:
                 return PENDING.copy()
             try:
-                books, now = self._snapshot()
+                fresh, _, now = self._direct_view(session, scope, anchor, valid_at)
                 if now != stamp or not self._current(now):
                     return PENDING.copy()
-                fresh, _ = self._resolve(session, books, scope, anchor, valid_at)
                 if fresh["status"] != "ready":
                     return fresh
                 if not self._current(now) or not self._live(session, scope) or sha(stable(fresh)) != digest:
