@@ -82,6 +82,33 @@ class ExtractionAudit(unittest.TestCase):
         self.assertFalse(reject.stdout)
         self.assertNotIn(self.plan["cases"][0]["receipt"].encode(),reject.stderr)
 
+    def test_exact_seconds_remain_distinct_and_positive_empty_settlement_is_visible(self):
+        first, second = (f"{DAY}T{clock}Z" for clock in ("08:00:00", "19:00:00"))
+        one = f"Effective {first} until {second}: west."
+        two = f"Effective {second}: east."
+        plain = "Only the east hall may be used after testing."
+        common = {"anchor": "hall", "kind": "state", "direction": "for", "qualifiers": []}
+        early = dict(common, when=first, until=second, values=["west"])
+        late = dict(common, when=second, values=["east"])
+        row = self.one("timed", one+" "+two, [early, late], settled=False)
+        self.one("silent", plain, [dict(common, when=DAY, values=[plain])])
+        self.one("waiting", plain+" Terms were confirmed.", [dict(common, when=DAY, values=[plain])],
+                 settled=False)
+        claims = [{"id": "from-morning", "anchor": "hall", "when": first, "until": second,
+                   "grade": "reported", "fragment": one, "value": "west"},
+                  {"id": "missed-instant", "anchor": "hall", "when": DAY,
+                   "grade": "reported", "fragment": two, "value": "east"}]
+        self.assertEqual(self.c.call({"action": "assess", "level": "private", "id": "timed-assess",
+                         "receipt": row["receipt"], "outcome": "ok", "claims": claims})["status"], "ok")
+        stats = evaluate(self.w, "sample", self.plan)["groups"]["random"]
+        self.assertEqual([stats[x] for x in ("complete_slots", "missing_slots", "extra_claims",
+                         "settled_empty_positives", "received_but_pending")], [1, 3, 1, 1, 1])
+        for inappropriate in (dict(early, until=DAY), dict(late, when=f"{DAY}T19:00:01Z")):
+            copy = deepcopy(self.plan)
+            copy["cases"][0]["expect"] = [inappropriate]
+            with self.assertRaises(Invalid):
+                evaluate(self.w, "sample", copy)
+
     def test_fails_closed_for_invalid_labels_or_scope(self):
         source=REF["values"][0]
         self.one("a",source,[REF],(source,source))
