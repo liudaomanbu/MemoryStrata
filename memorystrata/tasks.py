@@ -31,7 +31,7 @@ def validate_report(data):
                 "more than one field at the same location")
 
 
-def update(book, uid, scope, data):
+def update(book, uid, scope, data, *, publish=False):
     exact(data, "task phase previous reason", "goal requirements match confirm reopen")
     tid, phase = data["task"], data["phase"]
     require(name(tid) and phase in PHASES and text(data["reason"]), "invalid task")
@@ -59,7 +59,10 @@ def update(book, uid, scope, data):
         require(task["requirements"], "name the expected evidence")
     if phase == "completed":
         require(data.get("confirm") is True, "a milestone does not complete the task")
-        require(not missing(book, task, book.events[uid]["at"][:10]), "acceptance criteria not met")
+        # Keep the rules for replaying original historical events. Latest
+        # publication and status must additionally agree with memory_check.
+        require(not missing(book, task, book.events[uid]["at"][:10], for_use=publish),
+                "acceptance criteria not met")
     task.update(event=uid, phase=phase, reason=data["reason"])
     task["history"].append(uid)
     book.tasks[scope, tid] = task
@@ -70,12 +73,16 @@ def _matches(rec, match):
             and match["start"] <= rec["sampled"] <= match["end"])
 
 
-def missing(book, task, day):
+def missing(book, task, day, *, for_use=False):
     todo = []
     scope = task["scope"]
     for key, wanted in task["requirements"].items():
         result = book.query(scope, key, day)
         if result["status"] != "ready":
+            todo.append(key)
+            continue
+        if for_use and book.requires_verification(scope, key, day,
+                                                 book.effective((scope, key, result["from"]))):
             todo.append(key)
             continue
         if task["match"] is None:
@@ -110,7 +117,7 @@ def missing(book, task, day):
 def status(book, scope, task_id, day):
     require(date_ok(day) and (scope, task_id) in book.tasks, "unknown task")
     task = book.tasks[scope, task_id]
-    todo = missing(book, task, day)
+    todo = missing(book, task, day, for_use=True)
     phase = task["phase"]
     if phase == "completed" and todo:
         phase = "awaiting_evidence"

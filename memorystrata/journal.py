@@ -147,7 +147,7 @@ def attestation(book, event, level, *, original=None):
     return result
 
 
-def _append(snapshot, head, book, event):
+def _append(snapshot, head, book, event, *, publish=False):
     if event.get("op") == "review" and isinstance(event.get("data"), dict) and "attestation" in event["data"]:
         require(stable(event["data"]["attestation"]) == stable(attestation(book, event, head.level)),
                 "review receipt does not match the reviewed version")
@@ -155,7 +155,7 @@ def _append(snapshot, head, book, event):
     if event.get("op") == "capture" and isinstance(event.get("data"), dict) and "attachment" in event["data"]:
         require(protected(head.level) and event["data"].get("authority") is True,
                 "opaque media requires operator inspection in a restricted partition")
-    changed = book.accept(event)
+    changed = book.accept(event, publish=publish)
     req = _project(book, event, changed, head)
     ack = head.append(req)
     snapshot.setdefault("history", []).append({"request": req, "receipt": ack})
@@ -258,7 +258,7 @@ class Journal:
             if event.get("op") == "review" and isinstance(event.get("data"), dict):
                 if "attestation" not in event["data"]:
                     event["data"]["attestation"] = attestation(book, event, head.level)
-            replies.append(_append(snapshot, head, book, event))
+            replies.append(_append(snapshot, head, book, event, publish=True))
         if old == head.version:
             return replies
         require(book.cards == book.rerun(), "affected-key mismatch")

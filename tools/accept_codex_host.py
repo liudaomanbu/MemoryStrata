@@ -5,6 +5,7 @@ This optional check depends on the host version supporting the methods below.
 """
 import argparse
 from contextlib import contextmanager
+from errno import ENOTEMPTY, EEXIST
 import json
 import os
 from pathlib import Path
@@ -14,7 +15,7 @@ import subprocess as sp
 import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
-from time import monotonic
+from time import monotonic, sleep
 
 
 def ensure(value, reason):
@@ -142,20 +143,44 @@ def run(root, program, codex):
     def admin(**args):
         return json.loads(project_cmd("admin",data=args))
 
+    def stage(uid,phase,previous=None,*,rejected=False,**opts):
+        entry={"id":uid,"op":"task","data":{"task":"hall","phase":phase,
+               "previous":previous,"reason":"synthetic host trial",**opts}}
+        base=admin(action="status")["version"]
+        payload={"action":"submit","expected":base,"events":[entry]}
+        if rejected:
+            res=sp.run([sys.executable,"-I",str(program),"project","admin","--home",str(vault),
+                        "--scope","sample"],env=env,cwd=project,timeout=50,capture_output=True,
+                       input=json.dumps(payload).encode())
+            ensure(res.returncode==1 and b"acceptance criteria not met" in res.stderr
+                   and not res.stdout and admin(action="status")["version"]==base,
+                   "unverified value did not block task acceptance atomically")
+        else:
+            admin(**payload)
+
     app_version=command([sys.executable,"-I",str(program),"--version"],env,project).decode().strip()
     print("Testing installed memorystrata.pyz "+app_version,flush=True)
     project_cmd("init")
+    control=admin(action="config")
+    control["config"]["rules"]["sample"]={"verification":"check current evidence before use"}
+    admin(action="configure",policy=control["policy"],config=control["config"])
     target=project/".codex"/"config.toml"
     config=project_cmd("connect","--format","codex")
     target.write_bytes(config)
     setting=json.loads(command([*codex,"mcp","get","memorystrata","--json"],env,project))
     ensure(setting.get("enabled") and setting["transport"]["type"]=="stdio", "project config not loaded")
     print("Codex loaded the project-local stdio service",flush=True)
-    day="2030-06-01"
+    day="2025-06-01"
     key="hall.color"
     opts={"day":day,"anchor":key}
+    task={"level":"private","task":"hall"}
+    note={"goal":"verify hall color","next":"verify the next receipt","ruled_out":"stale output",
+          "constraints":"don't touch project files","pointers":"original reviewed fictional receipt"}
+    stage("begin","active",goal="verify hall color",requirements={key:"blue"})
     with connected(codex,env,project) as first:
-        ensure(first.call("start",day=day)["status"]=="selected","initial startup failed")
+        startup=first.call("start",day=day,task="hall")
+        ensure(startup["guidance"]["rules"]["verification"]=="check current evidence before use"
+               and startup["tasks"][0]["missing"]==[key],"startup rules or task missing")
         s=first.call("suggest",id="blue",text="Use blue for the hall.",value="blue",**opts)
         ensure(s["status"]=="assessed" and first.call("read",**opts)["status"]=="absent",
                "missing proposal or an unreviewed claim was used")
@@ -166,11 +191,14 @@ def run(root, program, codex):
         ensure(out["value"]=="blue" and first.call("check",pin=out["pin"],day=day)["status"]=="ready",
                "first host could not confirm")
         old=out["pin"]
+        ensure(first.call("handoff",**task,content=note)["status"]=="ready",
+               "first host could not checkpoint")
     print("First Codex process proposed; separate operator confirmed",flush=True)
     with connected(codex,env,project) as second:
         ensure(second.call("check",pin=old,day=day,expect_denied=True)["status"]=="denied","prior process pin reused")
         ensure(second.call("start",day=day,required=[key])["items"][0]["value"]=="blue",
                "second Codex process did not see confirmed value")
+        ensure(second.call("handoff",**task)["content"]==note,"other host lost checkpoint")
         r=second.call("read",**opts)
         ensure(r["value"]=="blue" and second.call("check",day=day,pin=r["pin"])["status"]=="ready",
                "second process did not revalidate")
@@ -180,12 +208,37 @@ def run(root, program, codex):
         ensure(r["value"]=="blue" and r.get("action_status")=="verify_change" and
                second.call("check",pin=r["pin"],day=day)=={"status":"pending","reason":"verify_change"},
                "unverified change did not stop use")
+        ensure(second.call("tasks",day=day,**task)["items"][0]["missing"]==[key],
+               "task view used a challenged value")
+        stage("finish","completed","begin",rejected=True,confirm=True)
+        review=admin(action="review",anchor=key,when=day)
+        admin(action="decide",anchor=key,when=day,ticket=review["ticket"],
+              choose=s["claim"],reason="checked the new conflicting fictional material")
+        ensure(second.call("tasks",day=day,**task)["items"][0]["missing"]==[],
+               "verified value did not restore eligibility")
+        stage("finish","completed","begin",confirm=True)
+        ensure(second.call("tasks",day=day,**task)["items"][0]["effective_phase"]=="completed",
+               "reviewed task did not complete")
+        ensure(second.call("handoff",**task,expect_denied=True)["status"]=="denied",
+               "terminal task retained its checkpoint")
         cfg=admin(action="config")
         admin(action="pause",policy=cfg["policy"])
         ensure(second.call("read",expect_denied=True,**opts)["status"]=="denied","paused workspace still in use")
     ensure(target.read_bytes()==config, "client config changed unexpectedly")
     return {"result":"passed","synthetic":True,"new_codex_processes":2,"model_turns":0,
-            "app_version":app_version,"project_configuration":True,"cross_session_read_write":True,"pause_checked":True}
+            "app_version":app_version,"project_configuration":True,"cross_session_read_write":True,"task_handoff_and_confirmation":True,"pause_checked":True}
+
+
+def cleanup_host_trial(folder):
+    """Allow subprocess teardown to finish a final write before deleting fixtures."""
+    for attempt in range(5):
+        try:
+            folder.cleanup()
+            return
+        except OSError as exc:
+            if exc.errno not in (ENOTEMPTY, EEXIST) or attempt == 4:
+                raise
+            sleep(.1 * (attempt+1))
 
 
 if __name__=="__main__":
@@ -197,8 +250,11 @@ if __name__=="__main__":
         app=args.program.resolve(strict=True)
         codex=[which("node"),str(args.node_entry.resolve(strict=True))] if args.node_entry else [which("codex")]
         ensure(codex[0] and which("git"),"Codex/Node or Git not installed")
-        with TemporaryDirectory() as tmp:
-            report=run(Path(tmp).resolve(),app,codex)
+        tmp=TemporaryDirectory()
+        try:
+            report=run(Path(tmp.name).resolve(),app,codex)
+        finally:
+            cleanup_host_trial(tmp)
         print(json.dumps(report,sort_keys=True))
     except (RuntimeError,OSError,ValueError,KeyError,sp.SubprocessError) as exc:
         parser.exit(1,f"Host trial NOT verified: {exc}\n")
