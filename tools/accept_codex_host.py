@@ -5,6 +5,7 @@ This optional check depends on the host version supporting the methods below.
 """
 import argparse
 from contextlib import contextmanager
+from errno import ENOTEMPTY, EEXIST
 import json
 import os
 from pathlib import Path
@@ -14,7 +15,7 @@ import subprocess as sp
 import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
-from time import monotonic
+from time import monotonic, sleep
 
 
 def ensure(value, reason):
@@ -228,6 +229,18 @@ def run(root, program, codex):
             "app_version":app_version,"project_configuration":True,"cross_session_read_write":True,"task_handoff_and_confirmation":True,"pause_checked":True}
 
 
+def cleanup_host_trial(folder):
+    """Allow subprocess teardown to finish a final write before deleting fixtures."""
+    for attempt in range(5):
+        try:
+            folder.cleanup()
+            return
+        except OSError as exc:
+            if exc.errno not in (ENOTEMPTY, EEXIST) or attempt == 4:
+                raise
+            sleep(.1 * (attempt+1))
+
+
 if __name__=="__main__":
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--program",type=Path,required=True,help="trusted installed memorystrata.pyz")
@@ -237,8 +250,11 @@ if __name__=="__main__":
         app=args.program.resolve(strict=True)
         codex=[which("node"),str(args.node_entry.resolve(strict=True))] if args.node_entry else [which("codex")]
         ensure(codex[0] and which("git"),"Codex/Node or Git not installed")
-        with TemporaryDirectory() as tmp:
-            report=run(Path(tmp).resolve(),app,codex)
+        tmp=TemporaryDirectory()
+        try:
+            report=run(Path(tmp.name).resolve(),app,codex)
+        finally:
+            cleanup_host_trial(tmp)
         print(json.dumps(report,sort_keys=True))
     except (RuntimeError,OSError,ValueError,KeyError,sp.SubprocessError) as exc:
         parser.exit(1,f"Host trial NOT verified: {exc}\n")
