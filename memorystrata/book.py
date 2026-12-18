@@ -7,12 +7,22 @@ from __future__ import annotations
 
 from collections import defaultdict
 from datetime import date, timedelta
+from hashlib import sha256
 
 from .calibration import Calibration, name
 from .ledger import ZONE, day, instant
-from .wire import require
+from .wire import encode, require
 
 POLICY = "project-v1"
+
+
+class _ReviewPrefixes(dict):
+    """Rolling hashes also have to survive verified-view isolation."""
+
+    def __deepcopy__(self, memo):
+        # hashlib objects are intentionally not picklable. Copy their
+        # state, rather than sharing mutation between verified views.
+        return type(self)((scope, prefix.copy()) for scope, prefix in self.items())
 
 
 def exact(obj, required, optional=""):
@@ -98,6 +108,7 @@ class Book:
 
     def __init__(self):
         self.events = {}
+        self._review_prefixes = _ReviewPrefixes()
         self.raw = {}
         self.queue = {}
         self.claims = {}
@@ -122,6 +133,13 @@ class Book:
     def version(self):
         return len(self.events)
 
+    def review_basis(self, scope):
+        """Hash the canonical JSON array of earlier non-signal IDs in this scope."""
+        prefix = self._review_prefixes.get(scope)
+        h = sha256(b"[") if prefix is None else prefix.copy()
+        h.update(b"]")
+        return h.hexdigest()
+
     def accept(self, event):
         """Mutates a private candidate only. On exception discard the book."""
         exact(event, "id at op scope data")
@@ -133,8 +151,16 @@ class Book:
         handlers = {"capture": self._capture, "assess": self._assess, "withdraw": self._withdraw,
                     "review": self._review, "audit": self._audit, "parameters": self._parameters,
                     "signal": self._signal, "task": self._task, "spotcheck": self._spotcheck}
-        require(name(event["op"]) and event["op"] in handlers, "unsupported project event")
-        touched = handlers[event["op"]](uid, scope, arg)
+        op = event["op"]
+        require(name(op) and op in handlers, "unsupported project event")
+        touched = handlers[op](uid, scope, arg)
+        if op != "signal":
+            prefix = self._review_prefixes.get(scope)
+            if prefix is None:
+                prefix = self._review_prefixes[scope] = sha256(b"[")
+            else:
+                prefix.update(b",")
+            prefix.update(encode(uid))
         changed = {}
         for key in sorted(touched):
             previous = self.cards.get(key)

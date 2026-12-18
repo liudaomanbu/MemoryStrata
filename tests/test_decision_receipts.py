@@ -5,6 +5,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from memorystrata import authority
+from memorystrata.book import Book
 from memorystrata.client import Client
 from memorystrata.journal import Journal, parse, reconstruct, stable
 from memorystrata.ledger import package
@@ -13,6 +14,33 @@ from memorystrata.wire import Invalid, sha
 from memorystrata.workspace import Workspace, default_config
 from test_client import suggest
 from test_journal import answer, DAY, receipt, review, event
+
+
+class ReviewBasis(unittest.TestCase):
+    def test_incremental_basis_matches_legacy_array_at_every_prefix(self):
+        book = Book()
+        source_events = receipt("old", "A") + [
+            event("foreign-a", "capture", scope="other", origin="fixture", edition="v1",
+                  text="Different scope", targets=[]),
+            event("attention", "signal", anchor="channel", interaction="turn",
+                  stage="adopted", reference=2),
+            review("old", ["old"]),
+        ] + receipt("replacement", "B") + [
+            review("replacement", ["old", "replacement"], uid="next-review")
+        ]
+        accepted = []
+        for e in [*source_events, None]:
+            for scope in ("unit", "other", "empty"):
+                legacy = sha(stable([prior["id"] for prior in accepted
+                                     if prior["scope"] == scope and prior["op"] != "signal"]))
+                self.assertEqual(book.review_basis(scope), legacy)
+                self.assertEqual(book.review_basis(scope), legacy)  # observing does not mutate the prefix
+            if e is not None:
+                before = book.review_basis(e["scope"])
+                fork = deepcopy(book)
+                book.accept(e)
+                self.assertEqual(fork.review_basis(e["scope"]), before)
+                accepted.append(e)
 
 
 @unittest.skipUnless(which("git"), "requires Git")
