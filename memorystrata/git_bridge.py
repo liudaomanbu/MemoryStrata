@@ -38,9 +38,9 @@ def _git(path, *args, data=None, index=None, init=False, cwd=None):
         raise Invalid(f"Git operation failed: {args[0]}") from exc
 
 
-def _files(s):
+def _files(s, *, after=0, payload=None):
     out = {}
-    for c in s.get("history", []):
+    for c in s.get("history", [])[after:]:
         op, ack = c["request"], c["receipt"]
         header = {"request": {k: v for k, v in op.items() if k not in {"sources","records","decisions"}}, "receipt": ack}
         entry = {"header": header}
@@ -62,17 +62,24 @@ def _files(s):
             out[f"scopes/{r['scope']}/{area}/{rid}/r{rev:06}.md"] = b"---\n" + encode(meta) + b"\n---\n" + r["body"].encode()
         out[f"manifest/{ack['version']:06}.json"] = encode(entry) + b"\n"
     out["manifest/header.json"] = encode({
-        "format": s["format"], "level": s["level"], "version": len(s.get("history", [])), "package_sha256": sha(package(s)),
+        "format": s["format"], "level": s["level"], "version": len(s.get("history", [])), "package_sha256": sha(package(s) if payload is None else payload),
     }) + b"\n"
     return out
 
 
-def _stage(root, snapshot, parent=None):
+def _stage(root, snapshot, parent=None, *, after=0):
+    require(type(after) is int and 0 <= after <= len(snapshot.get("history", []))
+            and (after == 0 or parent is not None), "invalid Git staging prefix")
+    expected = package(snapshot)
     # Build a new, unreachable tree in an isolated index. Readers continue
     # to pin their current ref even while another process stages its tree.
     with TemporaryDirectory(prefix="strata-index-", dir=Path(root).resolve()) as work:
         index = Path(work).resolve() / "index"
-        files = _files(snapshot)
+        if after:
+            # Read the physically pinned old tree, never a caller's worktree.
+            # Full verification after staging detects any misaligned prefix.
+            _git(root, "read-tree", parent, index=index)
+        files = _files(snapshot, after=after, payload=expected)
         # Do not use user paths, git filters, or a worktree. Batch blobs by
         # feeding Git generated filenames only. The temporary directory is
         # private and inside the same partition; this trades transient disk space for bounded process count.
@@ -89,7 +96,7 @@ def _stage(root, snapshot, parent=None):
         tree = _git(root, "write-tree", index=index).strip().decode("ascii")
         parents = ("-p", parent) if parent else ()
         commit = _git(root, "commit-tree", tree, *parents, "-m", "Publish verified ledger snapshot").strip().decode("ascii")
-    require(_read(root, commit) == package(snapshot), "git readback differs")
+    require(_read(root, commit) == expected, "git readback differs")
     return commit
 
 
@@ -111,9 +118,9 @@ def pinned_git(path):
     return oid, _read(path, oid)
 
 
-def _publish_git(path, snapshot, expected):
+def _publish_git(path, snapshot, expected, *, after=0):
     require(re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", expected), "invalid expected Git commit")
-    commit = _stage(path, snapshot, expected)
+    commit = _stage(path, snapshot, expected, after=after)
     # A lock failure or a different reference leaves old readers untouched.
     _git(path, "update-ref", REF, commit, expected)
     return commit

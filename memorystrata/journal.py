@@ -286,7 +286,7 @@ class Journal:
             return replies
         require(book.cards == book.rerun(), "affected-key mismatch")
         try:
-            git_bridge._publish_git(self.path, snapshot, oid)
+            git_bridge._publish_git(self.path, snapshot, oid, after=old)
         except Invalid:
             current, now = git_bridge.pinned_git(self.path)
             if current == oid:

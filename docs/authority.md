@@ -29,6 +29,10 @@ Keep control of the whole directory including temporary objects and backups.
   swap, the previous snapshot remains live. Failed attempts can leave temporary
   files or unreferenced objects inside the partition. They are still sensitive.
   No erasure guarantee. A read pins one commit before retrieving its contents.
+  A normal project append can start its private index from the pinned old
+  tree, writing the manifest and new objects instead of rehashing all older
+  files. A full canonical replay and readback remain required before the
+  ref changes. This reduces writes, not storage limits or validation scope.
 - `export --repo OLD --out snapshot.json` and
   `restore --from snapshot.json --repo NEW` require fresh destinations;
   restore recreates logical history, not physical Git ancestry. Legacy

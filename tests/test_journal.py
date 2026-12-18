@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from memorystrata import authority, storage
+from memorystrata import authority, git_bridge, storage
 from memorystrata.book import Book
 from memorystrata.journal import Journal, _append, attestation, read_snapshot, reconstruct
 from memorystrata.security import screen
@@ -237,6 +237,28 @@ class PersistentJournal(unittest.TestCase):
         legacy = self.root/"test.sqlite"
         storage.restore(legacy, portable)
         self.assertEqual(answer(read_snapshot(storage.load(legacy)[0])[2])["status"], "disputed")
+
+    def test_suffix_staging_matches_complete_tree_and_refuses_wrong_prefix(self):
+        events = receipt("increment", "checked")
+        events.append(review("increment", ["increment"]))
+        self.journal.commit(events[:1])
+        previous, previous_bytes = git_bridge.pinned_git(self.journal.path)
+        _, _, pre_review = reconstruct("private", events[:2])
+        events[-1]["data"]["attestation"] = attestation(pre_review, events[-1], "private")
+        snapshot, _, _ = reconstruct("private", events)
+        paths = self.journal.path
+        full = git_bridge._stage(paths, snapshot, previous)
+        incremental = git_bridge._stage(paths, snapshot, previous, after=1)
+        trees = [git_bridge._git(paths, "rev-parse", commit+"^{tree}")
+                 for commit in (full, incremental)]
+        self.assertEqual(trees[0], trees[1])
+        self.assertEqual(git_bridge._read(paths, full), git_bridge._read(paths, incremental))
+        with self.assertRaises(Invalid):
+            git_bridge._stage(paths, snapshot, previous, after=2)
+        self.assertEqual(git_bridge.pinned_git(paths), (previous, previous_bytes))
+        self.journal.commit(events[1:], expected=1)
+        latest, _ = git_bridge.pinned_git(paths)
+        self.assertEqual(git_bridge._git(paths, "rev-parse", latest+"^{tree}"), trees[0])
 
     def test_published_calibration_history_unknown_and_review(self):
         steps = policy()+receipt("a", "A")

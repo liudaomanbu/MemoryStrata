@@ -137,8 +137,8 @@ class Authority(unittest.TestCase):
     def test_failed_readback_never_publishes(self):
         authority.initialize(self.git)
         files = git_bridge._files
-        def missing(s):
-            f = files(s)
+        def missing(s, **options):
+            f = files(s, **options)
             if s.get("history"):
                 del f[next(name for name in f if name.startswith("objects/"))]
             return f
