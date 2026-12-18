@@ -150,10 +150,19 @@ def attestation(book, event, level, *, original=None):
 
 
 def _append(snapshot, head, book, event, *, publish=False):
+    inspected = event
     if event.get("op") == "review" and isinstance(event.get("data"), dict) and "attestation" in event["data"]:
-        require(stable(event["data"]["attestation"]) == stable(attestation(book, event, head.level)),
+        expected = attestation(book, event, head.level)
+        require(stable(event["data"]["attestation"]) == stable(expected),
                 "review receipt does not match the reviewed version")
-    require(rank(screen(event)) <= rank(head.level), "requires a higher partition")
+        if "basis" in expected:
+            # Only the recomputed scope-prefix digest is protocol material.
+            # Coincidental digit runs in it do not describe a person. The
+            # authenticated event bytes, all source/reason text and every
+            # other field still retain their original validation.
+            inspected = {**event, "data": {**event["data"], "attestation": {
+                k: v for k, v in expected.items() if k != "basis"}}}
+    require(rank(screen(inspected)) <= rank(head.level), "requires a higher partition")
     if event.get("op") == "capture" and isinstance(event.get("data"), dict) and "attachment" in event["data"]:
         require(protected(head.level) and event["data"].get("authority") is True,
                 "opaque media requires operator inspection in a restricted partition")

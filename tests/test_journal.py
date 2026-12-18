@@ -5,11 +5,13 @@ from pathlib import Path
 from shutil import which
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from memorystrata import authority, git_bridge, storage
 from memorystrata.book import Book
-from memorystrata.journal import Journal, attestation, read_snapshot, reconstruct
-from memorystrata.wire import Invalid, Reuse, Stale
+from memorystrata.journal import Journal, _append, attestation, read_snapshot, reconstruct
+from memorystrata.security import screen
+from memorystrata.wire import Invalid, Reuse, Stale, digest
 
 DAY = "2032-01-01"
 
@@ -170,6 +172,35 @@ class Transitions(unittest.TestCase):
             with self.assertRaises(Invalid):
                 apply(events)
         self.assertEqual(answer(apply(receipt("a", "A", when="unknown")))["status"], "absent")
+
+
+class VerifiedReviewPrefix(unittest.TestCase):
+    def test_a_recomputed_scope_prefix_is_not_treated_as_source_text(self):
+        # This synthetic scope sequence produced a coincidental numeric shape
+        # match in a generated digest. No source content is a personal ID.
+        ids = [f"{kind}{n}" for n in range(1, 3259)
+               for kind in ("raw-evidence-", "read-evidence-", "human-")]
+        ids += ["raw-evidence-3259", "read-evidence-3259"]
+        collision = digest(ids)
+        self.assertEqual(screen(collision), "sensitive")
+        snapshot, head, book = reconstruct("private", receipt("synthetic", "allowed for trials"))
+        decision = review("synthetic", ["synthetic"])
+        with patch.object(book, "review_basis", return_value=collision):
+            decision["data"]["attestation"] = attestation(book, decision, "private")
+            bad = deepcopy(decision)
+            bad["data"]["attestation"]["basis"] = "f" * 64
+            with self.assertRaisesRegex(Invalid, "does not match"):
+                _append(snapshot, head, book, bad, publish=True)
+            unsafe = deepcopy(decision)
+            unsafe["data"]["reason"] = collision
+            unsafe["data"]["attestation"] = attestation(book, unsafe, "private")
+            with self.assertRaisesRegex(Invalid, "higher partition"):
+                _append(snapshot, head, book, unsafe, publish=True)
+            self.assertEqual(book.version, 2)
+            ack = _append(snapshot, head, book, decision, publish=True)
+        self.assertEqual(ack["version"], 3)
+        self.assertEqual(book.events[decision["id"]]["data"]["attestation"]["basis"], collision)
+        self.assertEqual(book.query("unit","channel",DAY)["value"], "allowed for trials")
 
 
 @unittest.skipUnless(which("git"), "Git required")
