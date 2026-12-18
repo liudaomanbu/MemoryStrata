@@ -10,7 +10,7 @@ from threading import Thread
 import unittest
 
 from memorystrata.client import Client
-from memorystrata.console import Console
+from memorystrata.console import Console, pending_reason
 from memorystrata.journal import parse, stable
 from memorystrata.operator import operate
 from memorystrata.worker import LocalModel, Worker
@@ -244,10 +244,20 @@ class Digestion(unittest.TestCase):
                 client = Client(Workspace(self.w.root), "unit", "digest")
                 self.assertEqual(Worker(client, LocalModel(client, port, 5)).step(1), {"degraded": 1})
                 worker = Worker(client, LocalModel(client, port, 5, review_undated=True))
-                for _ in range(7):
+                for i in range(7):
                     self.assertEqual(worker.step(1), {"degraded": 1})
-                    self.assertIn(rid, self.book().queue)
-                    self.assertFalse(self.book().claims)
+                    held = self.book()
+                    self.assertIn(rid, held.queue)
+                    self.assertFalse(held.claims)
+                    if i == 3:  # a valid-looking but fabricated field
+                        self.assertEqual(held.queue[rid]["reason"], "owner_field_required")
+                        self.assertIn("按原文选段", pending_reason(held.queue[rid]))
+                        self.assertNotIn(b"fabricated.anchor", self.w.broker.stores["private"].inputs())
+                        self.assertEqual(held.query("unit", "room.access", "2020-05-02")["status"], "pending")
+                    elif i < 3:
+                        self.assertNotEqual(held.queue[rid]["reason"], "owner_field_required")
+                    # A retry of an identical checked failure is idempotent;
+                    # it need not replace the more recent distinct reason.
                 self.assertEqual(worker.step(1), {"ok": 1})
                 b = self.book()
                 self.assertNotIn(rid, b.queue)
