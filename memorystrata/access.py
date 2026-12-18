@@ -12,9 +12,8 @@ from threading import RLock
 from time import monotonic
 
 from .book import date_ok, name, names, qualified, text
-from .git_bridge import REF, _git, archive_bytes, parse_archive
+from .git_bridge import REF, _git, archive_bytes, snapshot_archive
 from .journal import Journal, read_snapshot, stable
-from .ledger import unpackage
 from .wire import Invalid, require, sha
 
 from .security import DENIED, PENDING, ORDER, highest, protected, rank, screen, utc
@@ -156,7 +155,7 @@ class Broker:
                 books[level] = deepcopy(cached[1])
                 continue
             self._verified.pop(level, None)
-            snap = unpackage(parse_archive(raw))
+            snap = snapshot_archive(raw)
             require(snap["level"] == level and len(snap.get("history", [])) >= self.floors.get(level, 0),
                     "partition missing or behind")
             books[level] = read_snapshot(snap, known_at=known_at)[2]

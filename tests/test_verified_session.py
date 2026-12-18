@@ -6,7 +6,10 @@ import unittest
 from unittest.mock import patch
 
 from memorystrata.access import Broker, Profile
+from memorystrata.git_bridge import REF, _git, archive_bytes, parse_archive, snapshot_archive
 from memorystrata.journal import Journal, read_snapshot
+from memorystrata.ledger import replay, unpackage
+from memorystrata.wire import Invalid, encode
 from test_access import record, DAY
 
 
@@ -44,6 +47,16 @@ class VerifiedSession(unittest.TestCase):
         self.assertEqual(self.answer()["value"], "old")
         self.gate.floors["private"] = 9999
         self.assertEqual(self.answer()["status"], "pending")
+
+    def test_direct_archive_snapshot_matches_reparsed_portable_envelope(self):
+        oid = _git(self.path, "rev-parse", "--verify", REF).strip().decode("ascii")
+        frozen = archive_bytes(self.path, oid)
+        with patch("memorystrata.ledger.replay", wraps=replay) as validations:
+            direct = snapshot_archive(frozen)
+            self.assertEqual(validations.call_count, 1)
+        self.assertEqual(encode(direct), encode(unpackage(parse_archive(frozen))))
+        with self.assertRaises(Invalid):
+            snapshot_archive(b"not a Git archive")
 
     def test_changed_generation_and_revocation(self):
         prior = self.answer()["pin"]

@@ -10,7 +10,7 @@ import subprocess
 import tarfile
 from tempfile import TemporaryDirectory
 
-from .ledger import attachment, empty, package, unpackage
+from .ledger import _checked_package, attachment, empty, package, unpackage
 from .wire import Invalid, canonical, decode, encode, require, sha
 
 REF = "refs/heads/published"
@@ -179,9 +179,9 @@ def _parse(files):
     for name in blobs:
         files.pop(name)
     require(not records and not files, "unreferenced Git data")
-    payload = package(s)
+    verified, payload = _checked_package(s)
     require(sha(payload) == h["package_sha256"], "Git manifest digest mismatch")
-    return payload
+    return verified, payload
 
 
 def archive_bytes(path, oid):
@@ -198,6 +198,15 @@ def _read(path, oid):
 
 
 def parse_archive(raw):
+    return _verified_archive(raw)[1]
+
+
+def snapshot_archive(raw):
+    """Same full verification as export, without reading the freshly built envelope twice."""
+    return _verified_archive(raw)[0]
+
+
+def _verified_archive(raw):
     files = {}
     try:
         # Do not extract paths or honor symlinks, permissions, or devices.
