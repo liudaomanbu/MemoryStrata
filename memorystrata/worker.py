@@ -306,6 +306,9 @@ class Worker:
         try:
             item = self._input(b, allowed, rid)
             data = assessed(self.processor(parse(stable(item))), b.raw[rid], rid)
+            if self.processor is structured and data["outcome"] == "degraded":
+                data = {**data, "reason": "notation_required",
+                        "retry": "after owner passage review or explicit structured evidence"}
             if data["outcome"] == "ok" and not covers_targets(b.raw[rid], data["claims"]):
                 data = {"outcome": "degraded", "claims": [], "reason": "incomplete_target_coverage",
                         "retry": "review all declared targets or obtain owner assessment"}

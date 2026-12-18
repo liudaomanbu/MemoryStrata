@@ -25,6 +25,21 @@ def show(value):
                    else json.dumps(c, ensure_ascii=True)[1:-1] for c in raw)
 
 
+_PENDING_REASONS = {
+    "notation_required": "默认处理器只读约定格式，普通原文请选 P 人工补提。",
+    "incomplete_target_coverage": "没覆盖所有已声明字段。请选 P 一并核对，勿关闭缺口。",
+    "context_or_review_needed": "需要补足条件或核对原件，不能当作没有长期信息。",
+    "processor_failed": "本轮处理未完成。可人工核对；若多条都这样，再检查已授权的本机处理器。",
+}
+
+
+def pending_reason(row):
+    if row["status"] == "received":
+        return "已收件，尚未处理。"
+    return _PENDING_REASONS.get(row.get("reason"), "仍待核对，请查看原件。")
+
+
+
 def uid():
     return "owner-"+token_hex(16)
 
@@ -257,7 +272,7 @@ class Console:
             self.say("没有待处理原件。")
             return
         for i, row in enumerate(rows, 1):
-            self.say(f"{i}. {row['status']}  {row['receipt']}")
+            self.say(f"{i}. {row['receipt']}  "+pending_reason(row))
         row = self.choose(rows)
         if row:
             self.intake(row["receipt"])
