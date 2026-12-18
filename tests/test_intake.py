@@ -8,10 +8,12 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from memorystrata.intake import intake
+from memorystrata.client import Client
 from memorystrata.journal import parse, stable
 from memorystrata.operator import operate
 from memorystrata.tasks import status
 from memorystrata.wire import Invalid, sha
+from memorystrata.worker import Worker
 from memorystrata.workspace import Workspace, default_config
 
 
@@ -84,10 +86,56 @@ class Import(unittest.TestCase):
     def test_cli_preview_from_foreign_file(self):
         self.file.write_text("synthetic", encoding="utf-8")
         cmd = [sys.executable, "-B", "-m", "memorystrata", "project", "intake", "--home", self.w.root,
-               "--scope", "unit", "--id", "one", "--file", self.file]
+               "--scope", "unit", "--id", "one", "--file", self.file, "--target", "room"]
         plan = parse(subprocess.run(cmd, capture_output=True, check=True, timeout=40).stdout)
+        self.assertEqual(plan["targets"], ["room"])
         res = subprocess.run(cmd+["--approve", plan["approve"]], capture_output=True, check=True, timeout=40)
         self.assertEqual(parse(res.stdout)["status"], "received")
+
+    def test_owner_checked_targets_bind_the_receipt_and_keep_partial_work_pending(self):
+        c = Client(self.w, "unit")
+        for key, val in (("room", "East"), ("banner", "Red")):
+            claim = c.call({"action":"suggest", "id":"first-"+key, "day":DAY, "anchor":key,
+                            "value":val, "text":"Set to "+val})["claim"]
+            slot = {"anchor":key, "when":DAY}
+            ticket = operate(self.w, "unit", {"action":"review", **slot})["ticket"]
+            operate(self.w, "unit", {"action":"decide", **slot, "ticket":ticket,
+                                     "choose":claim, "reason":"verified fixture"})
+        decision_day = "2020-05-03"
+        phrase = "use the west room after reservation"
+        self.file.write_text(f"Effective {decision_day}: {phrase}; store equipment in cabinet.",
+                             encoding="utf-8")
+        args = dict(path=self.file, external="scoped")
+        preview = intake(self.w, "unit", **args, targets=["room", "storage"])
+        ticket = preview["approve"]
+        self.assertEqual(preview["targets"], ["room", "storage"])
+        with self.assertRaises(Invalid):
+            intake(self.w, "unit", **args, targets=["room"], approve=ticket)
+        with self.assertRaises(Invalid):
+            intake(self.w, "unit", **args, targets=["room", "room"])
+        reply = intake(self.w, "unit", **args, targets=["storage", "room"], approve=ticket)
+        self.assertEqual(reply, intake(self.w, "unit", **args, targets=["room", "storage"], approve=ticket))
+        rid = reply["receipt"]
+        self.assertEqual(c.call({"action":"read","anchor":"room","day":decision_day})["status"], "pending")
+        self.assertEqual(c.call({"action":"read","anchor":"banner","day":decision_day})["value"], "Red")
+        self.assertEqual(c.call({"action":"pending","level":"private"})["items"][0]["targets"], ["room", "storage"])
+        a = {"anchor":"room", "when":decision_day, "fragment":phrase, "value":phrase,
+             "grade":"reported", "qualifiers":["after reservation"]}
+        b = {"anchor":"storage", "when":decision_day, "fragment":"store equipment in cabinet",
+             "value":"store equipment in cabinet", "grade":"reported"}
+        assess = {"action":"assess", "level":"private", "id":"partial", "receipt":rid,
+                  "outcome":"ok", "claims":[{"id":"room-only", **a}]}
+        self.assertEqual(c.call(assess), {"status":"denied"})
+        self.assertEqual(c.call({"action":"capture","id":"spoof","text":"raw","targets":["room"]}),
+                         {"status":"denied"})
+        self.assertEqual(Worker(c, lambda item: {"outcome":"ok", "claims":[a]}).step(), {"degraded":1})
+        book = self.w.broker.stores["private"].read()
+        self.assertEqual(book.queue[rid]["reason"], "incomplete_target_coverage")
+        self.assertEqual(book.raw[rid]["text"], self.file.read_text(encoding="utf-8"))
+        self.assertEqual(Worker(c, lambda item: {"outcome":"ok", "claims":[a,b]}).step(), {"ok":1})
+        self.assertEqual(c.call({"action":"pending","level":"private"})["items"], [])
+        result = c.call({"action":"read","anchor":"room","day":decision_day})
+        self.assertEqual((result["value"], result["action_status"]), ("East", "verify_change"))
 
     def test_reject_low_visibility_incomplete_and_bad_rows(self):
         with self.assertRaises(Invalid):

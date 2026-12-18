@@ -348,6 +348,10 @@ class Broker:
             require(raw and not raw.get("authority") and
                     (session.profile.raw_access or session.profile.actor == raw["origin"]),
                     "checked or unrelated input needs owner assessment")
+            if data.get("outcome") == "ok":
+                from .book import covers_targets
+                require(covers_targets(raw, data["claims"]),
+                        "partial coverage needs owner review of the original")
             if "source" in raw or "reader" in raw:
                 p = session.profile
                 require(raw["origin"] == p.actor and raw.get("source") == p.source

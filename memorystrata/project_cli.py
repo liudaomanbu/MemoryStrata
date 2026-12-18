@@ -59,6 +59,8 @@ def register(commands):
             p.add_argument("--id", required=True)
             p.add_argument("--level")
             p.add_argument("--context")
+            p.add_argument("--target", dest="targets", action="append",
+                           help="one checked affected field; repeat only if the full range is known")
             p.add_argument("--edition", default="v1")
             p.add_argument("--inspection", type=Path)
             p.add_argument("--approve")
@@ -139,7 +141,7 @@ def run(args):
             from .intake import intake
             return intake(w, args.scope, path=args.file, external=args.id, level=args.level,
                           edition=args.edition, inspection=args.inspection,
-                          context=args.context, approve=args.approve)
+                          context=args.context, targets=args.targets, approve=args.approve)
         if args.verb == "console":
             from .console import run_console
             return run_console(w, args.scope)
