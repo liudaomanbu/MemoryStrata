@@ -8,13 +8,14 @@ import sys
 
 CHANNELS = ("random", "targeted", "correction")
 COUNTS = ("sampled verified_receipts not_received not_judged received_but_pending settled "
-          "positive_receipts negative_receipts settled_empty_negatives negative_with_proposals "
+          "positive_receipts negative_receipts settled_empty_positives settled_empty_negatives negative_with_proposals "
           "expected_slots proposed_claims matching_slots missing_slots extra_claims wrong_value "
           "missing_qualifier complete_slots").split()
 
 
 def evaluate(workspace, scope, plan):
-    from memorystrata.book import date_ok, exact, name, text
+    from memorystrata.book import exact, name, text
+    from memorystrata.ledger import cites_effective, effective_time, exact_effective
     from memorystrata.wire import require
     from memorystrata.workspace import locked
 
@@ -51,10 +52,11 @@ def evaluate(workspace, scope, plan):
                 for ref in expected:
                     exact(ref, "anchor when kind direction values qualifiers", "until")
                     k = slot(ref)
-                    require(name(k[0]) and (date_ok(k[1]) or k[1] == "unknown")
+                    require(name(k[0]) and (effective_time(k[1]) or k[1] == "unknown")
                             and k[2] in ("state", "stop", "event", "pattern") and k[3] in ("for", "against")
-                            and (k[4] is None or (date_ok(k[4]) and date_ok(k[1]) and k[1] < k[4]
-                                                  and k[2] not in ("event","stop")))
+                            and (k[4] is None or (effective_time(k[4]) and effective_time(k[1])
+                                                  and exact_effective(k[1]) == exact_effective(k[4])
+                                                  and k[1] < k[4] and k[2] not in ("event", "stop")))
                             and k not in slots, "invalid or ambiguous reference slot")
                     vs, qs = ref["values"], ref["qualifiers"]
                     require(type(vs) is list and 1 <= len(vs) <= 16 and
@@ -82,6 +84,9 @@ def evaluate(workspace, scope, plan):
             traces.add(trace)
             require(all(q in raw["text"] for ref in slots.values() for q in ref["qualifiers"]),
                     "reference passage is not in the original")
+            require(all(cites_effective(when, raw["text"]) for ref in slots.values()
+                        for when in (ref["when"], ref.get("until")) if exact_effective(when)),
+                    "exact reference time is not stated in the original")
             totals["verified_receipts"] += 1
             pending = rid in b.queue
             totals["received_but_pending" if pending else "settled"] += 1
@@ -94,6 +99,8 @@ def evaluate(workspace, scope, plan):
                     totals["negative_with_proposals"] += 1
                 elif not pending:
                     totals["settled_empty_negatives"] += 1
+            elif not pending and not rows:
+                totals["settled_empty_positives"] += 1
             seen = defaultdict(list)
             for row in rows:
                 seen[slot(row)].append(row)
