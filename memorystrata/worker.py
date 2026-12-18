@@ -150,6 +150,10 @@ class _OwnerFieldNeeded(Invalid):
     """A local suggestion cannot ground its proposed field in the original."""
 
 
+class _NoSupportedCandidate(Invalid):
+    """An opt-in standing extraction returned no observed decision, not a verified negative."""
+
+
 def _standing_assessment(result, spans, targets, *, original=None):
     exact(result, "outcome claims")
     require(result["outcome"] in ("ok", "degraded") and type(result["claims"]) is list
@@ -206,6 +210,10 @@ class LocalModel:
                        "passages": [{"id": i, "text": p} for i, p in enumerate(spans)]}
             proposed = self._exchange(STANDING_RULE, payload, STANDING_FORMAT)
             supported = _standing_assessment(proposed, spans, item["targets"], original=item["current"])
+            if supported["outcome"] == "ok" and not supported["claims"] and not item["targets"]:
+                # An uncalibrated extractor cannot establish that unscoped
+                # ordinary text contains no change merely by returning [].
+                raise _NoSupportedCandidate("no supported standing decision")
             if supported["claims"]:
                 check = self._exchange(CONFIRM_STANDING, {**payload, "proposed": proposed["claims"]},
                                        CONFIRM_STANDING_FORMAT, max_tokens=64)
@@ -355,6 +363,9 @@ class Worker:
             if data["outcome"] == "ok" and not covers_targets(b.raw[rid], data["claims"]):
                 data = {"outcome": "degraded", "claims": [], "reason": "incomplete_target_coverage",
                         "retry": "review all declared targets or obtain owner assessment"}
+        except _NoSupportedCandidate:
+            data = {"outcome": "degraded", "claims": [], "reason": "no_supported_candidate",
+                    "retry": "have the owner review the original before settling it"}
         except _OwnerFieldNeeded:
             # Note only a fixed review action; never store the guessed field,
             # the model output, or an unsupported scope change.
