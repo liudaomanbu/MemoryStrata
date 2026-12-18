@@ -26,4 +26,6 @@ class InstalledTrial(unittest.TestCase):
         self.assertIn("question_navigation", report["checks"])
         self.assertIn("declared_condition_preserved", report["checks"])
         self.assertIn("calibrated_promotion_and_recompute", report["checks"])
+        self.assertIn("selected_batch_atomic_and_read_only", report["checks"])
+        self.assertIn("unknown_date_value_review_cross_session", report["checks"])
         self.assertIn("revoke_backup_paused_restore_resume", report["checks"])

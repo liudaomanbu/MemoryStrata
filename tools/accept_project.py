@@ -310,14 +310,83 @@ class Trial:
             answer = ai("read", **now)
             check(answer["value"] == "A" and answer["confidence"] == .8 and answer["review"] is None,
                   "expected synthetic auto-publication")
+            self.publish({"id": "calibrated-task-first", "op": "task", "data": {
+                "task": "verify-transport", "phase": "active", "previous": None,
+                "reason": "verify the calibrated result", "goal": "check fixture transport",
+                "requirements": {"transport": "A"}}})
+            self.publish({"id": "calibrated-task-done", "op": "task", "data": {
+                "task": "verify-transport", "phase": "completed", "previous": "calibrated-task-first",
+                "reason": "verified the current synthetic result", "confirm": True}})
+            options = {"level": "private", "task": "verify-transport", "day": LATE}
+            check(ai("tasks", **options)["items"][0]["effective_phase"] == "completed",
+                  "initial task acceptance was not recorded")
             plan.update(batch="p-two", previous="p-one")
             plan["config"]["threshold"] = .95
             affected = apply_plan(plan, "published")["recalculated"]
             check(affected[0]["next"] == "candidate", "operator not warned about a demotion")
             check(ai("read", **now)["status"] == "absent", "stale computed answer")
+            changed = ai("tasks", **options)["items"][0]
+            check(changed["effective_phase"] == "awaiting_evidence" and changed["missing"] == ["transport"],
+                  "calibration invalidation failed to reach the completed task")
             check(ai("read", anchor=KEY, day=LATE)["value"] == "green", "unrelated decision changed")
         self.launch = ordinary
         self.checks.append("calibrated_promotion_and_recompute")
+
+    def review_backlog(self):
+        """Preserve imported originals; resolve dates and values in separate reviews."""
+        source = self.root/"change original.md"
+        note = self.root/"independent note.txt"
+        passage = "Change to cyan only after the area has been checked."
+        fixtures = {source: passage.encode(), note: b"Unrelated test log with no lasting change."}
+        for f, data in fixtures.items():
+            f.write_bytes(data)
+        manifest = self.root/"checked selection.json"
+        selection = [{"id": "checked-change", "path": str(source), "targets": [KEY]},
+                     {"id": "test-note", "path": str(note)}]
+        manifest.write_bytes(line({"files": selection}))
+        opts = ("--manifest", str(manifest))
+        start = self.version()
+        preview = self.command("intake-batch", None, *opts)
+        check(preview["status"] == "preview" and self.version() == start, "batch preview wrote data")
+        note.write_bytes(b"Content changed after preview.")
+        self.command("intake-batch", None, *opts, "--approve", preview["approve"], fails=True)
+        check(self.version() == start, "a stale source partly entered the batch")
+        note.write_bytes(fixtures[note])
+        publish = (*opts, "--approve", preview["approve"])
+        first = self.command("intake-batch", None, *publish)
+        check(first == self.command("intake-batch", None, *publish)
+              and self.version() == start + 2, "batch did not bind both sources or duplicate on retry")
+        change, ordinary = first["receipts"]
+        acquired = "2020-04-03"
+        query = {"anchor": KEY, "day": acquired}
+        with self.session(True) as ai:
+            check(ai("read", **query)["status"] == "pending", "incomplete import was not guarded")
+            for rid, uid, claims in ((ordinary, "note-empty", []), (change, "change-date-unknown", [
+                    {"id": "change-unknown", "anchor": KEY, "when": "unknown", "fragment": passage,
+                     "value": passage, "grade": "reported", "qualifiers": ["only after the area has been checked"]},
+                    ])):
+                check(ai("assess", level="private", id=uid, receipt=rid, outcome="ok",
+                         claims=claims)["status"] == "ok", "original could not be processed")
+            old = ai("read", **query)
+            check(old["value"] == "green" and old.get("action_status") == "verify_change" and
+                  ai("check", pin=old["pin"], day=acquired)["reason"] == "verify_change",
+                  "unknown date permitted the old value to drive new work")
+        draft = self.admin("review", anchor=KEY, when="unknown")
+        dated = self.admin("date-candidate", anchor=KEY, claim="change-unknown", when=acquired,
+                           ticket=draft["ticket"], reason="compared a separate synthetic effective-date record")
+        check(dated["status"] == "dated_candidate" and
+              self.admin("receipt", id=change)["data"]["text"] == passage,
+              "date review rewrote or dropped the original")
+        with self.session(True) as next_client:
+            check(next_client("read", **query)["value"] == "green", "date review approved the value")
+            self.decide(acquired, dated["claim"])
+            adopted = next_client("read", **query)
+            check(adopted["value"] == passage and
+                  next_client("check", pin=adopted["pin"], day=acquired)["status"] == "ready" and
+                  next_client("read", anchor=KEY, day=LATE)["value"] == "green",
+                  "reviewed qualified value not available or history moved")
+        check(all(path.read_bytes() == data for path, data in fixtures.items()), "selected source was modified")
+        self.checks.extend(["selected_batch_atomic_and_read_only", "unknown_date_value_review_cross_session"])
 
     def recovery(self):
         kit, archive = str(self.root/"key"), str(self.root/"archive")
@@ -357,6 +426,7 @@ class Trial:
         self.draft()
         self.tasks()
         self.confidence()
+        self.review_backlog()
         self.recovery()
         check(list(self.work.iterdir()) == [fixture] and fixture.read_bytes() == contents, "project was modified")
         self.checks.append("business_project_unchanged")
