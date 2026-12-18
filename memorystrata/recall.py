@@ -320,7 +320,7 @@ def urgent_update(before, current, scope, anchor, when):
             return card, None
         return card, (card["status"], tuple(card["causes"]), tuple(sorted(card["active"])))
 
-    _, old = state(before)
+    previous_card, old = state(before)
     current_card, new = state(current)
     if old == new:
         change = "unchanged"
@@ -330,9 +330,34 @@ def urgent_update(before, current, scope, anchor, when):
         change = "closed"
     else:
         change = "updated"
-    return {"change": change, "urgent": new is not None,
-            "current_status": current_card["status"] if current_card else "absent",
-            "causes": list(current_card["causes"]) if current_card else []}
+    result = {"change": change, "urgent": new is not None,
+              "current_status": current_card["status"] if current_card else "absent",
+              "causes": list(current_card["causes"]) if current_card else []}
+    if change == "closed":
+        # Describe observed ledger changes, never invent a human rationale
+        # or equate closure with a delivered or acknowledged notification.
+        reason = "no_longer_urgent"
+        if current_card:
+            if current_card["review"] and current_card["review"] != previous_card["review"]:
+                reason = "new_owner_review"
+            elif set(current_card["active"]) != set(previous_card["active"]):
+                reason = "active_evidence_changed"
+        result["closure_reason"] = reason
+    return result
+
+
+def urgent_metadata(book, scope, after, limit):
+    """Bounded owner-only discovery without constructing evidence payloads."""
+    items = []
+    for key in sorted(k for k in book.cards if k[0] == scope and k[1:] > after):
+        card = book.effective(key)
+        if not _urgency(card) or not book.needs_review(key):
+            continue
+        items.append({"anchor": key[1], "when": key[2], "status": card["status"],
+                      "causes": list(card["causes"])})
+        if len(items) > limit:
+            return items[:limit], True
+    return items, False
 
 
 def review_queue(book, scope, *, quota=0, focus=None, ranking=None, alternate=None, ignored=0):
