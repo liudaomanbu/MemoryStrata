@@ -4,8 +4,9 @@ from pathlib import Path
 from shutil import which
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
-from memorystrata import authority
+from memorystrata import authority, git_bridge, recovery
 from memorystrata.recovery import Kit
 from memorystrata.workspace import Workspace, default_config
 from memorystrata.wire import Invalid
@@ -43,6 +44,27 @@ class RecoveryTests(unittest.TestCase):
         with self.assertRaises(Invalid):
             Kit.create(self.root/"second", self.w)
         self.assertTrue(target.change(paused=False).active())
+
+    def test_backup_uses_one_verified_physical_view_for_both_artifacts(self):
+        old_packet = self.w.broker.stores["private"].inputs()
+        with (patch.object(recovery, "archive_bytes", wraps=git_bridge.archive_bytes) as archive,
+              patch.object(recovery, "read_snapshot", wraps=recovery.read_snapshot) as replay):
+            self.kit.backup(self.w, self.bundle)
+        archive.assert_called_once()
+        replay.assert_called_once()
+        self.assertEqual((self.bundle/"private.bundle").read_bytes(), old_packet)
+        bad = self.root/"bad-backup"
+        with patch.object(recovery, "archive_bytes", return_value=b"not a Git archive"):
+            with self.assertRaises(Invalid):
+                self.kit.backup(self.w, bad)
+        self.assertFalse(bad.exists())
+        with patch.object(self.w.broker, "_current", return_value=False):
+            with self.assertRaisesRegex(Invalid, "raced publication"):
+                self.kit.backup(self.w, bad)
+        self.assertFalse(bad.exists())
+        self.assertEqual(self.kit.restore(self.bundle, self.dest)["status"], "verified_paused")
+        self.assertEqual(authority.export(self.w.paths["private"]),
+                         authority.export(Workspace(self.dest).paths["private"]))
 
     def test_old_backup_and_integrity_failure(self):
         self.kit.backup(self.w, self.bundle)

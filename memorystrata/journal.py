@@ -234,6 +234,12 @@ def validate_lineage(book, event):
                             "use a new group for a different axis, version, condition or grade")
 
 
+def recovery_packet(level, events):
+    """Serialize already verified owner-side inputs in the original format."""
+    obj = {"protocol": POLICY, "level": level, "events": list(events)}
+    return stable({"journal": obj, "sha256": sha(stable(obj))})
+
+
 class Journal:
     """Owner-only interface. Broker sessions must use narrower operations."""
 
@@ -317,8 +323,7 @@ class Journal:
     def inputs(self):
         """A control-plane recovery package, not a recall/search response."""
         _, head, book = read_snapshot(unpackage(authority.export(self.path)))
-        obj = {"protocol": POLICY, "level": head.level, "events": list(book.events.values())}
-        return stable({"journal": obj, "sha256": sha(stable(obj))})
+        return recovery_packet(head.level, book.events.values())
 
     @classmethod
     def rebuild(cls, path, payload):
