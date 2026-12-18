@@ -134,8 +134,7 @@ def attestation(book, event, level, *, original=None):
         result["format"] = "rejection-1"
     # Bind the original material of this scope, not a global ordinal
     # depending on unrelated data or disposable attention signals.
-    result["basis"] = sha(stable([e["id"] for e in book.events.values()
-                                  if e["scope"] == scope and e["op"] != "signal"]))
+    result["basis"] = book.review_basis(scope)
     origin = original if original is not None else supplied.get("origin_receipt")
     if origin is not None:
         exact(origin, "sha256 reviewed_version")
