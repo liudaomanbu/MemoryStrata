@@ -8,6 +8,7 @@ import unittest
 from memorystrata.client import Client
 from memorystrata.console import Console, show
 from memorystrata.operator import operate
+from memorystrata.worker import Worker
 from memorystrata.workspace import Workspace, default_config
 from test_client import ask, DAY, suggest
 
@@ -65,6 +66,27 @@ class OperatorConsole(unittest.TestCase):
         self.client.call({"action": "capture", "id": "another", "text": "thank you"})
         self.enter("4", "1", "N", "YES", "")
         self.assertEqual(self.client.call(ask())["value"], "A")
+
+    def test_pending_summary_distinguishes_no_parser_from_no_information(self):
+        note = "Do not echo the unselected contents of this engineering note."
+        row = self.client.call({"action":"capture", "id":"ordinary", "text":note})
+        label = self.enter("4", "", "")
+        self.assertIn("已收件，尚未处理", label)
+        self.assertNotIn(note, label)
+        self.assertEqual(Worker(self.client).step(1), {"degraded":1})
+        label = self.enter("4", "", "")
+        self.assertIn("默认处理器只读约定格式", label)
+        self.assertNotIn(note, label)
+        self.assertEqual(self.client.call(ask())["status"], "pending")
+        v = operate(self.w, "unit", {"action":"status"})["version"]
+        operate(self.w, "unit", {"action":"submit", "expected":v, "events":[{
+            "id":"manual-gap", "op":"assess", "data":{"receipt":row["receipt"], "claims":[],
+               "outcome":"degraded", "reason":"outside private processor detail", "retry":"later"}
+        }]})
+        label = self.enter("4", "", "")
+        self.assertIn("仍待核对", label)
+        self.assertNotIn("private processor detail", label)
+        self.assertEqual(self.client.call(ask())["status"], "pending")
 
     def test_review_passages_cannot_partially_close_a_multi_field_original(self):
         first = "Use the west hall only by reservation."
