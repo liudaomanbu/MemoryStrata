@@ -86,7 +86,8 @@ class Console:
         items = info["claims"]
         for i, row in enumerate(items, 1):
             active = row["id"] in card["active"]
-            eligibility = "可选" if active and row["direction"] == "for" else "不可选"
+            eligibility = ("待核生效日" if when == "unknown" else "可选") if (
+                active and row["direction"] == "for") else "不可选"
             if prior:
                 coverage = "上次认可" if row["id"] == prior["choose"] else (
                     "上次已审" if row["id"] in covered else "上次之后新增")

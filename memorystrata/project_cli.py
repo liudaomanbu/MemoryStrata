@@ -72,6 +72,8 @@ def register(commands):
             p.add_argument("--timeout", type=int, default=60)
             p.add_argument("--sample", type=int, default=0, help="extra checks per idle round")
             p.add_argument("--local-port", type=int, help="previously approved loopback model port")
+            p.add_argument("--review-undated", action="store_true",
+                           help="opt-in standing decision trial with unknown dates; never auto-confirms them")
         if verb in ("send", "serve", "mcp", "worker", "connect"):
             p.add_argument("--profile", default="local")
         if verb in ("admin", "send"):

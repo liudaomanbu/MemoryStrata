@@ -10,6 +10,7 @@ from memorystrata.client import Client
 from memorystrata.journal import Journal
 from memorystrata.operator import operate
 from memorystrata.recall import Navigator
+from memorystrata.wire import Invalid
 from memorystrata.workspace import Workspace, default_config
 from test_access import ASK, record
 from test_journal import DAY, apply, policy, receipt, review
@@ -112,6 +113,26 @@ class UseGuard(unittest.TestCase):
                                  "reason": "not supported", "expected": version})
         self.assertEqual(self.check(self.read()), {"status": "ready"})
 
+    def test_undated_standing_change_is_reviewable_but_not_executable(self):
+        unknown = self.propose("undated-move", "West", "unknown")
+        answer = self.read()
+        self.assertEqual(answer["value"], "East")
+        self.assertEqual(self.check(answer), VERIFY)
+        self.assertNotIn("West", str(answer))
+        self.assertFalse(self.c.call({"action": "recall", "day": NEXT, "query": "West"})["items"])
+        self.assertIn({"anchor": "hall", "when": "unknown"}, operate(self.w, "unit",
+                      {"action": "queue"})["candidates"])
+        with self.assertRaises(Invalid):
+            self.decide("unknown", unknown)
+        version = operate(self.w, "unit", {"action": "status"})["version"]
+        operate(self.w, "unit", {"action": "withdraw", "id": "withdraw-undated", "claims": [unknown],
+                                 "reason": "found written effective date", "expected": version})
+        dated = self.propose("dated-move", "West", NEXT)
+        self.decide(NEXT, dated)
+        self.assertEqual(self.read(DAY)["value"], "East")
+        self.assertEqual(self.read(NEXT)["value"], "West")
+        self.assertEqual(self.check(self.read(NEXT)), {"status": "ready"})
+
     def test_cross_partition_access_before_signal(self):
         paths = {k: self.root/(k+".git") for k in ("private", "sensitive")}
         Journal.create(paths["private"], "private").commit(record("a", "East", DAY))
@@ -147,7 +168,9 @@ class Applicability(unittest.TestCase):
                 (True, None, {"kind": "stop"}),
                 (True, "West", {"kind": "event"}),
                 (False, "West", {"when": LATER}),
-                (False, "West", {"when": "unknown"}),
+                (True, "West", {"when": "unknown"}),
+                (False, "East", {"when": "unknown"}),
+                (False, "West", {"when": "unknown", "kind": "event"}),
                 (False, "West", {"anchor": "posters"}),
                 (False, "East", {})):
             with self.subTest(value=value, args=args):
