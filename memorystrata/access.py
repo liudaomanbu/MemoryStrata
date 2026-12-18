@@ -292,32 +292,59 @@ class Broker:
             except (OSError, Invalid):
                 return PENDING.copy()
 
+    def _capture_fields(self, session, scope, external_id, content, *, targets=None, edition="v1", context=None):
+        require(name(scope) and self._live(session, scope) and session.profile.collect
+                and name(external_id) and name(edition) and text(content) and len(content) <= 65536
+                and (targets is None or names(targets)) and (context is None or name(context)),
+                "collection not available")
+        level = highest(self.defaults[scope], session.taint, screen(content), screen(targets or []))
+        actor = session.profile.actor
+        uid = "r-" + sha(stable([actor, scope, external_id, edition]))[:52]
+        data = {"origin": actor, "edition": edition, "text": content,
+                "targets": targets or [], "trace": uid}
+        if context is not None:
+            data["context"] = context
+        if edition == session.profile.edition:
+            for key in ("source", "reader"):
+                group = getattr(session.profile, key)
+                if group is not None:
+                    data[key] = group
+        return level, uid, data
+
     def collect(self, session, scope, external_id, content, *, targets=None, edition="v1", context=None):
         """Untrusted collection cannot choose credentials, rank or provenance."""
         with self.lock:
-            if not (name(scope) and self._live(session, scope) and session.profile.collect
-                    and name(external_id) and name(edition) and text(content) and len(content) <= 65536
-                    and (targets is None or names(targets)) and (context is None or name(context))):
-                return DENIED.copy()
             try:
-                level = highest(self.defaults[scope], session.taint, screen(content), screen(targets or []))
+                level, uid, data = self._capture_fields(session, scope, external_id, content,
+                                                      targets=targets, edition=edition, context=context)
                 forbidden = self._access(session, scope, level)
                 if forbidden or level not in self.stores:
                     return forbidden or DENIED.copy()
-                actor = session.profile.actor
-                uid = "r-" + sha(stable([actor, scope, external_id, edition]))[:52]
-                data = {"origin": actor, "edition": edition, "text": content,
-                        "targets": targets or [], "trace": uid}
-                if context is not None:
-                    data["context"] = context
-                if edition == session.profile.edition:
-                    for key in ("source", "reader"):
-                        group = getattr(session.profile, key)
-                        if group is not None:
-                            data[key] = group
                 return self._commit(session, scope, level, uid, "capture", data)
             except (Invalid, OSError, ValueError):
                 return DENIED.copy()
+
+    def collect_selected(self, session, scope, level, selected):
+        """Trusted intake only, with its workspace write lock and checked originals."""
+        with self.lock:
+            require(type(selected) is list and 1 <= len(selected) <= 32 and level in self.stores
+                    and not protected(level) and self.defaults.get(scope) == level, "invalid selected intake")
+            checked = [self._capture_fields(session, scope, **row) for row in selected]
+            ids = [uid for _, uid, _ in checked]
+            require(all(r[0] == level for r in checked) and len(ids) == len(set(ids))
+                    and not self._access(session, scope, level), "selected intake outside approved scope")
+            books, stamp = self._snapshot()
+            book = books[level]
+            require(not any(uid in other.events for uid in ids
+                            for l, other in books.items() if l != level),
+                    "cannot replay intake between partitions")
+            now = utc()
+            events = [{"id": uid, "op": "capture", "scope": scope, "data": data,
+                       "at": book.events.get(uid, {}).get("at", now)} for _, uid, data in checked]
+            require(self._current(stamp) and not self._access(session, scope, level),
+                    "concurrent generation change")
+            self.stores[level].commit(events, expected=book.version)
+            return {"status": "received", "receipts": ids}
 
     def assess(self, session, scope, level, external_id, data):
         with self.lock:

@@ -58,6 +58,73 @@ def _checked(workspace, contents, media, inspection):
     return data
 
 
+def _text_original(contents, level):
+    try:
+        original = contents.decode("utf-8")
+    except UnicodeError as exc:
+        raise Invalid("expected a UTF-8 document") from exc
+    require(text(original) and "\x00" not in original and len(original) <= 65536
+            and rank(screen(original)) <= rank(level), "select a smaller, approved text source")
+    return original
+
+
+def _valid_targets(targets, level):
+    return targets is None or (names(targets) and 1 <= len(targets) <= 16
+                               and rank(screen(targets)) <= rank(level))
+
+
+def batch_intake(w, scope, *, manifest, approve=None):
+    """Preview bounded selected files; publish all capture receipts together."""
+    require(w.active() and scope in w.config["scopes"], "inactive workspace or scope")
+    level = w.config["scopes"][scope]
+    require(not protected(level), "batch intake is for reviewed low-risk text only")
+    raw = _selected(manifest, w, 128 * 1024)
+    doc = parse(raw)
+    exact(doc, "files")
+    files = doc["files"]
+    require(type(files) is list and 1 <= len(files) <= 32, "invalid batch size")
+    selected, descriptors, originals = [], [], []
+    identities, digests = set(), set()
+    total = 0
+    for entry in files:
+        exact(entry, "id path", "edition targets context")
+        uid, edition, location = entry["id"], entry.get("edition", "v1"), entry["path"]
+        targets, context = entry.get("targets"), entry.get("context")
+        require(name(uid) and name(edition) and (uid, edition) not in identities and text(location)
+                and (context is None or name(context)) and _valid_targets(targets, level),
+                "invalid or repeated selected source")
+        path = Path(location)
+        require(path.is_absolute() and path.suffix.lower() in (".md", ".txt"), "select an absolute text file")
+        content = _selected(path, w, 262144)
+        total += len(content)
+        digest = sha(content)
+        require(total <= 1024 * 1024 and digest not in digests, "batch exceeds budget or repeats source bytes")
+        original = _text_original(content, level)
+        identities.add((uid, edition))
+        digests.add(digest)
+        normalized = sorted(targets) if targets is not None else None
+        descriptors.append({"id": uid, "edition": edition, "context": context, "targets": normalized,
+                            "bytes": len(content), "sha256": digest})
+        originals.append((path, content))
+        selected.append({"external_id": uid, "edition": edition, "content": original,
+                         "context": context, "targets": normalized})
+    plan = {"workspace": w.identity, "scope": scope, "level": level, "policy": w.policy,
+            "manifest_sha256": sha(raw), "files": descriptors}
+    ticket = sha(stable(plan))
+    if approve is None:
+        return {"status": "preview", **plan, "approve": ticket}
+    require(ticket == approve, "the reviewed files, ordering or destination changed")
+    with locked(w.lockfile):
+        require(w.active() and _selected(manifest, w, 128 * 1024) == raw
+                and all(_selected(path, w, 262144) == content for path, content in originals),
+                "a source or workspace changed after preview")
+        c = Client(w, scope)
+        try:
+            return c.gate.collect_selected(c.session, scope, level, selected)
+        finally:
+            c.close()
+
+
 def intake(w, scope, *, path, external, edition="v1", level=None, inspection=None, context=None,
            targets=None, approve=None):
     require(w.active() and scope in w.config["scopes"] and name(external) and name(edition)
@@ -78,16 +145,9 @@ def intake(w, scope, *, path, external, edition="v1", level=None, inspection=Non
         require(path.suffix.lower() in (".txt", ".md") and inspection is None and
                 level == w.config["scopes"][scope] and not protected(level),
                 "text import requires a regular low-risk .md or .txt source")
-        require(targets is None or (names(targets) and 1 <= len(targets) <= 16
-                                   and rank(screen(targets)) <= rank(level)),
-                "select up to 16 unique reviewed fields")
+        require(_valid_targets(targets, level), "select up to 16 unique reviewed fields")
         contents = _selected(path, w, 262144)
-        try:
-            original = contents.decode("utf-8")
-        except UnicodeError as exc:
-            raise Invalid("expected a UTF-8 document") from exc
-        require(text(original) and "\x00" not in original and len(original) <= 65536
-                and rank(screen(original)) <= rank(level), "select a smaller, approved text source")
+        original = _text_original(contents, level)
         details = None
     plan = {"workspace": w.identity, "scope": scope, "level": level, "policy": w.policy,
             "id": external, "edition": edition, "context": context, "bytes": len(contents),

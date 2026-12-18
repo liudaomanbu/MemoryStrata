@@ -28,6 +28,7 @@ def register(commands):
         ("calibrate", "owner-only measurement preview, publication or channel binding"),
         ("draft", "owner-only stage, review, or confirm a Markdown state correction"),
         ("intake", "owner-only preview and import of one selected original"),
+        ("intake-batch", "owner-only preview and atomic intake of an explicit list of text originals"),
         ("admin", "trusted owner only: one JSON action on stdin"),
         ("console", "trusted owner only: interactive review and workspace controls"),
         ("restore", "trusted owner only: restore to a new paused workspace"),
@@ -63,6 +64,9 @@ def register(commands):
                            help="one checked affected field; repeat only if the full range is known")
             p.add_argument("--edition", default="v1")
             p.add_argument("--inspection", type=Path)
+            p.add_argument("--approve")
+        if verb == "intake-batch":
+            p.add_argument("--manifest", type=Path, required=True)
             p.add_argument("--approve")
         if verb == "worker":
             p.add_argument("--once", action="store_true")
@@ -142,6 +146,9 @@ def run(args):
             return intake(w, args.scope, path=args.file, external=args.id, level=args.level,
                           edition=args.edition, inspection=args.inspection,
                           context=args.context, targets=args.targets, approve=args.approve)
+        if args.verb == "intake-batch":
+            from .intake import batch_intake
+            return batch_intake(w, args.scope, manifest=args.manifest, approve=args.approve)
         if args.verb == "console":
             from .console import run_console
             return run_console(w, args.scope)

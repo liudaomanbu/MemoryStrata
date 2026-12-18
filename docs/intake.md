@@ -15,6 +15,23 @@ python3 -m memorystrata project intake --home "$HOME/strata-test" --scope exampl
 
 如果你已核对这段原文影响的**全部**字段，可选加上一个或多个 `--target`，如 `--target room.access --target storage.location`。务必查看预览中的 `targets` 再用同样参数确认；更改任何字段都需要新票据。范围不明就不要填，否则可能漏掉本该标为待核的字段。不会改动原文或让提议自动通过，也不对 PDF/图片接受这项参数。独立的提取器或 MCP 处理者漏掉其中一个字段时不能把原件标为已处理。经人工核实确实没有待提取结论，可由管理员在原回执上另行处理；不要按模型猜测把范围缩小。
 
+## 多份明确选择的文本
+
+用一个自己保存的 UTF-8 JSON 清单逐项列出原件的**绝对路径**。不扫描目录，不把清单或原件提交到业务仓库。以下只是结构示例；按自己核对的内容选择。字段不明可省略 `targets`，不填空数组。
+
+~~~json
+{"files":[
+  {"id":"decision-one","path":"/private/sources/one.md","edition":"v1","targets":["room.access"]},
+  {"id":"decision-two","path":"/private/sources/two.txt","context":"venue"}
+]}
+~~~
+
+~~~sh
+python3 -m memorystrata project intake-batch --home "$HOME/strata-test" --scope example --manifest /private/batch.json
+~~~
+
+逐条核对原件、字段和预览摘要。同样命令追加 `--approve 预览返回的完整票据` 后一次签收：有一项不符则整批不生效，成功后返回按原清单排序的收件凭据。相同批次重试不重复签收；变更清单、顺序、作用域、文件内容或工作区策略后重新预览。最多 32 份、原文合计 1 MiB；同一批不拍两份相同字节。它不产生候选、不调用模型，也不处理 PDF/图片。签收后照常独立核实和采信。
+
 ## 受控附件路径（不适用于普通桌面试验）
 
 只适用于已经独立验证过身份、权限、存储、输出和进程隔离的操作员环境。禁止使用真实密钥。程序不解析文档、不做 OCR、不运行宏，也不能判定图像是否含敏感文本。最外层格式检查、摘要和本地字符串筛查都不代替逐页人工核验。不要把模型给出的校对表当成人工审核。
