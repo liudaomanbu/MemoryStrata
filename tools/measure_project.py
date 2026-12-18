@@ -4,6 +4,7 @@ import json
 from math import ceil
 from pathlib import Path
 from statistics import median
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from time import perf_counter
@@ -60,8 +61,39 @@ def measure(fn, samples):
     return {"median_ms": round(median(times), 2), "p95_ms": round(times[ceil(len(times)*.95)-1], 2)}
 
 
-def run(root, count, samples):
+def cold_measure(root, program, samples):
+    cases = (("read", {"anchor": "color"}), ("recall", {"query": "blue"}),
+             ("start", {"required": ["color"]}))
+    result = {}
+    for op, fields in cases:
+        def query():
+            request = json.dumps({"action": op, "day": DAY, **fields}).encode()
+            response = subprocess.run([sys.executable, "-I", program, "project", "send",
+                                       "--home", root, "--scope", DOMAIN],
+                                      input=request, capture_output=True, check=True, timeout=180)
+            out = json.loads(response.stdout)
+            if op == "read":
+                check(out.get("status") == "ready" and out.get("value") == "blue", "cold read failed")
+            else:
+                check(out.get("status") == "selected" and
+                      any(row.get("anchor") == "color" and row.get("value") == "blue" for row in out["items"]),
+                      "cold navigation lost evidence")
+        result[op] = measure(query, samples)
+    return result
+
+
+def peak_python_kib():
+    try:
+        import resource
+    except ImportError:
+        return None
+    value = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return value // 1024 if sys.platform == "darwin" else value
+
+
+def run(root, count, samples, *, program=None, cold_samples=0):
     from memorystrata.client import Client
+    from memorystrata.git_bridge import REF, _git, archive_bytes
     from memorystrata.workspace import Workspace, default_config
 
     workspace = Workspace.create(root/"ledger", default_config(DOMAIN))
@@ -97,11 +129,19 @@ def run(root, count, samples):
         check(book.query(DOMAIN, "channel", "2020-01-04")["value"] == "A", "prior valid time lost")
         missing = set(range(1, count+1)) - {int(k.split("-")[1]) for k in book.raw}
         check(not missing, "original silently lost")
-        return {"synthetic": True, "originals": count, "events": book.version,
-                "batch_import_ms": round(1000*ingest, 2), "rescan_write_ms": round(1000*recover, 2),
-                "unrelated_read": warm, "samples": samples, "missed_receipts": len(missing),
-                "duplicate_effects": book.version-len(input_events)-len(next_events),
-                "pending_during_outage": report, "pending_after": book.progress()["pending"]}
+        oid = _git(journal.path, "rev-parse", "--verify", REF).strip().decode("ascii")
+        archive_size = len(archive_bytes(journal.path, oid))
+        result = {"synthetic": True, "originals": count, "events": book.version,
+                  "batch_import_ms": round(1000*ingest, 2), "rescan_write_ms": round(1000*recover, 2),
+                  "unrelated_read": warm, "samples": samples, "missed_receipts": len(missing),
+                  "duplicate_effects": book.version-len(input_events)-len(next_events),
+                  "pending_during_outage": report, "pending_after": book.progress()["pending"],
+                  "git_archive_bytes": archive_size, "python_peak_kib": peak_python_kib()}
+        if cold_samples:
+            check(program is not None, "cold comparison requires a trusted portable program")
+            result["cold_process"] = cold_measure(workspace.root, program, cold_samples)
+            result["cold_samples"] = cold_samples
+        return result
     finally:
         c.close()
 
@@ -111,10 +151,15 @@ if __name__ == "__main__":
     parser.add_argument("--samples", type=int, default=12)
     parser.add_argument("--originals", type=int, default=500)
     parser.add_argument("--program", type=Path, help="trusted local portable bundle")
+    parser.add_argument("--cold-samples", type=int, default=0,
+                        help="independent processes per cold operation (0 or 3..10; requires --program)")
     args = parser.parse_args()
-    if not 3 <= args.samples <= 100 or not 103 <= args.originals <= 1000:
-        parser.error("use 103..1000 originals; 3..100 samples")
+    if not 3 <= args.samples <= 100 or not 103 <= args.originals <= 10000:
+        parser.error("use 103..10000 originals; 3..100 warm samples")
+    if args.cold_samples and (not 3 <= args.cold_samples <= 10 or not args.program):
+        parser.error("cold samples require --program and 3..10 processes per operation")
     path = args.program.resolve(strict=True) if args.program else Path(__file__).resolve().parents[1]
     sys.path.insert(0, str(path))
     with TemporaryDirectory() as temp:
-        print(json.dumps(run(Path(temp), args.originals, args.samples), indent=2))
+        print(json.dumps(run(Path(temp), args.originals, args.samples, program=args.program and path,
+                             cold_samples=args.cold_samples), indent=2))
