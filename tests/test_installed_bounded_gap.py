@@ -16,7 +16,10 @@ SOURCE = Path(__file__).resolve().parents[1]
 class InstalledBoundedGap(unittest.TestCase):
     def test_discarded_intake_ack_restarted_worker_and_an_independent_safe_read(self):
         with TemporaryDirectory(prefix="strata-installed-gap-") as temp:
-            root = Path(temp)
+            # The installed connect command returns physical paths, as does
+            # the standalone Trial runner. macOS temp roots may use /var
+            # while the physical directory is /private/var.
+            root = Path(temp).resolve()
             program = root/"independent.pyz"
             subprocess.run([sys.executable, "-I", str(SOURCE/"tools"/"build_zipapp.py"), str(program)],
                            check=True, capture_output=True, timeout=30)
