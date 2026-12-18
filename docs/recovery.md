@@ -9,7 +9,10 @@ rolling back both the kit and the files, nor revoke uncontrolled copies.
 
 1. A Kit is bound to a workspace identity. Under an owner lock backup checks
    all partition tips, reads independent canonical source/control streams,
-   and records signed generation, counts and integrity checks. It retains
+   and records signed generation, counts and integrity checks. Each partition's
+   recovery stream and portable hash come from one pinned, fully verified Git
+   tree. The backup rechecks the publication before advancing the catalog;
+   it never trusts a reader's search cache. It retains
    policy history, not session credentials, ephemeral work, queues external
    to the source ledger, or disposable indexes. A stale divergent branch
    cannot become the next backup generation. Use a fresh path every time.
@@ -26,9 +29,10 @@ rolling back both the kit and the files, nor revoke uncontrolled copies.
    Git partition in a new path from inputs, and compares the exact portable
    digest including receipts. Missing members never silently create an empty
    partition. On failure a partially initialized target cannot be enabled.
-   Success leaves a verified **paused** copy. Check its access policy,
-   freeze the prior writer, capture a final backup if there were changes
-   and switch only after verification. Do not activate two writers.
+   For a handoff, stop other writers first, take a final backup while the old
+   workspace is active, then pause it before restoring. A successful restore
+   leaves a verified **paused** copy. Check its access policy before resuming.
+   Do not activate two writers.
 4. Roll back code only to a reader that verifies the current snapshot. For
    a business error append a correction or re-publish a verified policy as
    a new revision. Never revert the only live store to an earlier backup.
