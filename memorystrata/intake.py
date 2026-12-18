@@ -6,13 +6,14 @@ import os
 from pathlib import Path
 import stat
 
-from .book import exact, name, text
+from .book import exact, name, names, text
 from .client import Client
 from .journal import parse, stable
 from .operator import operate
 from .security import protected, rank, screen
 from .tasks import validate_report
 from .wire import Invalid, require, sha
+from .workspace import locked
 
 MEDIA = {".pdf": ("application/pdf", b"%PDF-", b"%%EOF"),
          ".png": ("image/png", b"\x89PNG\r\n\x1a\n", b"IEND\xaeB\x60\x82"),
@@ -57,7 +58,8 @@ def _checked(workspace, contents, media, inspection):
     return data
 
 
-def intake(w, scope, *, path, external, edition="v1", level=None, inspection=None, context=None, approve=None):
+def intake(w, scope, *, path, external, edition="v1", level=None, inspection=None, context=None,
+           targets=None, approve=None):
     require(w.active() and scope in w.config["scopes"] and name(external) and name(edition)
             and (context is None or name(context)), "check scope and source identity")
     path = Path(path)
@@ -66,7 +68,7 @@ def intake(w, scope, *, path, external, edition="v1", level=None, inspection=Non
     require(level in w.paths and rank(level) >= rank(w.config["scopes"][scope]), "unavailable partition")
     if media:
         require(protected(level) and w.config["admitted"], "inspected media needs a protected workspace")
-        require(context is None, "do not attach untrusted context to inspected media")
+        require(context is None and targets is None, "inspected media uses only its checked fields")
         contents = _selected(path, w, 8*1024*1024)
         if inspection is None:
             return {"status": "inspection_required", "sha256": sha(contents), "bytes": len(contents)}
@@ -76,6 +78,9 @@ def intake(w, scope, *, path, external, edition="v1", level=None, inspection=Non
         require(path.suffix.lower() in (".txt", ".md") and inspection is None and
                 level == w.config["scopes"][scope] and not protected(level),
                 "text import requires a regular low-risk .md or .txt source")
+        require(targets is None or (names(targets) and 1 <= len(targets) <= 16
+                                   and rank(screen(targets)) <= rank(level)),
+                "select up to 16 unique reviewed fields")
         contents = _selected(path, w, 262144)
         try:
             original = contents.decode("utf-8")
@@ -88,21 +93,26 @@ def intake(w, scope, *, path, external, edition="v1", level=None, inspection=Non
             "id": external, "edition": edition, "context": context, "bytes": len(contents),
             "sha256": sha(contents), "media": media[0] if media else "text/plain",
             "inspection": sha(stable(details)) if details else None}
+    if targets is not None:
+        plan["targets"] = sorted(targets)
     ticket = sha(stable(plan))
     if approve is None:
         return {"status": "preview", **plan, "approve": ticket}
     require(ticket == approve, "the reviewed original or destination changed")
     if not media:
-        c = Client(w, scope)
-        try:
-            args = {"action": "capture", "id": external, "edition": edition, "text": original}
-            if context is not None:
-                args["context"] = context
-            answer = c.call(args)
-            require(answer["status"] == "received", "source identity reused or intake refused")
-            return answer
-        finally:
-            c.close()
+        with locked(w.lockfile):
+            # Matching an old preview is not enough if policy or the
+            # owner-only file selection changed before taking the lock.
+            require(w.active() and _selected(path, w, 262144) == contents,
+                    "source or workspace changed after preview")
+            c = Client(w, scope)
+            try:
+                answer = c.gate.collect(c.session, scope, external, original, edition=edition,
+                                        context=context, targets=plan.get("targets"))
+                require(answer["status"] == "received", "source identity reused or intake refused")
+                return answer
+            finally:
+                c.close()
     report = details["report"]
     capture = {"origin": "inspected", "edition": edition, "text": details["text"],
                "media": media[0], "attachment": {"sha256": sha(contents), "bytes": b64encode(contents).decode()},

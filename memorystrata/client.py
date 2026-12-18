@@ -154,6 +154,8 @@ class Client:
                     continue
                 items.append({"receipt": rid, "text": raw["text"], "untrusted": True,
                               "edition": raw["edition"], "status": gap["status"]})
+                if raw["targets"]:
+                    items[-1]["targets"] = list(raw["targets"])
                 if len(items) >= limit:
                     break
         else:

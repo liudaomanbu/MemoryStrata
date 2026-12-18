@@ -44,6 +44,11 @@ def date_ok(s):
     return type(s) is str and day(s)
 
 
+def covers_targets(raw, claims):
+    """An unattended receipt cannot skip explicitly covered fields."""
+    return not raw["targets"] or set(raw["targets"]) == {row.get("anchor") for row in claims}
+
+
 def ids_for(items):
     return sorted(c["id"] for c in items)
 

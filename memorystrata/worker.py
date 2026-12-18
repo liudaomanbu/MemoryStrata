@@ -8,7 +8,7 @@ import re
 from secrets import SystemRandom
 from time import sleep
 
-from .book import check_claim, exact, name, qualified
+from .book import check_claim, covers_targets, exact, name, qualified
 from .journal import parse, stable
 from .security import highest, rank, screen
 from .wire import Invalid, require, sha
@@ -188,6 +188,9 @@ class Worker:
         try:
             item = self._input(b, allowed, rid)
             data = assessed(self.processor(parse(stable(item))), b.raw[rid], rid)
+            if data["outcome"] == "ok" and not covers_targets(b.raw[rid], data["claims"]):
+                data = {"outcome": "degraded", "claims": [], "reason": "incomplete_target_coverage",
+                        "retry": "review all declared targets or obtain owner assessment"}
         except Exception:
             # Do not persist exceptions or untrusted model output on failure.
             data = {"outcome": "degraded", "claims": [], "reason": "processor_failed",
