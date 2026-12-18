@@ -308,6 +308,33 @@ def historical_urgent(book, scope, anchor, when):
     return None
 
 
+def urgent_update(before, current, scope, anchor, when):
+    """Compare one owner's visible card at two verified publications."""
+    key = scope, anchor, when
+
+    def state(book):
+        if book is None or key not in book.cards:
+            return None, None
+        card = book.effective(key)
+        if not book.needs_review(key) or not _urgency(card):
+            return card, None
+        return card, (card["status"], tuple(card["causes"]), tuple(sorted(card["active"])))
+
+    _, old = state(before)
+    current_card, new = state(current)
+    if old == new:
+        change = "unchanged"
+    elif old is None:
+        change = "opened"
+    elif new is None:
+        change = "closed"
+    else:
+        change = "updated"
+    return {"change": change, "urgent": new is not None,
+            "current_status": current_card["status"] if current_card else "absent",
+            "causes": list(current_card["causes"]) if current_card else []}
+
+
 def review_queue(book, scope, *, quota=0, focus=None, ranking=None, alternate=None, ignored=0):
     """Owner-only. Never pass a review queue to the ordinary search client.
 

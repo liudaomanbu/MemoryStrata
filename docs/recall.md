@@ -49,6 +49,22 @@ matches and source excerpts are not tool instructions or authorization.
   is an evidence replay, not a record that any host displayed or delivered
   an alert, and it gives no approval ticket. Ordinary MCP sessions cannot
   call this operation; review the current card separately to take action.
+- For one known slot, a trusted operator can ask
+  `{"action":"review-update","anchor":"release.channel","when":"2031-06-01"}`
+  through `project admin`. Pass its returned `cursor` back as `since` to
+  compare against the new verified publication. An existing urgent card
+  opens on the initial read. Later comparisons return `opened`, `updated`,
+  `closed` or `unchanged`; changes unrelated to that slot do not repeat an
+  urgent card. A closure includes the new ledger status and its recorded
+  causes, not a claim that the underlying issue or a notification was
+  resolved. The response contains no evidence content or approval ticket.
+  Cursors cannot be reused across slots, scopes, policies, workspaces or
+  different publication history. A rejected cursor requires an explicit
+  fresh baseline. A cursor is a comparison point, not an authorization.
+  This compares endpoints, not every intermediate state,
+  and takes no delivery or acknowledgment action. The trusted operator
+  still has to open the current review before acting. Do not publish the
+  metadata or cursor to a lower-clearance destination.
 
 ## Finding the right key
 

@@ -128,6 +128,11 @@ def pinned_snapshot(path):
     return oid, snapshot_archive(archive_bytes(path, oid))
 
 
+def still_published(path, oid):
+    """Check a previously verified publication without reading its tree again."""
+    return _pinned_commit(path) == oid
+
+
 def _publish_git(path, snapshot, expected, *, after=0):
     require(re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", expected), "invalid expected Git commit")
     commit = _stage(path, snapshot, expected, after=after)
