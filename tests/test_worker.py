@@ -38,6 +38,38 @@ class Digestion(unittest.TestCase):
     def book(self):
         return self.w.broker.stores["private"].read()
 
+    def test_notation_preserves_checked_utc_seconds_without_rounding_or_approval(self):
+        first, second = "2031-06-01T08:30:00Z", "2031-06-01T08:30:01Z"
+        origins = [self.send("earlier", f"remember {first} channel: blue"),
+                   self.send("later", f"remember {second} channel: green")]
+        worker = Worker(self.c)
+        self.assertEqual(worker.step(), {"ok":2})
+        claims = sorted(self.book().claims.values(), key=lambda row: row["when"])
+        self.assertEqual([(row["when"],row["value"],row["receipt"]) for row in claims],
+                         [(first,"blue",origins[0]),(second,"green",origins[1])])
+        for row in claims:
+            self.assertIn(row["when"], row["fragment"])
+            when = row["when"]
+            self.assertEqual(self.book().effective(("unit","channel",when))["status"], "candidate")
+        for row in claims:
+            info = operate(self.w, "unit", {"action":"review","anchor":"channel","when":row["when"]})
+            result = operate(self.w, "unit", {"action":"decide","anchor":"channel","when":row["when"],
+                             "ticket":info["ticket"],"choose":row["id"],"reason":"verified fictional input"})
+            self.assertEqual(result["status"],"recorded")
+        self.assertEqual(self.c.call({"action":"read","anchor":"channel","day":first})["value"], "blue")
+        self.assertEqual(self.c.call({"action":"read","anchor":"channel","day":second})["value"], "green")
+        self.assertEqual(self.c.call({"action":"read","anchor":"channel","day":"2031-06-01"})["reason"],
+                         "time_precision_required")
+        bad = {
+            self.send(ident,f"remember {unverified} channel: not a proposal")
+            for ident,unverified in (("offset","2031-06-01T08:30:02+00:00"),
+                                      ("fraction","2031-06-01T08:30:02.001Z"),
+                                      ("invalid","2031-02-30T08:30:02Z"))
+        }
+        self.assertEqual(worker.step(), {"degraded":3})
+        self.assertEqual(set(self.book().queue), bad)
+        self.assertEqual(len(self.book().claims), 2)
+
     def test_lost_notification_restart_fairness_and_idempotency(self):
         worker = Worker(self.c)
         failed = self.send("a", "ambiguous")
