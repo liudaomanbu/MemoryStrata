@@ -58,6 +58,51 @@ class VerifiedSession(unittest.TestCase):
         with self.assertRaises(Invalid):
             snapshot_archive(b"not a Git archive")
 
+    def test_large_direct_cache_rechecks_bytes_and_never_shares_between_sessions(self):
+        with patch("memorystrata.access.MAX_VERIFIED_TREE_BYTES", 1), \
+                patch("memorystrata.access.archive_bytes", wraps=archive_bytes) as archive, \
+                patch("memorystrata.access.read_snapshot", wraps=read_snapshot) as replay:
+            first = self.answer()
+            self.assertEqual(first["value"], "old")
+            first["evidence"].clear()
+            second = self.answer()
+            self.assertEqual(second["value"], "old")
+            self.assertTrue(second["evidence"])
+            self.assertNotEqual(second["pin"], first["pin"])
+            self.assertEqual(self.gate.recheck(self.client, second["pin"], DAY), {"status": "ready"})
+            self.assertEqual(replay.call_count, 1)
+            self.assertEqual(archive.call_count, 3)
+
+            other = self.gate.issue(self.client.profile)
+            self.assertEqual(self.gate.recheck(other, second["pin"], DAY), {"status": "denied"})
+            self.assertEqual(self.gate.read(other, "unit", "channel", DAY)["value"], "old")
+            self.assertEqual(replay.call_count, 2)
+            self.assertEqual(self.answer(known_at="2031-12-31T00:00:00Z"), {"status": "absent"})
+            self.assertEqual(replay.call_count, 3)
+
+            with patch("memorystrata.access.archive_bytes", return_value=b"corrupt pinned bytes"):
+                self.assertEqual(self.answer(), {"status": "pending"})
+                self.assertEqual(self.gate.recheck(self.client, second["pin"], DAY), {"status": "pending"})
+            self.assertEqual(self.answer()["value"], "old")
+            self.gate.authorize(self.client, "unit", "private", allow=False)
+            self.assertEqual(self.answer(), {"status": "denied"})
+            self.assertFalse(self.client.direct_reads)
+            self.gate.revoke(other)
+            self.assertFalse(other.direct_reads)
+
+    def test_large_direct_cache_keeps_a_small_bound_and_checks_floors(self):
+        with patch("memorystrata.access.MAX_VERIFIED_TREE_BYTES", 1), \
+                patch("memorystrata.access.MAX_DIRECT_ENTRIES", 1), \
+                patch("memorystrata.access.read_snapshot", wraps=read_snapshot) as replay:
+            self.assertEqual(self.answer()["value"], "old")
+            self.assertEqual(self.gate.read(self.client, "unit", "channel", "2032-01-06")["value"], "old")
+            self.assertEqual(len(self.client.direct_reads), 1)
+            self.assertEqual(self.answer()["value"], "old")
+            self.assertEqual(replay.call_count, 3)
+            self.gate.floors["private"] = 9999
+            self.assertEqual(self.answer(), {"status": "pending"})
+            self.assertFalse(self.client.direct_reads)
+
     def test_changed_generation_and_revocation(self):
         prior = self.answer()["pin"]
         self.journal.commit(record("new", "current", DAY))
