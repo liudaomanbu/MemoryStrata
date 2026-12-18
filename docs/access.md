@@ -27,7 +27,9 @@ valid only for the current session, day, source generations and grants.
 Recheck before use and discard old answers on failure.
 
 Incoming strings and rendered responses pass a local pattern filter before
-publication/delivery. It is a best-effort floor, not guaranteed semantic
+publication/delivery. The scope-prefix digest of an independently recomputed
+review receipt is protocol metadata, not source text; other fields, including
+source excerpts and the operator's reasons, still pass the same screening. It is a best-effort floor, not guaranteed semantic
 classification. Opaque media require controlled manual inspection in the
 restricted partition. Collector input cannot set authority or participate in
 terminal adjudication. Untrusted text is data; no text is an instruction to
