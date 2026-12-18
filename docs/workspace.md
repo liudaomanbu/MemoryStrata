@@ -22,7 +22,10 @@ sets the goal and acceptance criteria. A terminal state needs an explicit
 reopen. A partial unit of work, an upstream notification and a merged change
 are not implicit completion. The owner must confirm completion and all
 required fields must be usable; missing, disputed or changed inputs block
-acceptance or reopen its effective state. Cross-partition acceptance is not
+acceptance or reopen its effective state. A confirmed historical value that
+now requires verification is not usable for acceptance. Prior completion
+receipts are preserved, and replay does not reinterpret their original
+publication rules. Cross-partition acceptance is not
 inferred from a single partition: consolidate in a suitably protected scope.
 
 For evidence follow-up, match subject, batch, category, sample-date window,

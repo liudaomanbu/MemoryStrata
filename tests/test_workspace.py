@@ -82,6 +82,45 @@ class WorkspaceTests(unittest.TestCase):
         w.owner("private", [done], expected=5)
         self.assertEqual(w.handoff(*args)["content"]["next"], "new plan")
 
+    def test_new_completion_rejects_a_conflicting_candidate_in_same_atomic_batch(self):
+        w = self.w
+        req = task("begin", "active", requirements={"channel": "A"})
+        w.owner("private", [req]+receipt("a", "A")+[review("a", ["a"])], expected=0)
+        done = task("finish", "completed", "begin", confirm=True, day=2)
+        latest = receipt("b", "B", when="2032-01-02", day=2)
+        store = w.broker.stores["private"]
+        initial = store.inputs()
+        with self.assertRaisesRegex(Invalid, "acceptance criteria"):
+            w.owner("private", latest+[done], expected=4)
+        self.assertEqual(store.inputs(), initial)
+        w.owner("private", latest, expected=4)
+        self.assertEqual(status(store.read(), "unit", "task", "2032-01-02")["missing"], ["channel"])
+        with self.assertRaisesRegex(Invalid, "acceptance criteria"):
+            w.owner("private", [done], expected=6)
+        w.owner("private", [review(None, ["b"], uid="reject-b", when="2032-01-02", day=2)],
+                expected=6)
+        self.assertEqual(status(store.read(), "unit", "task", "2032-01-02")["missing"], [])
+        w.owner("private", [done], expected=7)
+        self.assertEqual(status(store.read(), "unit", "task", "2032-01-02")["effective_phase"], "completed")
+
+    def test_existing_completion_is_replayable_but_live_status_reports_missing(self):
+        from memorystrata.ledger import package, unpackage
+        from memorystrata.journal import read_snapshot, reconstruct
+
+        req = task("begin", "active", requirements={"channel": "A"})
+        prior = [req]+receipt("a", "A")+[review("a", ["a"])]
+        later = receipt("b", "B", when="2032-01-02", day=2)
+        done = task("finish", "completed", "begin", confirm=True, day=2)
+        # The old format allowed publishing finish with a historical value.
+        snapshot, _, _ = reconstruct("private", prior+later+[done])
+        contents = package(snapshot)
+        clean, _, b = read_snapshot(unpackage(contents))
+        self.assertEqual(package(clean), contents)
+        projected = status(b, "unit", "task", "2032-01-02")
+        self.assertEqual((projected["phase"], projected["effective_phase"], projected["missing"]),
+                         ("completed", "awaiting_evidence", ["channel"]))
+        self.assertEqual(status(b, "unit", "task", DAY)["missing"], [])
+
 
 class FollowUp(unittest.TestCase):
     def test_match_unit_partial_conflicts_and_reopening(self):

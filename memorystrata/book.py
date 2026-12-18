@@ -148,7 +148,7 @@ class Book:
         h.update(b"]")
         return h.hexdigest()
 
-    def accept(self, event):
+    def accept(self, event, *, publish=False):
         """Mutates a private candidate only. On exception discard the book."""
         exact(event, "id at op scope data")
         uid, scope, at, arg = (event[k] for k in ("id", "scope", "at", "data"))
@@ -161,7 +161,8 @@ class Book:
                     "signal": self._signal, "task": self._task, "spotcheck": self._spotcheck}
         op = event["op"]
         require(name(op) and op in handlers, "unsupported project event")
-        touched = handlers[op](uid, scope, arg)
+        touched = (self._task(uid, scope, arg, publish=publish) if op == "task"
+                   else handlers[op](uid, scope, arg))
         if op != "signal":
             prefix = self._review_prefixes.get(scope)
             if prefix is None:
@@ -281,9 +282,9 @@ class Book:
         self.reviews[key] = uid
         return {key}
 
-    def _task(self, uid, scope, data):
+    def _task(self, uid, scope, data, *, publish=False):
         from .tasks import update
-        update(self, uid, scope, data)
+        update(self, uid, scope, data, publish=publish)
         return set()
 
     def _spotcheck(self, uid, scope, data):
