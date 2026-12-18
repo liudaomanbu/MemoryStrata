@@ -71,10 +71,25 @@ class Host:
             return reply["result"]
         raise RuntimeError("Codex timed out at "+method)
 
-    def start(self, project):
+    def initialize(self):
         self.request("initialize", {"clientInfo":{"name":"strata_trial","version":"1"},
                                     "capabilities":{"experimentalApi":True}})
         self.request("initialized", {}, notify=True)
+
+    def check_untrusted_hooks(self, project):
+        entries = self.request("hooks/list", {"cwds": [str(project)]})["data"]
+        ensure(len(entries)==1 and not entries[0].get("errors"), "hook inventory unavailable")
+        hooks = entries[0]["hooks"]
+        ensure(len(hooks)==2 and {h.get("eventName") for h in hooks}=={"sessionStart","userPromptSubmit"}
+               and all(h.get("source")=="project" and h.get("handlerType")=="command"
+                       and h.get("enabled") is True and h.get("isManaged") is False
+                       and h.get("trustStatus")=="untrusted" for h in hooks),
+               "generated hooks were not discovered as exact untrusted project commands")
+
+    def start(self, project, probe_hooks=False):
+        self.initialize()
+        if probe_hooks:
+            self.check_untrusted_hooks(project)
         self.thread = self.request("thread/start", {"cwd":str(project),"ephemeral":True,
                    "approvalPolicy":"never","sandbox":"read-only","allowProviderModelFallback":False})["thread"]["id"]
         result=self.request("mcpServerStatus/list", {"threadId":self.thread,"serverName":"memorystrata"})
@@ -95,12 +110,12 @@ class Host:
 
 
 @contextmanager
-def connected(codex, env, project):
+def connected(codex, env, project, probe_hooks=False):
     proc = sp.Popen([*codex,"app-server","--stdio"],cwd=project,env=env,
                     stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.DEVNULL)
     try:
         host=Host(proc)
-        host.start(project)
+        host.start(project, probe_hooks=probe_hooks)
         yield host
     finally:
         proc.stdin.close()
@@ -167,6 +182,18 @@ def run(root, program, codex):
     target=project/".codex"/"config.toml"
     config=project_cmd("connect","--format","codex")
     target.write_bytes(config)
+    hookfile=project/".codex"/"hooks.json"
+    base=[sys.executable,"-I",str(program),"project","connect","--home",str(vault),
+          "--scope","sample","--format","hooks","--root",str(project)]
+    generated=sp.run(base,env=env,cwd=project,capture_output=True,timeout=50)
+    hook_compatible=generated.returncode==0
+    if hook_compatible:
+        entry=json.loads(generated.stdout)
+        ensure(set(entry["hooks"])=={"SessionStart","UserPromptSubmit"}, "unexpected hooks")
+        hookfile.write_bytes(generated.stdout)
+    else:
+        ensure(os.name=="nt" and b"use the MCP argument array instead of a shell command" in generated.stderr,
+               "valid synthetic project failed to generate hooks")
     setting=json.loads(command([*codex,"mcp","get","memorystrata","--json"],env,project))
     ensure(setting.get("enabled") and setting["transport"]["type"]=="stdio", "project config not loaded")
     print("Codex loaded the project-local stdio service",flush=True)
@@ -177,7 +204,7 @@ def run(root, program, codex):
     note={"goal":"verify hall color","next":"verify the next receipt","ruled_out":"stale output",
           "constraints":"don't touch project files","pointers":"original reviewed fictional receipt"}
     stage("begin","active",goal="verify hall color",requirements={key:"blue"})
-    with connected(codex,env,project) as first:
+    with connected(codex,env,project,probe_hooks=hook_compatible) as first:
         startup=first.call("start",day=day,task="hall")
         ensure(startup["guidance"]["rules"]["verification"]=="check current evidence before use"
                and startup["tasks"][0]["missing"]==[key],"startup rules or task missing")
@@ -224,8 +251,11 @@ def run(root, program, codex):
         cfg=admin(action="config")
         admin(action="pause",policy=cfg["policy"])
         ensure(second.call("read",expect_denied=True,**opts)["status"]=="denied","paused workspace still in use")
-    ensure(target.read_bytes()==config, "client config changed unexpectedly")
-    return {"result":"passed","synthetic":True,"new_codex_processes":2,"model_turns":0,
+    ensure(target.read_bytes()==config and (not hook_compatible or hookfile.read_bytes()==generated.stdout),
+           "client config changed unexpectedly")
+    return {"result":"passed","synthetic":True,
+            "project_hook_discovery":"untrusted_as_expected" if hook_compatible else "unsupported_windows_command_path",
+            "native_hook_executions":0,"new_codex_processes":2,"model_turns":0,
             "app_version":app_version,"project_configuration":True,"cross_session_read_write":True,"task_handoff_and_confirmation":True,"pause_checked":True}
 
 
