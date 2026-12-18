@@ -198,3 +198,65 @@ class Digestion(unittest.TestCase):
             finally:
                 server.shutdown()
                 thread.join(timeout=5)
+
+    def test_loopback_does_not_guess_the_date_of_a_standing_decision(self):
+        replies = iter([
+            {},
+            {"kind": "event"},
+            {"until": "2020-05-02"},
+            {"when": "2020-05-02"},
+            {"anchor": "fabricated.anchor"},
+            {"passage": 9},
+            {"passage": True},
+            {},
+            {},
+        ])
+        verdicts = iter(["not_final", "uncertain"])
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                request = parse(self.rfile.read(int(self.headers["Content-Length"])))
+                if request["response_format"].get("json_schema", {}).get("name") == "confirm_standing":
+                    result = {"verdict": next(verdicts)}
+                else:
+                    result = {"outcome": "ok", "claims": [
+                        {"anchor": "room.access", "when": "unknown", "passage": 1}]}
+                    result["claims"][0].update(next(replies))
+                raw = stable({"model": "fixture", "choices": [{"finish_reason": "stop", "message": {
+                    "role": "assistant", "content": json.dumps(result)}}]})
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        with HTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                quote = "已确定 **room.access**：仅周二开放，检修期间除外。"
+                rid = self.send("undated", "旧公告发布日期 2020-05-02。\n\n"+quote)
+                port = server.server_port
+                answers = iter(["9", "fixture", str(port), "YES", ""])
+                Console(self.w, "unit", ask=lambda _: next(answers), say=lambda _: None).loop()
+                client = Client(Workspace(self.w.root), "unit", "digest")
+                self.assertEqual(Worker(client, LocalModel(client, port, 5)).step(1), {"degraded": 1})
+                worker = Worker(client, LocalModel(client, port, 5, review_undated=True))
+                for _ in range(7):
+                    self.assertEqual(worker.step(1), {"degraded": 1})
+                    self.assertIn(rid, self.book().queue)
+                    self.assertFalse(self.book().claims)
+                self.assertEqual(worker.step(1), {"ok": 1})
+                b = self.book()
+                self.assertNotIn(rid, b.queue)
+                self.assertEqual([(c["when"], c["value"]) for c in b.claims.values()],
+                                 [("unknown", quote)])
+                self.assertEqual([c["fragment"] for c in b.claims.values()], [quote])
+                self.assertEqual(b.query("unit", "room.access", "2020-05-02")["status"], "absent")
+                self.assertIn({"anchor": "room.access", "when": "unknown"},
+                              operate(client.w, "unit", {"action": "queue"})["candidates"])
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)

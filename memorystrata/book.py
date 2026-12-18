@@ -481,7 +481,8 @@ class Book:
         boundary. An event is a point even though its projection has an end.
         """
         for key in self.slots(scope, anchor):
-            if not confirmed["when"] <= key[2] <= day:
+            undated = key[2] == "unknown"
+            if not (undated or confirmed["when"] <= key[2] <= day):
                 continue
             card = self.cards[key]
             estimate = card["estimate"]
@@ -490,6 +491,15 @@ class Book:
                         (c["kind"] == "event" and day != key[2])):
                     continue
                 if not challenges(c, confirmed):
+                    continue
+                if undated:
+                    # A standing contradiction without an effective date
+                    # cannot replace a historical answer or prove that it
+                    # is usable. Inferences or isolated point events do
+                    # not assert a new standing decision.
+                    if c["kind"] in ("state", "pattern") and (c["authority"]
+                            or c["grade"] in ("direct", "reported")):
+                        return True
                     continue
                 if c["authority"]:
                     return True
