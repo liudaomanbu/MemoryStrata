@@ -1,7 +1,8 @@
 """Scope-bound project client. The owner interface is never a client method."""
 from __future__ import annotations
 
-from .book import date_ok, exact, name, qualified, text
+from .book import exact, name, qualified, text
+from .ledger import effective_time
 from .journal import stable
 from .recall import Lexicon, Navigator
 from .security import DENIED, PENDING, highest, rank, screen
@@ -109,7 +110,7 @@ class Client:
     def _suggest(self, a):
         s, scope, g = self.session, self.scope, self.gate
         require(s.profile.collect and s.profile.process and name(a["anchor"]) and name(a["id"])
-                and (date_ok(a["day"]) or a["day"] == "unknown")
+                and (effective_time(a["day"]) or a["day"] == "unknown")
                 and name(a.get("grade", "reported")) and text(a["text"]) and text(a["value"]),
                 "invalid proposal")
         fragment = a.get("fragment", a["text"])
@@ -159,7 +160,7 @@ class Client:
                 if len(items) >= limit:
                     break
         else:
-            require(date_ok(a["day"]), "day required")
+            require(effective_time(a["day"]), "day required")
             items = []
             for (domain, tid), task in book.tasks.items():
                 if domain != scope or ("task" in a and tid != a["task"]):

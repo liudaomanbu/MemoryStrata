@@ -10,7 +10,8 @@ from secrets import token_hex
 import sys
 import unicodedata
 
-from .book import date_ok, name, text
+from .book import name, text
+from .ledger import effective_time
 from .client import Client
 from .operator import operate
 from .wire import Invalid, require
@@ -48,8 +49,8 @@ class Console:
         return self.owner("submit", expected=version, events=events)
 
     def day(self):
-        day = self.ask("实际生效日 YYYY-MM-DD（留空为今天）：").strip() or date.today().isoformat()
-        require(date_ok(day), "日期无效")
+        day = self.ask("实际生效日 YYYY-MM-DD 或 UTC 秒时刻（留空为今天）：").strip() or date.today().isoformat()
+        require(effective_time(day), "日期无效")
         return day
 
     def anchor(self):
@@ -111,10 +112,10 @@ class Console:
                 return
             require(selected["id"] in card["active"] and selected["direction"] == "for",
                     "该依据不能用于补日期")
-            day = self.ask("输入已核实的生效日 YYYY-MM-DD；留空不改：").strip()
+            day = self.ask("输入已核实的生效日 YYYY-MM-DD 或 UTC 秒时刻；留空不改：").strip()
             if not day:
                 return
-            require(date_ok(day), "日期无效")
+            require(effective_time(day), "日期无效")
             reason = self.ask("填写可回查的日期证据；留空取消：").strip()
             if reason and self.agree(f"{anchor} / {day}：仅补日期，暂不作正式裁决？"):
                 self.owner("date-candidate", anchor=anchor, claim=selected["id"], when=day,
@@ -240,7 +241,7 @@ class Console:
             if quote is None:
                 return
             day = self.ask(f"{key} 的已核实生效日 YYYY-MM-DD（留空表示未知）：").strip() or "unknown"
-            require(day == "unknown" or date_ok(day), "日期无效")
+            require(day == "unknown" or effective_time(day), "日期无效")
             proposals.append({"id": uid(), "anchor": key, "when": day,
                               "fragment": quote, "value": quote, "grade": "reported"})
         for proposal in proposals:

@@ -88,10 +88,12 @@ def _project(book, event, changed, head):
 
 def same_submission(event, recorded):
     """Allow the original request to retry a server-enriched review."""
-    if event.get("op") == "review" and recorded.get("op") == "review":
+    fields = {"review": "attestation", "task": "acceptance_clock"}
+    op = event.get("op")
+    if type(op) is str and op == recorded.get("op") and op in fields:
         recorded = deepcopy(recorded)
-        if isinstance(event.get("data"), dict) and "attestation" not in event["data"]:
-            recorded["data"].pop("attestation", None)
+        if isinstance(event.get("data"), dict) and fields[op] not in event["data"]:
+            recorded["data"].pop(fields[op], None)
     return stable(event) == stable(recorded)
 
 
@@ -258,6 +260,12 @@ class Journal:
             if event.get("op") == "review" and isinstance(event.get("data"), dict):
                 if "attestation" not in event["data"]:
                     event["data"]["attestation"] = attestation(book, event, head.level)
+            if event.get("op") == "task":
+                from .tasks import EXACT_ACCEPTANCE, uses_exact_acceptance
+                if uses_exact_acceptance(book, event.get("scope"), event.get("data")):
+                    require(not ("acceptance_clock" in event["data"])
+                            or event["data"]["acceptance_clock"] == EXACT_ACCEPTANCE, "invalid task acceptance clock")
+                    event["data"]["acceptance_clock"] = EXACT_ACCEPTANCE
             replies.append(_append(snapshot, head, book, event, publish=True))
         if old == head.version:
             return replies

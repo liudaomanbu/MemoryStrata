@@ -4,7 +4,7 @@ from __future__ import annotations
 import base64
 import binascii
 from copy import deepcopy
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import re
 
 from .wire import (
@@ -15,6 +15,7 @@ from .wire import (
 ID = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
 DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
 INSTANT = re.compile(r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]{1,9}))?Z\Z")
+EFFECTIVE_UTC_ZONES = ("UTC", "Etc/UTC")
 ZONE = re.compile(r"(?:UTC|[A-Za-z][A-Za-z0-9_+-]*(?:/[A-Za-z0-9_+-]+)+)\Z")
 
 
@@ -39,6 +40,34 @@ def instant(s):
         raise Invalid("invalid UTC timestamp") from exc
     # Nanoseconds are significant for equal-second publication comparisons.
     return sec, (frac or "").ljust(9, "0")
+
+
+def exact_effective(s):
+    """UTC seconds, canonical and distinct from legacy date-only evidence."""
+    m = INSTANT.fullmatch(s) if type(s) is str else None
+    if m is None or m.group(2) is not None:
+        return False
+    try:
+        instant(s)
+        return True
+    except Invalid:
+        return False
+
+
+def effective_time(s):
+    return type(s) is str and (day(s) or exact_effective(s))
+
+
+def cites_effective(s, fragment):
+    # A timestamp embedded inside a longer identifier is not a citation.
+    return re.search(r"(?<![0-9A-Za-z_])"+re.escape(s)+r"(?![0-9A-Za-z_])", fragment) is not None
+
+
+def effective_tick(s):
+    """Discrete prior day semantics stay unchanged; precise points last one second."""
+    if exact_effective(s):
+        return (datetime.fromisoformat(s[:-1])+timedelta(seconds=1)).isoformat(timespec="seconds")+"Z"
+    return (date.fromisoformat(s)+timedelta(days=1)).isoformat()
 
 
 def attachment(src):
@@ -157,7 +186,8 @@ class Ledger:
             and bool(r.get("body")) and r["updated_at"] == published_at and r["evidence"],
             "record identity, author, body, level or publication",
         )
-        require(day(when) or (status == "candidate" and when == "unknown"), "invalid or missing effective date")
+        require(day(when) or (self.project and exact_effective(when) and r["timezone"] in EFFECTIVE_UTC_ZONES)
+                or (status == "candidate" and when == "unknown"), "invalid or missing effective date or UTC time")
         zone = r["timezone"]
         require(ZONE.fullmatch(zone) and self.zones.get((r["scope"], anchor), zone) == zone, "invalid or inconsistent timezone label")
         self.zones[r["scope"], anchor] = zone

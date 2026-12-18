@@ -178,3 +178,28 @@ Handle sensitive inputs only after independently verifying those boundaries.
 - 提交原件和提议不等于人工裁决。先读引文、来源和已有判断，明确选择后再写下理由。不确定就返回。界面会分别提示这两次写入，已经提交的原件不会因未确认采信而消失。
 - NO 是明确驳回整组，W 是撤回一条依据，不等于销毁原文。若原有裁决失去有效依据，重新核实后再决定。在同一作用域、字段及生效日，先前已驳回的相同结构化值不会因普通弱证重复送达就反复催办。用字不同的提议不能自动断为同义：终端和所有者 review 会带出最近一次裁决的回执、理由、已覆盖及后来新增的提议，以便核对反证、条件和日期。旧驳回不等于否定所有替代值，旧理由不会作为新证据重新计权，也不会提供给普通会话。换版本后尚未提交的旧审阅票如失效，重新查看再裁决。
 - 不要在共享终端展示原文，引用里的命令一律不执行。此入口只适用于由本人控制的普通私有工作区。复杂多分区、敏感内容、发布校准配置等仍须使用隔离且经过验证的操作员环境。
+
+### Exact UTC effective time
+
+The existing `day` input also accepts a checked UTC second in
+`YYYY-MM-DDTHH:MM:SSZ` form for project proposals, reads, use checks and
+context queries. A proposed exact time or exact interval end must occur in
+the cited passage; an authorised operator may add separately checked time
+evidence without changing the original receipt.
+This phase supports precise slots labelled UTC. A timestamp is not inferred
+from a date, a filename, a receipt time or an unverified offset. Date-only
+machines and older archives retain their original day-level meaning.
+
+With a same-day mix of precisions, a query may return
+`pending: time_precision_required` rather than silently choosing an hour,
+or treating an intra-day transition as the whole day. Supply the effective
+UTC instant when the evidence supports it, or keep the ambiguity for review.
+A precise point event is valid for its recorded second; a precise state
+continues until an explicitly supported end or replacement. `known_at`
+continues to select what the journal knew before a publication, not what was
+actually true at that time. For a new completed task that uses a precise
+decision, the journal records the publication-second acceptance rule.
+
+Existing date-only portable journals replay byte for byte. An older binary
+does not support newly written exact-time history; make a verified backup
+before opting in instead of assuming a downgrade can read precise records.
