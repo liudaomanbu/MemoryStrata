@@ -4,7 +4,7 @@ from __future__ import annotations
 from .book import challenges, exact, name, text
 from .ledger import effective_time, exact_effective
 from .journal import same_submission, stable
-from .recall import Lexicon, Navigator, review_queue
+from .recall import Lexicon, Navigator, historical_urgent, review_queue
 from .recovery import Kit
 from .security import protected, utc
 from .tasks import status
@@ -110,6 +110,15 @@ def operate(w: Workspace, scope, request):
     level = data.pop("level", w.config["scopes"][scope])
     require(level in w.paths, "unknown partition")
     store = w.broker.stores[level]
+    if op == "review-history":
+        exact(data, "anchor when version")
+        require(name(data["anchor"]) and effective_time(data["when"])
+                and type(data["version"]) is int and data["version"] >= 0,
+                "historical review requires one key and published version")
+        b = store.read(version=data["version"])
+        urgent = historical_urgent(b, scope, data["anchor"], data["when"])
+        require(w.active(), "workspace paused or policy changed during historical replay")
+        return {"status": "history", "version": b.version, "urgent": urgent}
     b = store.read()
     if op == "status":
         exact(data, "")
