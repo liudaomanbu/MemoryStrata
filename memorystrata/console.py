@@ -99,11 +99,27 @@ class Console:
             self.say("  引文："+show(row["fragment"]))
             self.original(row["receipt"])
         if when == "unknown":
-            self.say("生效日未定，不能确认。可以用 W 撤回原提议，查清日期后再添加。")
+            self.say("生效日未定，不能确认。D 补已核实的生效日；W 撤回原提议。")
         else:
             self.say("数字：认可其中一条；NO：驳回这一组；W：撤回其中一条依据。")
         action = self.ask("请输入选择，留空保持原状：").strip()
         if not action:
+            return
+        if action == "D" and when == "unknown":
+            selected = self.choose(items, "给哪条原文补生效日？输入编号，留空返回：")
+            if not selected:
+                return
+            require(selected["id"] in card["active"] and selected["direction"] == "for",
+                    "该依据不能用于补日期")
+            day = self.ask("输入已核实的生效日 YYYY-MM-DD；留空不改：").strip()
+            if not day:
+                return
+            require(date_ok(day), "日期无效")
+            reason = self.ask("填写可回查的日期证据；留空取消：").strip()
+            if reason and self.agree(f"{anchor} / {day}：仅补日期，暂不作正式裁决？"):
+                self.owner("date-candidate", anchor=anchor, claim=selected["id"], when=day,
+                           ticket=info["ticket"], reason=reason)
+                self.say("已保留原引用并加入带日期的候选。请从待审列表单独确认是否采信。")
             return
         withdrawal = action == "W"
         require(withdrawal or when != "unknown", "未核实日期不能确认")
