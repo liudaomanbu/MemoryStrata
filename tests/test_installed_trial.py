@@ -28,4 +28,5 @@ class InstalledTrial(unittest.TestCase):
         self.assertIn("calibrated_promotion_and_recompute", report["checks"])
         self.assertIn("selected_batch_atomic_and_read_only", report["checks"])
         self.assertIn("unknown_date_value_review_cross_session", report["checks"])
+        self.assertIn("exact_effective_second_and_separate_knowledge",report["checks"])
         self.assertIn("revoke_backup_paused_restore_resume", report["checks"])
