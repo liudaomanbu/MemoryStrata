@@ -41,15 +41,16 @@ class EffectiveInstants(unittest.TestCase):
         self.assertEqual(self.c.call({"action": "check", "day": LATE, "pin": old["pin"]}), {"status": "pending"})
         self.assertEqual(self.read(BEFORE_CHANGE)["value"], "old")
         challenge = self.read(LATE)
-        self.assertEqual((challenge["value"], challenge["action_status"]), ("old", "verify_change"))
-        self.assertEqual(self.c.call({"action": "check", "day": LATE, "pin": challenge["pin"]}),
-                         {"status": "pending", "reason": "verify_change"})
+        self.assertEqual(challenge, {"status": "pending", "reason": "verify_change",
+                                     "action_status": "verify_change"})
         self.store.commit([review("future", ["future"], uid="pick-new", when=LATE, day=3)])
         self.assertEqual(self.read(BEFORE_CHANGE)["until"], LATE)
         self.assertEqual(self.read(LATE)["value"], "new")
         self.assertEqual(self.read("2032-01-02")["value"], "new")
-        self.assertEqual(self.read(LATE, known_at=moment(2))["value"], "old")
-        self.assertNotIn("pin", self.read(LATE, known_at=moment(2)))
+        history = self.read(LATE, known_at=moment(2))
+        self.assertEqual((history["status"], history["value"], history["action_status"]),
+                         ("historical", "old", "historical_only"))
+        self.assertNotIn("pin", history)
         self.assertEqual(self.c.call({"action": "start", "day": LATE, "required": ["channel"]})
                          ["items"][0]["value"], "new")
         self.assertEqual(self.c.call({"action": "start", "day": DAY, "required": ["channel"]}),

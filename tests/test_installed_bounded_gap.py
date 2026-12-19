@@ -81,10 +81,8 @@ class InstalledBoundedGap(unittest.TestCase):
                     "receipt": recovered["receipt"], "outcome":"ok", "claims":[]}})
                 with trial.session(True) as fresh:
                     warning = fresh("read", anchor=KEY, day=LATE)
-                    self.assertEqual((warning.get("value"), warning.get("action_status")),
-                                     ("blue", "verify_change"))
-                    self.assertEqual(fresh("check", day=LATE, pin=warning["pin"]),
-                                     {"status":"pending", "reason":"verify_change"})
+                    self.assertEqual(warning, {"status": "pending", "reason": "verify_change",
+                                               "action_status": "verify_change"})
                     draft = trial.admin("review", anchor=KEY, when=LATE)
                     claims = [row for row in draft["claims"] if row["receipt"] == admitted["receipt"]]
                     self.assertEqual(len(claims), 1)

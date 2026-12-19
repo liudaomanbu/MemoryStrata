@@ -18,6 +18,7 @@ from test_journal import DAY, apply, policy, receipt, review
 NEXT = "2032-01-02"
 LATER = "2032-01-03"
 VERIFY = {"status": "pending", "reason": "verify_change"}
+VERIFY_READ = {**VERIFY, "action_status": "verify_change"}
 
 
 @unittest.skipUnless(which("git"), "Git required")
@@ -58,19 +59,24 @@ class UseGuard(unittest.TestCase):
         self.assertEqual(self.check(old)["status"], "pending")
         self.c = Client(Workspace(self.w.root), "unit")
         answer = self.read()
-        self.assertEqual((answer["status"], answer["value"]), ("ready", "East"))
-        self.assertEqual(self.check(answer), VERIFY)
-        self.assertEqual(answer["action_status"], "verify_change")
+        self.assertEqual(answer, VERIFY_READ)
+        # A caller looking only at the primary status also stops; no old
+        # value or new proof is present for it to use.
+        self.assertFalse(answer.get("status") == "ready")
+        self.assertNotIn("value", answer)
+        self.assertNotIn("pin", answer)
         self.assertEqual(self.check(self.read(DAY), DAY), {"status": "ready"})
         for action in ("start", "recall"):
             result = self.c.call({"action": action, "day": NEXT, "required": ["hall"]})
-            self.assertEqual(result["items"][0]["action_status"], "verify_change")
+            self.assertEqual(result, VERIFY_READ)
+            self.assertNotIn("East", str(result))
             self.assertNotIn("West", str(result))
             self.assertNotIn(raw["receipt"], str(result))
-        self.assertFalse(self.c.call({"action": "recall", "day": NEXT, "query": "West"})["items"])
+        for term in ("West", "East"):
+            self.assertFalse(self.c.call({"action": "recall", "day": NEXT, "query": term})["items"])
         self.assertEqual(self.c.call({"action": "reflect", "day": NEXT, "anchors": ["hall"]}), VERIFY)
         self.decide(NEXT, "second")
-        self.assertEqual(self.check(answer)["status"], "pending")
+        self.assertNotEqual(self.check(old)["status"], "ready")
         self.assertEqual(self.read()["value"], "West")
         self.assertEqual(self.check(self.read()), {"status": "ready"})
         self.assertEqual(self.read(DAY)["value"], "East")
@@ -80,7 +86,7 @@ class UseGuard(unittest.TestCase):
         self.propose("copy", "East", DAY)
         self.assertEqual(self.check(self.read()), {"status": "ready"})
         self.propose("move", "South", DAY, "direct")
-        self.assertEqual(self.check(self.read()), VERIFY)
+        self.assertEqual(self.read(), VERIFY_READ)
         self.decide(DAY, self.original)
         self.propose("again", "South", DAY)
         self.assertEqual(self.check(self.read()), {"status": "ready"})
@@ -93,7 +99,7 @@ class UseGuard(unittest.TestCase):
                  "fragment": "Not East until Friday"}
         self.c.call({"action": "assess", "level": "private", "id": "no-east", "outcome": "ok",
                      "receipt": raw["receipt"], "claims": [claim]})
-        self.assertEqual(self.check(self.read()), VERIFY)
+        self.assertEqual(self.read(), VERIFY_READ)
         self.assertEqual(self.check(self.read(LATER), LATER), {"status": "ready"})
         queue = operate(self.w, "unit", {"action": "queue"})
         self.assertIn({"anchor": "hall", "when": DAY}, queue["new_evidence"])
@@ -102,12 +108,12 @@ class UseGuard(unittest.TestCase):
 
     def test_rejection_and_withdrawal(self):
         self.propose("move", "West", NEXT)
-        self.assertEqual(self.check(self.read()), VERIFY)
+        self.assertEqual(self.read(), VERIFY_READ)
         self.decide(NEXT, None)
         self.propose("copy", "West", NEXT)
         self.assertEqual(self.check(self.read()), {"status": "ready"})
         claim = self.propose("another", "South", NEXT)
-        self.assertEqual(self.check(self.read()), VERIFY)
+        self.assertEqual(self.read(), VERIFY_READ)
         version = operate(self.w, "unit", {"action": "status"})["version"]
         operate(self.w, "unit", {"action": "withdraw", "id": "undo", "claims": [claim],
                                  "reason": "not supported", "expected": version})
@@ -116,8 +122,9 @@ class UseGuard(unittest.TestCase):
     def test_undated_standing_change_is_reviewable_but_not_executable(self):
         unknown = self.propose("undated-move", "West", "unknown")
         answer = self.read()
-        self.assertEqual(answer["value"], "East")
-        self.assertEqual(self.check(answer), VERIFY)
+        self.assertEqual(answer, VERIFY_READ)
+        self.assertNotIn("value", answer)
+        self.assertNotIn("pin", answer)
         self.assertNotIn("West", str(answer))
         self.assertFalse(self.c.call({"action": "recall", "day": NEXT, "query": "West"})["items"])
         self.assertIn({"anchor": "hall", "when": "unknown"}, operate(self.w, "unit",
@@ -148,8 +155,10 @@ class UseGuard(unittest.TestCase):
         self.assertEqual(Navigator(g).reflect(high, "unit", NEXT, ["channel"]), VERIFY)
         self.assertEqual(high.taint, "sensitive")
         row = g.read(high, "unit", "channel", NEXT)
+        self.assertEqual(row, VERIFY_READ)
         self.assertNotIn("West", str(row))
-        self.assertEqual(g.recheck(high, row["pin"], NEXT), VERIFY)
+        self.assertNotIn("East", str(row))
+        self.assertEqual(high.taint, "sensitive")
 
     def test_owner_dates_a_proposal_without_retyping_or_auto_approving(self):
         claim = self.propose("old-date-unset", "West", "unknown")
@@ -181,8 +190,7 @@ class UseGuard(unittest.TestCase):
         self.assertIn(draft["reason"], replayed.raw[dated["receipt"]]["text"])
         self.assertIn(claim, replayed.removed)
         self.assertEqual(replayed.claims[dated["claim"]]["fragment"], before.claims[claim]["fragment"])
-        self.assertEqual(self.read()["value"], "East")
-        self.assertEqual(self.check(self.read()), VERIFY)
+        self.assertEqual(self.read(), VERIFY_READ)
         self.decide(NEXT, dated["claim"])
         self.assertEqual(self.read(DAY)["value"], "East")
         self.assertEqual(self.read(NEXT)["value"], "West")

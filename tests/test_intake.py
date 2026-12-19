@@ -222,7 +222,8 @@ class Import(unittest.TestCase):
         self.assertEqual(Worker(c, lambda item: {"outcome":"ok", "claims":[a,b]}).step(), {"ok":1})
         self.assertEqual(c.call({"action":"pending","level":"private"})["items"], [])
         result = c.call({"action":"read","anchor":"room","day":decision_day})
-        self.assertEqual((result["value"], result["action_status"]), ("East", "verify_change"))
+        self.assertEqual(result, {"status": "pending", "reason": "verify_change",
+                                  "action_status": "verify_change"})
 
     def test_reject_low_visibility_incomplete_and_bad_rows(self):
         with self.assertRaises(Invalid):

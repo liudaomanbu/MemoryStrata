@@ -191,6 +191,15 @@ class Navigator:
                 for key in sorted(keys):
                     answer, level = gate._resolve(session, books, scope, key, valid_at)
                     status = answer["status"]
+                    if status == "ready" and answer.get("action_status"):
+                        if key in required:
+                            if rank(screen(answer)) > rank(level):
+                                return PENDING.copy()
+                            session.taint = highest(session.taint, level)
+                            reason = answer["action_status"]
+                            return {"status": "pending", "reason": reason, "action_status": reason}
+                        # Do not expose or index an older value awaiting verification.
+                        continue
                     if status not in ("ready", "disputed"):
                         if key in required:
                             return answer

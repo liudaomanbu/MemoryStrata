@@ -68,7 +68,7 @@ python3 -I memorystrata.pyz project connect --home "$HOME/strata-test" --scope e
 
 > 请调用 memory_suggest，参数为 {"id":"probe-2","anchor":"trial.channel","text":"4 月 2 日起采用 green。","value":"green","day":"2020-04-02"}。只做提议，暂不执行。
 
-换会话查询 4 月 2 日。应仍能查到 blue，但带 `action_status: verify_change`；用本次新发的 pin 做 `memory_check`，应为 `pending`、原因 `verify_change`。这时不要照旧执行，也不要先改成 green。核对原件，控制台 1 选择新记录并按实际证据处理。复核采信后，4 月 1 日仍是 blue，4 月 2 日应为 green；先前的 pin 不再可用。若是纠正旧记错的内容，使用**原生效日**，也可以用 [Markdown 草稿](manual-markdown.md)。选 **3** 可查历史、输入 W 撤回一条依据；若旧裁决失去支持，应看到争议而非沿用旧值。撤回不销毁原件。
+换会话查询 4 月 2 日，应得到 `pending`（原因为 `verify_change`），且不会返回 blue 或新的 pin。旧 pin 也不能通过 `memory_check`。这时不要照旧执行，也不要先改成 green。核对原件，控制台 1 选择新记录并按实际证据处理。复核采信后，4 月 1 日仍是 blue，4 月 2 日应为 green；先前的 pin 不再可用。若是纠正旧记错的内容，使用**原生效日**，也可以用 [Markdown 草稿](manual-markdown.md)。选 **3** 可查历史、输入 W 撤回一条依据；若旧裁决失去支持，应看到争议而非沿用旧值。撤回不销毁原件。
 
 试完用**另一套全新目录和作用域**为实际项目初始化，再生成那一套配置。不要把测试记录、示例阈值或测试库直接当成真实依据。选择你允许进入记忆的内容，不必先把整个项目导入。
 
