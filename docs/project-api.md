@@ -132,6 +132,18 @@ request blindly. The operator chooses IDs and association semantics.
 {"action":"history","anchor":"release.strategy"}
 ```
 
+For a scoped private partial receipt, owner-only `partial-review` takes
+`receipt` and `anchor` and returns the original, staged options, currently
+published cards, and a versioned review ticket. `partial-decide` takes the same
+receipt/anchor plus `ticket`, the selected option ID in `choose`, a verified
+`when`, and the owner's `reason`. It accepts only that field. Other fields keep
+their pending blocks. The owner may record a decision for this original even
+when another source for the same field remains pending; that independent
+block is neither resolved nor hidden, and ordinary reads still cannot use the field. An unknown effective day is never filled by a model
+or with the intake date. The owner may stage an additional exact reported
+standing excerpt for any remaining declared field with an explicit partial
+assessment; it still requires a separate decision.
+
 Review shows the actual claims and their evidence coverage. Choose the
 claim ID after inspecting the original (receipt action with its id), or
 choose JSON null to reject the whole reviewed set. A stale ticket cannot
