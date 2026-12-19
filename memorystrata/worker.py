@@ -23,7 +23,7 @@ If a needed date, identity or condition is unclear, return {"outcome":"degraded"
 For an explicit decision return outcome ok and a claims array. Each entry needs:
 anchor (stable lowercase field identifier; reuse a supplied target or a dotted lowercase
 key in the original without labels or parentheses), when (explicit effective date copied
-as YYYY-MM-DD from the current source), fragment (exact contiguous passage in current), value (exact contiguous
+as a standalone YYYY-MM-DD token from the current source), fragment (exact contiguous passage in current), value (exact contiguous
 text inside that fragment, in the original language), and grade ("reported" for a reported
 decision; "direct" only for a direct observation). Never emit field descriptions as values.
 Copy the complete conclusion, including negation, scope, prerequisites and exceptions.
@@ -38,7 +38,7 @@ Select confirmed continuing decisions, not questions, suggestions, hypothetical 
 Copy the key from targets if a target was supplied. Otherwise the key must be a dotted key literally in the selected passage.
 For each decision output its passage ID; do NOT transcribe, rewrite, shorten or summarize the passage.
 Select a passage only if it contains all applicable prerequisites and exceptions. Never combine separate passages.
-Use an ISO effective date only when it is literally in that passage, or "unknown" when no effective date is stated. Never guess.
+Use a standalone YYYY-MM-DD effective date only when explicitly stated in the selected passage. Never take a day prefix from a timestamp, an identifier or an unrelated date. Report "unknown" when no standalone effective date is stated or it is unclear. Never guess.
 Example: targets=[], passage id=0 "已决定 class.return：只在月底归还，假期除外。"
 Output {"outcome":"ok","claims":[{"anchor":"class.return","when":"unknown","passage":0}]}.
 No final decision: {"outcome":"ok","claims":[]}. Unclear field or incomplete evidence: {"outcome":"degraded","claims":[]}.
@@ -103,6 +103,15 @@ This does not authenticate the original."""
 def target(port):
     require(type(port) is int and 1024 <= port <= 65535, "an explicit unprivileged loopback port is required")
     return f"http://127.0.0.1:{port}{PATH}"
+
+
+def _whole_source_day(when, source):
+    """A source day must be a literal token, never a truncated instant or ID."""
+    if not date_ok(when):
+        return False
+    token = (r"(?<![A-Za-z0-9_+./-])" + re.escape(when)
+             + r"(?![A-Za-z0-9_+/-]|[.]\d|[ \t]+\d{1,2}:\d{2})")
+    return re.search(token, source) is not None
 
 
 def _passages(current):
@@ -172,7 +181,7 @@ def _standing_assessment(result, spans, targets, *, original=None):
             if "." not in anchor or not re.search(
                     r"(?<![a-z0-9._-])"+re.escape(anchor)+r"(?![a-z0-9._-])", quote):
                 raise _OwnerFieldNeeded("ungrounded standing decision")
-        require(when == "unknown" or (date_ok(when) and when in quote), "date is not in selected passage")
+        require(when == "unknown" or _whole_source_day(when, quote), "date is not in selected passage")
         if original is not None and len(targets) == 1:
             quote = _same_decision_passage(spans, original, pos)
         claims.append({"anchor": anchor, "when": when, "fragment": quote, "value": quote,
@@ -227,10 +236,10 @@ class LocalModel:
         # This automatic path is deliberately extractive. A source span
         # alone does not support arbitrary terms invented outside it.
         for claim in result.get("claims", []):
-            require(date_ok(claim.get("when")) and claim["when"] in item["current"],
+            require(_whole_source_day(claim.get("when"), item["current"]),
                     "local date not grounded in current source")
             if "until" in claim:
-                require(date_ok(claim["until"]) and claim["until"] in item["current"],
+                require(_whole_source_day(claim["until"], item["current"]),
                         "local date not grounded in current source")
             if "value" in claim:
                 val, fragment = claim["value"], claim.get("fragment")

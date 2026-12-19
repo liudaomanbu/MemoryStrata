@@ -1,7 +1,7 @@
 """Only attach explicitly linked text; never guess dates or approval."""
 import unittest
 
-from memorystrata.worker import _passages, _standing_assessment
+from memorystrata.worker import LocalModel, _passages, _standing_assessment
 from memorystrata.wire import Invalid
 
 
@@ -42,3 +42,30 @@ class CandidateContinuation(unittest.TestCase):
                   "Exception to this rule: closed all winter.")
         with self.assertRaisesRegex(Invalid, "smaller complete original"):
             assess(source)
+
+    def test_a_standing_date_cannot_be_a_partial_date_token(self):
+        for incidental in ("2030-10-01T09:30:00Z", "2030-10-01 09:30 UTC",
+                           "ref_2030-10-01_a", "12030-10-01", "2030-10-010",
+                           "2030-10-01/42"):
+            with self.subTest(incidental=incidental):
+                with self.assertRaisesRegex(Invalid, "date is not in selected passage"):
+                    assess("Approved rule: use one pass. Notation: " + incidental,
+                           when="2030-10-01")
+        result = assess("已确认自2030-10-01起，仅预约后开放。",
+                        when="2030-10-01")
+        self.assertEqual(result["claims"][0]["when"], "2030-10-01")
+
+    def test_ordinary_model_uses_whole_dates_for_both_endpoints(self):
+        model = object.__new__(LocalModel)
+        model.review_undated = False
+        current = {"operation": "extract", "current":
+                   "Valid since 2030-10-01; the old event starts at 2030-10-02T09:00:00Z."}
+        for when, until in (("2030-10-02", None), ("2030-10-01", "2030-10-02")):
+            row = {"when": when}
+            if until:
+                row["until"] = until
+            model._exchange = lambda *args: {"outcome": "ok", "claims": [row]}
+            with self.assertRaisesRegex(Invalid, "local date not grounded"):
+                model(current)
+        model._exchange = lambda *args: {"outcome": "ok", "claims": [{"when": "2030-10-01"}]}
+        self.assertEqual(model(current)["claims"][0]["when"], "2030-10-01")
