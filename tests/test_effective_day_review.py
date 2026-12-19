@@ -1,7 +1,11 @@
 """Literal calendar dates are not interchangeable with effective dates."""
 import unittest
+import test_partial_review
 
-from memorystrata.worker import LocalModel, _day_roles
+from memorystrata.client import Client
+from memorystrata.console import Console
+from memorystrata.worker import LocalModel, Worker, _day_roles
+from memorystrata.workspace import Workspace
 from memorystrata.wire import Invalid
 
 
@@ -19,7 +23,9 @@ def drive(source, reported="unknown", verdict="confirmed", exact_day="explicit",
         if stage == "confirm_standing":
             return {"verdict": verdict}
         if stage == "standing_effective_day":
-            return {"verdict": exact_day}
+            if isinstance(exact_day, Exception):
+                raise exact_day
+            return {} if exact_day is None else {"verdict": exact_day}
         raise AssertionError(stage)
     model._exchange = exchange
     targets = ["archive.limit", "preview.rollout"] if secondary else ["archive.limit"]
@@ -127,3 +133,63 @@ class EffectiveDayReview(unittest.TestCase):
         result = model({"operation":"extract","current":quote,"targets":["archive.limit","archive.token"]})
         self.assertEqual([c["when"] for c in result["claims"]],["unknown","unknown"])
         self.assertEqual([c["value"] for c in result["claims"]],[quote,quote])
+
+
+    def test_failed_date_transport_and_invalid_reply_keep_unknown_and_exact_value(self):
+        source = "Archive access is effective on 2031-07-02 and logs must stay on the office machine."
+        for failure in (TimeoutError("fictional timeout"), Invalid("bad response"), None):
+            with self.subTest(failure=failure):
+                result, calls = drive(source, exact_day=failure)
+                self.assertEqual(result, {"outcome": "ok", "claims": [{
+                    "anchor": "archive.limit", "when": "unknown", "fragment": source,
+                    "value": source, "grade": "reported",
+                }]})
+                self.assertEqual(calls[-1][0], "standing_effective_day")
+
+
+class DateWorkerFailure(test_partial_review.PartialReview):
+    accepted = "The authorized rule is effective on 2031-06-12. Gate staff must sign out a key."
+
+    def test_timeout_keeps_original_and_both_fields_blocked(self):
+        port = 12347
+        answer = iter(["9", "fixture", str(port), "YES", ""])
+        Console(self.w, self.scope, ask=lambda _: next(answer), say=lambda _: None).loop()
+        self.w = Workspace(self.w.root)
+        rid = self.intake()
+        processor = LocalModel(Client(self.w, self.scope, "digest"), port, 5, review_undated=True)
+        stages = []
+        def exchange(prompt, payload, shape, **kwargs):
+            stage = shape["json_schema"]["name"]
+            stages.append(stage)
+            if stage == "standing_decisions":
+                return {"outcome": "ok", "claims": [
+                    {"anchor": "room.access", "when": "unknown", "passage": 0}
+                ]}
+            if stage == "confirm_standing":
+                return {"verdict": "confirmed"}
+            raise TimeoutError("fictional date verification timeout")
+        processor._exchange = exchange
+        worker = Worker(processor.client, processor)
+        self.assertEqual(worker.step(1), {"partial": 1})
+        self.assertEqual(stages, ["standing_decisions", "confirm_standing", "standing_effective_day"])
+        book = self.w.broker.stores["private"].read()
+        pending = book.queue[rid]
+        self.assertEqual(pending["status"], "partial")
+        self.assertEqual(len(pending["partial_candidates"]), 1)
+        candidate = pending["partial_candidates"][0]
+        self.assertEqual((candidate["anchor"], candidate["value"], candidate["when"]),
+                         ("room.access", self.accepted, "unknown"))
+        self.assertFalse([c for c in book.claims.values() if c["receipt"] == rid])
+        fresh = Client(Workspace(self.w.root), self.scope)
+        for key in self.old:
+            row = self.state(fresh, key)
+            self.assertEqual(row["status"], "pending")
+            self.assertNotIn("value", row)
+            self.assertNotIn("pin", row)
+
+
+def load_tests(loader, tests, pattern):
+    return unittest.TestSuite((
+        loader.loadTestsFromTestCase(EffectiveDayReview),
+        DateWorkerFailure("test_timeout_keeps_original_and_both_fields_blocked"),
+    ))
