@@ -11,6 +11,7 @@ import unittest
 
 from memorystrata.client import Client
 from memorystrata.console import Console, pending_reason
+from memorystrata.intake import intake
 from memorystrata.journal import parse, stable
 from memorystrata.operator import operate
 from memorystrata.worker import LocalModel, Worker
@@ -382,6 +383,82 @@ class Digestion(unittest.TestCase):
                 self.assertEqual(b.query("unit", "room.access", "2020-05-02")["status"], "absent")
                 self.assertIn({"anchor": "room.access", "when": "unknown"},
                               operate(client.w, "unit", {"action": "queue"})["candidates"])
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+
+    def test_mixed_undecided_target_keeps_receipt_and_old_proofs_pending(self):
+        scope, earlier, later = "unit", "2031-06-01", "2031-06-12"
+        old = {"room.access": "Old desk access", "room.rollout": "Deployment on hold"}
+        release = "现有操作授权继续生效：自2031-06-12起仅值班员可以读取，不得转发。"
+        undecided = "新服务是否部署还在讨论，尚未批准。"
+        for i, (key, value) in enumerate(old.items()):
+            proposal = self.c.call({"action": "suggest", "id": "seed-" + str(i), "anchor": key,
+                                    "day": earlier, "value": value, "text": value})
+            review = operate(self.w, scope, {"action": "review", "anchor": key, "when": earlier})
+            self.assertEqual(operate(self.w, scope, {"action": "decide", "anchor": key, "when": earlier,
+                             "ticket": review["ticket"], "choose": proposal["claim"],
+                             "reason": "Synthetic owner policy only"})["status"], "recorded")
+
+        requests = []
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                request = parse(self.rfile.read(int(self.headers["Content-Length"])))
+                stage = request["response_format"]["json_schema"]["name"]
+                requests.append((stage, parse(request["messages"][1]["content"].encode())))
+                if stage == "standing_decisions":
+                    reply = {"outcome": "ok", "claims": [
+                        {"anchor": "room.access", "when": later, "passage": 0}]}
+                    # Reproduce the broad classifier's observed mistaken extra
+                    # proposal without depending on a model in CI.
+                    if "You only nominate a passage" in request["messages"][0]["content"]:
+                        reply["claims"].append({"anchor": "room.rollout", "when": "unknown",
+                                                "passage": 1})
+                else:
+                    reply = {"verdict": "confirmed"}
+                payload = stable({"model": "fixture", "choices": [{"finish_reason": "stop",
+                    "message": {"role": "assistant", "content": json.dumps(reply)}}]})
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        with HTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                port = server.server_port
+                answers = iter(["9", "fixture", str(port), "YES", ""])
+                Console(self.w, scope, ask=lambda _: next(answers), say=lambda _: None).loop()
+                w = Workspace(self.w.root)
+                c = Client(w, scope)
+                pins = {k: c.call({"action": "read", "anchor": k, "day": later})["pin"] for k in old}
+                for pin in pins.values():
+                    self.assertEqual(c.call({"action": "check", "pin": pin, "day": later})["status"], "ready")
+
+                source = self.root/"mixed.md"
+                source.write_text(release+"\n\n"+undecided, encoding="utf8")
+                opts = {"path": source, "external": "mixed-deployment", "targets": list(old)}
+                preview = intake(w, scope, **opts)
+                receipt = intake(w, scope, approve=preview["approve"], **opts)["receipt"]
+                digest = Client(w, scope, "digest")
+                processor = Worker(digest, LocalModel(digest, port, 5, review_undated=True))
+                self.assertEqual(processor.step(1), {"degraded": 1})
+                b = w.broker.stores["private"].read()
+                self.assertEqual(b.queue[receipt]["reason"], "incomplete_target_coverage")
+                self.assertFalse(any(row["receipt"] == receipt for row in b.claims.values()))
+                self.assertEqual([stage for stage, _ in requests], ["standing_decisions", "confirm_standing"])
+                self.assertEqual(requests[1][1]["proposed"],
+                                 [{"anchor": "room.access", "when": later, "passage": 0}])
+                for key, pin in pins.items():
+                    read = c.call({"action": "read", "anchor": key, "day": later})
+                    self.assertEqual(read["status"], "pending")
+                    self.assertNotIn("value", read)
+                    self.assertEqual(c.call({"action": "check", "pin": pin, "day": later})["status"],
+                                     "pending")
             finally:
                 server.shutdown()
                 thread.join(timeout=5)
