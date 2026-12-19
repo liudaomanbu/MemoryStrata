@@ -86,6 +86,7 @@ python3 -m memorystrata project worker --home "$HOME/strata-test" --scope exampl
 python3 -I tools/evaluate_extraction.py --program memorystrata.pyz --home "/path/to/trial" --scope example --labels "/path/to/reference.json"
 ~~~
 
+- `proposed_claims` 按原始收件归因，分别列出 `formal_proposed_claims` 与 `partial_proposed_claims`。分项暂存是抽取提议，不是已批准事实；人工审批生成的副本与补齐的日期不会改写或重复计入原提议。`received_positives_without_proposals` 只统计已收到但尚无提议的正例；是否仍待审、以及是否已结清却未提取，分列而不混为一种结果。只用原始收件做盲评，不能用人工派生副本代替。
 - 报告按 `random`、`targeted`、`correction` 分开，不混算。分母看 `sampled`、`positive_receipts`、`negative_receipts`、`expected_slots`；`not_judged` 不是正确负例。只比较标注范围，不能据此推算整库准确率。
 - 同一原件、字段、生效日或 UTC 秒、类型、正反方向和可选截止时间组成一项。只有原文明确写出这些 UTC 秒时才能用秒级标注；起止粒度须相同，整天和某一秒的提议不算匹配。`values` 枚举审阅者实际认可的完整表述；终止为 `[null]`。值未逐字匹配算 `wrong_value`，**不等于**自动判定两个表述语义不同。未标注的同义表达须独立复核，不能看完结果再当作原本的留出标注。
 - 对应提议存在是 `matching_slots`；值匹配、且独立标注的每条条件均逐字存在于拟存值和引文中，才是 `complete_slots`。未标注的条件仍无法靠工具发现。遗漏项、额外提议及缺条件分别为 `missing_slots`、`extra_claims`、`missing_qualifier`；同一项可既值错又缺条件。每项至多匹配一次；同项多条提议取最完整的一条，其余算额外提议。无法拆为唯一项的歧义先由审阅者处理。

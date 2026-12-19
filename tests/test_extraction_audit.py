@@ -9,10 +9,12 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from memorystrata.client import Client
+from memorystrata.operator import operate
 from memorystrata.workspace import Workspace, default_config
 from memorystrata.wire import Invalid
 from tools.build_zipapp import build
 from tools.evaluate_extraction import evaluate
+from tools.plan_extraction_audit import inventory
 
 
 DAY = "2030-06-01"
@@ -135,3 +137,90 @@ class ExtractionAudit(unittest.TestCase):
                                        "channel":"random","expect":[]})
         self.w.owner("private",rows,expected=0)
         with self.assertRaises(Invalid): evaluate(self.w,"sample",self.plan)
+
+    def scoped(self, uid, src, ref, *, fields, staged=()):
+        raw = {"origin":"fixture", "edition":"v1", "text":src, "targets":list(fields)}
+        operate(self.w, "sample", {"action":"submit", "expected":self.w.broker.stores["private"].read().version,
+                     "events":[{"id":uid,"op":"capture","data":raw}]})
+        self.plan["cases"].append({"receipt":uid,"sha256":sha256(src.encode()).hexdigest(),
+                                  "channel":"random","expect":ref})
+        for index, claims in enumerate(staged):
+            operate(self.w, "sample", {"action":"submit", "expected":self.w.broker.stores["private"].read().version,
+                       "events":[{"id":f"partial-{uid}-{index}", "op":"assess",
+                                  "data":{"receipt":uid,"outcome":"partial","claims":list(claims)}}]})
+
+    def approve(self, uid, anchor, cid):
+        draft = operate(self.w, "sample", {"action":"partial-review","receipt":uid,"anchor":anchor})
+        return operate(self.w, "sample", {"action":"partial-decide","receipt":uid,"anchor":anchor,
+                    "choose":cid,"ticket":draft["ticket"],"when":DAY,"reason":"independent synthetic verification"})
+
+    @staticmethod
+    def truth(value, anchor="hall", clauses=()):
+        return {"anchor":anchor,"when":DAY,"kind":"state","direction":"for",
+                "values":[value],"qualifiers":list(clauses)}
+
+    @staticmethod
+    def option(token, value, anchor="hall", when=DAY):
+        return {"id":token,"anchor":anchor,"when":when,"grade":"reported","value":value,"fragment":value}
+
+    def test_definitive_partial_false_negative_mixed_extra_and_true_omission(self):
+        good="Use the east door, except during evacuation."
+        not_a_decision="The west door is only a possible option."
+        mixed_yes="The main entrance stays unlocked."
+        mixed_missing="The side gate must close at arrival."
+        mixed_no="Changing the delivery route is only an option."
+        no_output="The elevator is confirmed out of service."
+        confirmed="Wear visors in the proving area."
+        unknown="Use the stairwell from 2030-06-01."
+        make=self.option
+        self.scoped("positive", good, [self.truth(good,clauses=["except during evacuation"])],
+                    fields=("hall","other"), staged=((make("good",good),),))
+        self.scoped("negative", not_a_decision, [], fields=("hall","other"),
+                    staged=((make("false",not_a_decision),),))
+        self.scoped("mixed", "\n".join((mixed_yes,mixed_missing,mixed_no)),
+                    [self.truth(mixed_yes),self.truth(mixed_missing,"other")],
+                    fields=("hall","other","spare"),
+                    staged=((make("mixed-good",mixed_yes),make("mixed-bad",mixed_no,"spare")),))
+        self.one("never",no_output,[self.truth(no_output)],settled=False)
+        self.one("formal",confirmed,[self.truth(confirmed)],(confirmed,confirmed))
+        self.scoped("unknown", unknown, [self.truth(unknown)],fields=("hall","spare"),
+                    staged=((make("unknown-model-date",unknown,when="unknown"),),))
+        metrics=("proposed_claims","formal_proposed_claims","partial_proposed_claims","complete_slots",
+                 "missing_slots","extra_claims","negative_with_proposals","received_positives_without_proposals",
+                 "received_but_pending")
+        scores=lambda: evaluate(self.w,"sample",self.plan)["groups"]["random"]
+        counts=scores()
+        self.assertEqual([counts[key] for key in metrics],[6,1,5,3,3,3,1,1,5])
+        self.approve("unknown","hall","unknown-model-date")
+        # The exact date supplied by an operator must not retrospectively repair old model output.
+        self.w=Workspace(self.w.root)
+        counts=scores()
+        self.assertEqual([counts[key] for key in metrics],[6,1,5,3,3,3,1,1,5])
+
+    def test_partial_attribution_survives_approval_settlement_and_replay(self):
+        left,right="Use the left entrance.","Secure the reader."
+        self.scoped("mixed-origin",left+"\n"+right,[self.truth(left),self.truth(right,"reader")],
+                    fields=("hall","reader"),
+                    staged=((self.option("left",left),),(self.option("right",right,"reader"),)))
+        reduce=lambda: evaluate(self.w,"sample",self.plan)["groups"]["random"]
+        self.assertEqual(reduce()["received_but_pending"],1)
+        self.assertEqual(reduce()["complete_slots"],2)
+        self.approve("mixed-origin","hall","left")
+        self.assertEqual(reduce()["partial_proposed_claims"],2)
+        self.assertEqual(reduce()["received_but_pending"],1)
+        self.approve("mixed-origin","reader","right")
+        self.w=Workspace(self.w.root)
+        stats=reduce()
+        self.assertEqual([stats[k] for k in ("received_but_pending","settled","partial_proposed_claims",
+                                             "formal_proposed_claims","proposed_claims","complete_slots")],
+                         [0,1,2,0,2,2])
+        # The copies cannot replace the source when choosing or manually assembling a blind plan.
+        rows=inventory(self.w,"sample")["population"]
+        self.assertEqual([row["receipt"] for row in rows],["mixed-origin"])
+        book=self.w.broker.stores["private"].read()
+        copies=[rid for rid,raw in book.raw.items() if raw["origin"]=="owner-partial-review"]
+        self.assertEqual(len(copies),2)
+        projection=deepcopy(self.plan)
+        projection["cases"][0]["receipt"]=copies[0]
+        with self.assertRaisesRegex(Invalid,"original extraction receipt"):
+            evaluate(self.w,"sample",projection)

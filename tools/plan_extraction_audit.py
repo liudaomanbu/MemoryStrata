@@ -19,8 +19,10 @@ def trial(w, scope):
 
 
 def population(book, scope):
+    from memorystrata.extraction_evidence import review_projections
+    projections=review_projections(book)
     return {i for i,r in book.raw.items() if book.events[i]["scope"]==scope
-            and not r.get("authority") and "attachment" not in r}
+            and i not in projections and not r.get("authority") and "attachment" not in r}
 
 
 def inventory(w, scope):
