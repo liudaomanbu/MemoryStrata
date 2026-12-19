@@ -33,3 +33,37 @@ def proposals_by_original(book, projections):
                 {"kind": "state", "direction": "for", **claim} for claim in data["claims"]
             )
     return formal, staged
+
+
+
+def model_proposals(workspace, scope, book, stamp, proof):
+    """Score only immutable assessment events from a trusted frozen Worker run."""
+    from .book import exact, name
+    from .journal import stable
+    from .wire import require, sha
+
+    exact(proof, "format workspace scope snapshot assessments model review_undated")
+    require(name(proof["model"]) and type(proof["review_undated"]) is bool, "invalid model lane")
+    require(proof["format"] == "model-run-proof-v1" and proof["workspace"] == workspace.identity and
+            proof["scope"] == scope and proof["snapshot"] == stamp["private"],
+            "model audit proof does not match this pre-review snapshot")
+    entries = proof["assessments"]
+    require(type(entries) is list and 0 < len(entries) <= 50, "invalid model assessment inventory")
+    formal, staged = defaultdict(list), defaultdict(list)
+    observed = set()
+    for row in entries:
+        exact(row, "event sha256")
+        uid = row["event"]
+        require(name(uid) and uid in book.events, "unavailable model assessment")
+        ev = book.events[uid]
+        require(ev["op"] == "assess" and ev["scope"] == scope and row["sha256"] == sha(stable(ev)),
+                "model assessment binding changed")
+        rid, outcome = ev["data"]["receipt"], ev["data"]["outcome"]
+        require(rid not in observed and rid in book.raw and book.events[rid]["scope"] == scope,
+                "non-original or repeated model assessment")
+        observed.add(rid)
+        rows = formal if outcome == "ok" else staged
+        if outcome in ("ok","partial"):
+            rows[rid].extend({"kind":"state","direction":"for",**claim}
+                             for claim in ev["data"]["claims"])
+    return formal, staged, observed
