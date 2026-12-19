@@ -229,12 +229,13 @@ def run(root, program, codex):
         r=second.call("read",**opts)
         ensure(r["value"]=="blue" and second.call("check",day=day,pin=r["pin"])["status"]=="ready",
                "second process did not revalidate")
+        before_change=r["pin"]
         ensure(second.call("suggest",id="green",text="The hall now uses green.",value="green",**opts)
                ["status"]=="assessed","new proposal not saved")
         r=second.call("read",**opts)
-        ensure(r["value"]=="blue" and r.get("action_status")=="verify_change" and
-               second.call("check",pin=r["pin"],day=day)=={"status":"pending","reason":"verify_change"},
-               "unverified change did not stop use")
+        ensure(r=={"status":"pending","reason":"verify_change","action_status":"verify_change"}
+               and second.call("check",pin=before_change,day=day)["status"]=="pending",
+               "unverified change did not stop use or redaction")
         ensure(second.call("tasks",day=day,**task)["items"][0]["missing"]==[key],
                "task view used a challenged value")
         stage("finish","completed","begin",rejected=True,confirm=True)

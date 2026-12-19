@@ -275,7 +275,14 @@ class Broker:
                 if level and result["status"] in ("ready", "disputed"):
                     require(rank(screen(result)) <= rank(level), "classification mismatch")
                     session.taint = highest(session.taint, level)
-                    if result["status"] == "ready" and known_at is None:
+                    if result["status"] == "ready":
+                        if known_at is not None:
+                            # An explicit knowledge cutoff is an evidence view;
+                            # it can never supply current authority or a pin.
+                            return {**result, "status": "historical", "action_status": "historical_only"}
+                        if result.get("action_status"):
+                            reason = result["action_status"]
+                            return {"status": "pending", "reason": reason, "action_status": reason}
                         token = token_hex(20)
                         if len(session.pins) >= 512:
                             session.pins.pop(next(iter(session.pins)))

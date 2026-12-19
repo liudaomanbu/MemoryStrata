@@ -76,17 +76,19 @@ A successful suggestion returns receipt and claim IDs. Identical retries
 use the same external ID and give the same IDs. A changed request needs a
 new ID. A ready answer has a pin: use `{"action":"check","pin":"…","day":"2031-06-02"}`
 in that same session before use. A changed generation, date, policy or
-authorization invalidates the pin. Re-read instead of guessing. A historical
-read with `known_at` (UTC) is not a current pin.
+authorization invalidates the pin. Re-read instead of guessing. An explicit
+historical read with `known_at` (UTC) returns `status: "historical"` and
+`action_status: "historical_only"` when a prior value is available. It has
+no current pin and must never be used for execution.
 
-A read's `ready` is a statement about the formal record, **not** blanket
-permission to use it. With `action_status: "verify_change"`, the old value
-is still the last confirmed one but its use needs fresh evidence. Even a
-newly issued pin returns `{"status":"pending","reason":"verify_change"}`;
-do not spin on read/check, adopt the competing suggestion, or compile it
-into a view. Resolve the evidence first. See [recall](recall.md) for
-boundaries and question mode. A successful refresh checks context freshness
-only, never these per-decision conditions.
+An applicable unreviewed change makes the current read return
+`{"status":"pending","reason":"verify_change","action_status":"verify_change"}`
+without the old value, a new pin, or evidence details. Earlier pins cannot
+clear this block. Do not spin on read/check, adopt the competing suggestion,
+or compile it into a view. Resolve the evidence first. A `ready` current
+read still requires a same-session check before use. See [recall](recall.md)
+for boundaries and question mode. A successful refresh checks context
+freshness only, never these per-decision conditions.
 
 For input not yet understood, separate collection and processing:
 

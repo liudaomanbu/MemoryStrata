@@ -110,10 +110,12 @@ key or another term and check the exact date and applicability.
 1. Pending raw input that could change the answer still blocks the read.
 2. An assessed proposal is not a new fact. A currently applicable,
    unreviewed explicit change, termination or matching denial in an
-   authorized partition can add `action_status: "verify_change"` to the old
-   formal value on read, recall and startup. An immediate check on that
-   very pin and an otherwise successful synthesis return pending with
-   reason `verify_change`, never the other proposal or its source IDs.
+   authorized partition makes current reads and required recall/startup
+   return `pending` with reason `verify_change`, without a value or pin.
+   Optional recall omits that key, and older pins and synthesis remain
+   blocked. No competing proposal or source IDs are exposed. An explicit
+   historical read by `known_at` is labelled `historical_only` and cannot
+   supply an action pin.
 3. Resolve the applicable slot with the authorized operator's review
    queue, correct or withdraw unsupported evidence, or let an eligible
    measured channel settle the new value. Re-read and check again. Old
