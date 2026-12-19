@@ -106,3 +106,14 @@ python3 -I tools/plan_extraction_audit.py --program memorystrata.pyz --home "/pa
 - `policy` 中必须自行填写四个整数，不提供默认值：`random_budget` 是全体的均匀随机抽样数（至少 1）；`targeted_budget` 是剩余高关注组的额外抽样上限（可为 0）；`min_judged` 是前、后两个窗口各需的独立随机已判样本数；`increase_pp` 是后期错误比例较早期提高多少**个百分点**才加查（1 至 100）。没有历史时可保留空数组；不会据此宣布模型可靠。
 - 可选 `history` 每行的字段是 `event, sha256, processor, evidence_type, window, channel, correct`。window 是预先确定、互不重叠且可比较的 baseline / recent；channel 是 random / targeted / correction。correct 是独立核对**抽取**的 true、false 或未知 null，不是来源真假的分数。不要输入模型自评或将曾用于学习的事件充作独立验收。程序拒绝当前试验与历史中重复声明的事件、重复字节，以及试验库内已知的相同来源链；不同写法的隐藏重复、窗口可比性及核验人独立性仍须自己保证。
 - 当试验只含一个“处理器版本 × 资料类型”组时使用整组预算；多组时必须在 policy.strata 列出每组的 processor、evidence_type、random（至少 1）和 targeted（可为 0），各组额度之和须与总预算相符。第二步先在每组内均匀不放回地抽取，再在未抽中的新处理器、新资料类型或独立随机核验错误率上升的项中均匀抽取。不会拿某组没用完的额度去给别组加查。新目录的 `selection.json` 供规划者留存，记有入选原因、总体及剩余高关注组大小，各类历史结果分别统计；不同抽样组不能简单混算。将 `labels.json` 给获准的独立审阅者，根据原件独立填好 expect，**不要先看处理器答案**。审阅表不带组别、选中原因或已有提议，也不按组别排序。审阅者完成后，规划者用上节 evaluate_extraction 命令读取该文件，并附加 `--selection "/private/new-selection/selection.json"`。工具按身份和摘要重新接回组别；漏行、重复或改换原件会拒绝。快照变了则拒绝用旧选样继续评分。疑似退化只触发加查，不是统计显著性结论、生产风险阈值或权限。
+
+
+### 按当前核对的字段优先消化一次
+
+队列里有多份新原件时，可运行：
+
+```sh
+python memorystrata.pyz project worker --home /path/to/independent-vault --scope project --once --focus release.channel --batch 5
+```
+
+`--focus` 只在这一次运行中，让当前作用域和处理账号本来就能处理的**新到原件**里、收件时已声明 `release.channel` 为目标字段的先处理。多字段原件只要包含该字段就排入，同一优先级保持入库顺序。没有匹配时按原顺序处理；不要把原文中出现字段名当作声明。这只改变处理原件的顺序，不改变单份原件的字段覆盖规则；失败重试、已有分项候选、抽检、批量/总次数限制、授权及人工确权规则都不变。普通后台循环不支持此参数，已入队的任务也不会因本次优先处理而丢失。若原件只收件未明确声明字段，先按独立原文复核流程定位它，不从内容猜测目标。
