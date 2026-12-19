@@ -446,9 +446,11 @@ class Digestion(unittest.TestCase):
                 receipt = intake(w, scope, approve=preview["approve"], **opts)["receipt"]
                 digest = Client(w, scope, "digest")
                 processor = Worker(digest, LocalModel(digest, port, 5, review_undated=True))
-                self.assertEqual(processor.step(1), {"degraded": 1})
+                self.assertEqual(processor.step(1), {"partial": 1})
                 b = w.broker.stores["private"].read()
-                self.assertEqual(b.queue[receipt]["reason"], "incomplete_target_coverage")
+                q = b.queue[receipt]
+                self.assertEqual(q["reason"], "partial_target_review")
+                self.assertEqual([p["anchor"] for p in q["partial_candidates"]], ["room.access"])
                 self.assertFalse(any(row["receipt"] == receipt for row in b.claims.values()))
                 self.assertEqual([stage for stage, _ in requests], ["standing_decisions", "confirm_standing"])
                 self.assertEqual(requests[1][1]["proposed"],

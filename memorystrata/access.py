@@ -423,6 +423,11 @@ class Broker:
             require(raw and not raw.get("authority") and
                     (session.profile.raw_access or session.profile.actor == raw["origin"]),
                     "checked or unrelated input needs owner assessment")
+            if data.get("outcome") == "partial":
+                p = session.profile
+                require(level == "private" and p.loopback_port and p.source is None and p.reader is None
+                        and p.actor == raw["origin"] and p.edition == raw["edition"],
+                        "partial publication requires the authorized uncalibrated local processor")
             if data.get("outcome") == "ok":
                 from .book import covers_targets
                 require(covers_targets(raw, data["claims"]),

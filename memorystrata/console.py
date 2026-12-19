@@ -27,6 +27,7 @@ def show(value):
 
 _PENDING_REASONS = {
     "notation_required": "默认处理器只读约定格式，普通原文请选 P 人工补提。",
+    "partial_target_review": "已有可逐项复核的候选；其余字段继续待核。",
     "incomplete_target_coverage": "没覆盖所有已声明字段。请选 P 一并核对，勿关闭缺口。",
     "owner_field_required": "候选没对应到原文已有或事先核对的字段。请选 P，按原文选段并确认字段。",
     "context_or_review_needed": "需要补足条件或核对原件，不能当作没有长期信息。",
@@ -245,7 +246,7 @@ class Console:
         self.say("已记录提议。下方单独确认是否采信；不确认不会抹掉已提交的原件和候选。")
         self.review(key, day)
 
-    def review_passages(self, raw, version):
+    def review_passages(self, raw, version, *, partial_anchor=None):
         """Owner-only fallback for explicitly checked ordinary text."""
         source = raw["data"]
         require(not source.get("authority") and not
@@ -255,6 +256,9 @@ class Console:
         sections = [part.strip() for part in re.split(r"\r?\n[ \t]*\r?\n+", original) if part.strip()]
         options = [original]+[x for x in sections[:16] if x != original]
         keys = list(source["targets"])
+        if partial_anchor is not None:
+            require(partial_anchor in keys, "只能逐项补提已声明字段")
+            keys = [partial_anchor]
         require(len(keys) <= 16, "字段过多，请分开核对原件")
         if not keys:
             self.say("没有预先限定字段。请列完原件涉及的长期判断；不能确认时退出，不要关闭待核。")
@@ -285,10 +289,16 @@ class Console:
                               "fragment": quote, "value": quote, "grade": "reported"})
         for proposal in proposals:
             self.say(proposal["anchor"]+" / "+proposal["when"]+"： "+show(proposal["value"]))
-        if self.agree("原件影响的字段已全部复核，按上表写入候选，本次不批准任何结论？"):
+        message = ("只将这个字段写入分项候选，不采信、也不结束原件？" if partial_anchor is not None
+                   else "原件影响的字段已全部复核，按上表写入候选，本次不批准任何结论？")
+        if self.agree(message):
             self.submit(version, [{"id": uid(), "op": "assess", "data": {
-                "receipt": raw["id"], "claims": proposals, "outcome": "ok"}}])
-            self.say("全部候选已写入同一个原件回执。用待审列表核对；日期未知不会沿用今天。")
+                "receipt": raw["id"], "claims": proposals,
+                "outcome": "partial" if partial_anchor is not None else "ok"}}])
+            if partial_anchor is not None:
+                self.say("已暂存该字段的候选，原件仍待核。")
+            else:
+                self.say("全部候选已写入同一个原件回执。用待审列表核对；日期未知不会沿用今天。")
 
     def pending(self):
         rows = self.owner("queue")["pending"]
@@ -298,8 +308,48 @@ class Console:
         for i, row in enumerate(rows, 1):
             self.say(f"{i}. {row['receipt']}  "+pending_reason(row))
         row = self.choose(rows)
-        if row:
+        if row and "partial_candidates" in row:
+            self.partial_pending(row)
+        elif row:
             self.intake(row["receipt"])
+
+    def partial_pending(self, row):
+        raw = self.original(row["receipt"])
+        remaining = sorted(set(raw["data"]["targets"]) - set(row.get("partial_approved", [])))
+        for i, anchor in enumerate(remaining, 1):
+            n = sum(p["anchor"] == anchor for p in row["partial_candidates"])
+            self.say(f"{i}. {anchor}：{n} 项待审候选")
+        anchor = self.choose(remaining, "选一个字段；留空返回：")
+        if anchor is None:
+            return
+        action = self.ask("A 查看并采信本字段，P 按原文补提候选，留空返回：").strip()
+        if action == "P":
+            self.review_passages(raw, self.version(), partial_anchor=anchor)
+            return
+        if action != "A":
+            return
+        if not any(p["anchor"] == anchor for p in row["partial_candidates"]):
+            self.say("该字段没有候选，继续待核。可用 P 从原文选段。")
+            return
+        draft = self.owner("partial-review", receipt=row["receipt"], anchor=anchor)
+        self.say("原件："+show(draft["original"]))
+        if draft["other_blockers"]:
+            self.say("同字段另有未决原件；只记本次人工决定，仍不得恢复沿用。")
+        for i, candidate in enumerate(draft["candidates"], 1):
+            self.say(f"{i}. {candidate['when']}："+show(candidate["value"]))
+        selection = self.choose(draft["candidates"], "选一个核验过的候选；留空返回：")
+        if selection is None:
+            return
+        when = selection["when"]
+        if when == "unknown":
+            when = self.ask("该字段已独立核实的生效日 YYYY-MM-DD（不确定请留空）：").strip()
+            if not when:
+                return
+        reason = self.ask("注明核验依据及为何选择此项（留空不采信）：").strip()
+        if reason and self.agree("只采信本字段，其余字段继续待核？"):
+            self.owner("partial-decide", receipt=row["receipt"], anchor=anchor,
+                       ticket=draft["ticket"], choose=selection["id"], when=when, reason=reason)
+            self.say("已记该字段的人工决定；未决字段不会恢复旧值。")
 
     def inspect(self):
         key = self.anchor()

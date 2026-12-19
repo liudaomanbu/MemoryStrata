@@ -393,7 +393,7 @@ class Worker:
     def _one(self, rid):
         c = self.client
         b, allowed = self._snapshot()
-        if rid not in allowed or rid not in b.queue:
+        if rid not in allowed or rid not in b.queue or "partial_candidates" in b.queue[rid]:
             return "superseded"
         item = None
         try:
@@ -403,8 +403,12 @@ class Worker:
                 data = {**data, "reason": "notation_required",
                         "retry": "after owner passage review or explicit structured evidence"}
             if data["outcome"] == "ok" and not covers_targets(b.raw[rid], data["claims"]):
-                data = {"outcome": "degraded", "claims": [], "reason": "incomplete_target_coverage",
-                        "retry": "review all declared targets or obtain owner assessment"}
+                if (isinstance(self.processor, LocalModel) and self.processor.review_undated
+                        and data["claims"] and b.raw[rid]["targets"]):
+                    data["outcome"] = "partial"
+                else:
+                    data = {"outcome": "degraded", "claims": [], "reason": "incomplete_target_coverage",
+                            "retry": "review all declared targets or obtain owner assessment"}
         except _NoSupportedCandidate:
             data = {"outcome": "degraded", "claims": [], "reason": "no_supported_candidate",
                     "retry": "have the owner review the original before settling it"}
@@ -419,7 +423,7 @@ class Worker:
                     "retry": "after authorized processor recovery"}
         with locked(c.w.lockfile):
             again, ids = self._snapshot(held=True)
-            if rid not in ids or rid not in again.queue:
+            if rid not in ids or rid not in again.queue or "partial_candidates" in again.queue[rid]:
                 return "superseded"
             if item and item != self._input(again, ids, rid):
                 return "context_changed"
@@ -456,7 +460,8 @@ class Worker:
         require(not checks or self.processor is not structured, "sampling requires an authorized model")
         book, allowed = self._snapshot()
         current = [r for r in allowed if r in book.queue and book.queue[r]["status"] == "received"]
-        failures = [r for r in allowed if r in book.queue and r not in current]
+        failures = [r for r in allowed if r in book.queue and r not in current
+                    and "partial_candidates" not in book.queue[r]]
         if self.last_retry in failures:
             cut = failures.index(self.last_retry)+1
             failures = failures[cut:]+failures[:cut]
