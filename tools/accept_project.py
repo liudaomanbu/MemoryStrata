@@ -197,10 +197,8 @@ class Trial:
                      claims=[proposal])["status"] == "ok", "failed to resume")
             with self.session(True) as newcomer:
                 last = newcomer("read", **now)
-                check(last["value"] == "blue" and last.get("action_status") == "verify_change",
-                      "new session failed to preserve and flag the previous decision")
-                check(newcomer("check", day=LATE, pin=last["pin"]) ==
-                      {"status": "pending", "reason": "verify_change"}, "new pin wrongly cleared for use")
+                check(last == {"status": "pending", "reason": "verify_change", "action_status": "verify_change"},
+                      "new session failed to redact the previous decision and flag review")
                 check(newcomer("reflect", anchors=[KEY], day=LATE)["status"] == "pending",
                       "unresolved change lost in synthesis")
             self.checks.append("fresh_reader_change_guard")
@@ -370,8 +368,7 @@ class Trial:
                 check(ai("assess", level="private", id=uid, receipt=rid, outcome="ok",
                          claims=claims)["status"] == "ok", "original could not be processed")
             old = ai("read", **query)
-            check(old["value"] == "green" and old.get("action_status") == "verify_change" and
-                  ai("check", pin=old["pin"], day=acquired)["reason"] == "verify_change",
+            check(old == {"status": "pending", "reason": "verify_change", "action_status": "verify_change"},
                   "unknown date permitted the old value to drive new work")
         draft = self.admin("review", anchor=KEY, when="unknown")
         dated = self.admin("date-candidate", anchor=KEY, claim="change-unknown", when=acquired,
@@ -380,7 +377,9 @@ class Trial:
               self.admin("receipt", id=change)["data"]["text"] == passage,
               "date review rewrote or dropped the original")
         with self.session(True) as next_client:
-            check(next_client("read", **query)["value"] == "green", "date review approved the value")
+            check(next_client("read", **query) ==
+                  {"status": "pending", "reason": "verify_change", "action_status": "verify_change"},
+                  "date review approved the value")
             self.decide(acquired, dated["claim"])
             adopted = next_client("read", **query)
             check(adopted["value"] == passage and
@@ -430,7 +429,8 @@ class Trial:
             frozen = later("read", anchor=PRECISE, day=NEXT_SECOND, known_at=known)
             check(before["value"] == "morning window" and before["until"] == NEXT_SECOND
                   and after["value"] == "evening window", "same-day effective transition changed")
-            check(frozen["value"] == "morning window" and "pin" not in frozen,
+            check(frozen["status"] == "historical" and frozen["action_status"] == "historical_only"
+                   and frozen["value"] == "morning window" and "pin" not in frozen,
                   "later evidence silently rewrote previous knowledge or issued an action pin")
         self.checks.append("exact_effective_second_and_separate_knowledge")
 
