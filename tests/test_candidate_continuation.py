@@ -96,3 +96,32 @@ class CandidateContinuation(unittest.TestCase):
             else:
                 self.assertEqual(reply["claims"][0]["value"], selected)
                 self.assertEqual(reply["claims"][0]["when"], "unknown")
+
+    def test_existing_rule_in_status_note_preserves_evidence_and_review(self):
+        valid = "仓房新门禁尚未上线；原有授权继续生效：从2031-06-12起仅值班员领取，紧急疏散除外。"
+        open_question = "仓房新门禁尚未上线。是否继续由值班员领取仍在讨论，尚未通过。"
+        for source, when, verdict in ((valid, "2031-06-12", "confirmed"),
+                                      (open_question, "unknown", "not_final")):
+            with self.subTest(verdict=verdict):
+                model = object.__new__(LocalModel)
+                model.review_undated = True
+                calls = []
+                def exchange(prompt, payload, shape, **kwargs):
+                    calls.append(payload)
+                    if len(calls) == 1:
+                        # Even a proposed passage must pass the second check.
+                        return {"outcome": "ok", "claims": [
+                            {"anchor": "scope.policy", "when": when, "passage": 0}]}
+                    return {"verdict": verdict}
+                model._exchange = exchange
+                result = model({"operation": "extract", "current": source,
+                                "targets": ["scope.policy"]})
+                self.assertEqual(calls[1]["selected"], [{"id": 0, "text": source}])
+                self.assertEqual(len(calls), 2)
+                if verdict == "confirmed":
+                    candidate = result["claims"][0]
+                    self.assertEqual((candidate["when"], candidate["value"]), (when, valid))
+                    self.assertIn("紧急疏散除外", candidate["fragment"])
+                    self.assertEqual(candidate["grade"], "reported")
+                else:
+                    self.assertEqual(result, {"outcome": "degraded", "claims": []})
