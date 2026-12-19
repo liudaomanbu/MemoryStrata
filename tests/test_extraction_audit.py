@@ -7,14 +7,18 @@ from subprocess import run
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from memorystrata.client import Client
+from memorystrata.console import Console
+from memorystrata.worker import LocalModel
 from memorystrata.operator import operate
 from memorystrata.workspace import Workspace, default_config
 from memorystrata.wire import Invalid
 from tools.build_zipapp import build
 from tools.evaluate_extraction import evaluate
 from tools.plan_extraction_audit import inventory
+from tools.seal_model_audit_run import freeze
 
 
 DAY = "2030-06-01"
@@ -83,6 +87,70 @@ class ExtractionAudit(unittest.TestCase):
         self.assertNotEqual(reject.returncode,0)
         self.assertFalse(reject.stdout)
         self.assertNotIn(self.plan["cases"][0]["receipt"].encode(),reject.stderr)
+
+    def test_model_score_needs_frozen_worker_proof_and_excludes_later_manual_extraction(self):
+        quote = REF["values"][0]
+        raw = self.one("known-model-miss", quote, [REF], settled=False)
+        self.one("verified-model-output", "第二份明示规则：" + quote, [REF], settled=False)
+        self.one("not-observed-by-model", "另一份便笺只问会议什么时候开始，尚无决定", [], settled=False)
+        staff = iter(("9", "synthetic-model", "1234", "YES", ""))
+        Console(self.w, "sample", ask=lambda _: next(staff), say=lambda _: None).loop()
+        w = Workspace(self.w.root)
+        def fixed_reply(_, item):
+            if item["current"].startswith("第二份明示规则："):
+                return {"outcome": "ok", "claims": [{"anchor": "hall", "when": DAY, "grade": "reported",
+                        "value": quote, "fragment": quote}]}
+            return {"outcome": "degraded", "claims": []}
+        with patch.object(LocalModel, "__call__", fixed_reply):
+            proof, outcomes = freeze(w, "sample", profile="digest", port=1234, limit=2, timeout=5)
+        self.assertEqual(outcomes, {"degraded": 1, "ok": 1})
+        self.assertEqual(len(proof["assessments"]), 2)
+        with self.assertRaisesRegex(Invalid, "requires frozen labels"):
+            evaluate(w, "sample", self.plan, model_run=proof)
+        pinned = {**self.plan, "snapshot": proof["snapshot"]}
+        first = evaluate(w, "sample", pinned, model_run=proof)
+        self.assertEqual(first["assessment_scope"], "frozen_local_model")
+        counts = first["groups"]["random"]
+        self.assertEqual([counts[k] for k in ("sampled","expected_slots","proposed_claims",
+                                              "complete_slots","missing_slots","unattributed_receipts")],
+                         [3,2,1,1,1,1])
+        self.assertEqual(first, evaluate(Workspace(w.root), "sample", pinned, model_run=proof))
+        duplicate = {**proof, "assessments": proof["assessments"] * 2}
+        with self.assertRaisesRegex(Invalid, "repeated model assessment"):
+            evaluate(w, "sample", pinned, model_run=duplicate)
+        altered = deepcopy(proof)
+        altered["assessments"][0]["sha256"] = "0"*64
+        with self.assertRaisesRegex(Invalid, "binding changed"):
+            evaluate(w, "sample", pinned, model_run=altered)
+        answers = iter(("hall", "", "1", DAY, "YES"))
+        console = Console(w, "sample", ask=lambda _: next(answers), say=lambda _: None)
+        console.review_passages(console.original(raw["receipt"]), console.version())
+        unfrozen = evaluate(w, "sample", self.plan)
+        self.assertEqual(unfrozen["assessment_scope"], "workflow_not_model")
+        self.assertEqual(unfrozen["groups"]["random"]["complete_slots"], 2)
+        with self.assertRaisesRegex(Invalid, "population changed"):
+            evaluate(w, "sample", pinned, model_run=proof)
+        unsafe_new_snapshot = {**pinned, "snapshot": w.broker._snapshot()[1]["private"]}
+        with self.assertRaisesRegex(Invalid, "pre-review snapshot"):
+            evaluate(w, "sample", unsafe_new_snapshot, model_run=proof)
+
+    def test_model_proof_refuses_concurrent_owner_write_instead_of_attributing_it(self):
+        self.one("defined", REF["values"][0], [REF], settled=False)
+        staff = iter(("9", "synthetic-model", "1234", "YES", ""))
+        Console(self.w, "sample", ask=lambda _: next(staff), say=lambda _: None).loop()
+        w = Workspace(self.w.root)
+        def interleaved(_, item):
+            with_other = Client(w,"sample")
+            try:
+                reply = with_other.call({"action":"capture","id":"outside-worker","text":"unrelated synthetic original"})
+                self.assertEqual(reply["status"], "received")
+            finally:
+                with_other.close()
+            return {"outcome":"ok","claims":[]}
+        with patch.object(LocalModel, "__call__", interleaved), self.assertRaisesRegex(Invalid, "concurrent"):
+            freeze(w, "sample", profile="digest", port=1234, limit=1, timeout=5)
+
+
 
     def test_exact_seconds_remain_distinct_and_positive_empty_settlement_is_visible(self):
         first, second = (f"{DAY}T{clock}Z" for clock in ("08:00:00", "19:00:00"))

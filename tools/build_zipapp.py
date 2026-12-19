@@ -19,7 +19,7 @@ project-hooks project-trial recall recovery worker workspace
 APP_FILES = ["LICENSE", "memorystrata/data/late-v3.json"] + [
     f"memorystrata/{module}.py" for module in MODULES]
 SUPPORT = ["tools/accept_codex_host.py", "LICENSE", "tools/accept_project.py", "tools/measure_project.py", "tools/evaluate_extraction.py",
-           "tools/plan_extraction_audit.py"] + [
+           "tools/plan_extraction_audit.py", "tools/seal_model_audit_run.py"] + [
     f"docs/{name}.md" for name in DOCS]
 START = b"from memorystrata.__main__ import main\nraise SystemExit(main())\n"
 

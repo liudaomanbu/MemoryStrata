@@ -426,9 +426,10 @@ def assessed(reply, raw, rid):
 class Worker:
     """Rescan the actual source, never treating a wake-up as the queue."""
 
-    def __init__(self, client, processor=structured):
+    def __init__(self, client, processor=structured, *, assessment_trace=None):
         self.client = client
         self.processor = processor
+        self.assessment_trace = assessment_trace
         self.last_retry = None
         self.retry_before_sample = False
         p = client.session.profile
@@ -473,9 +474,11 @@ class Worker:
         if rid not in allowed or rid not in b.queue or "partial_candidates" in b.queue[rid]:
             return "superseded"
         item = None
+        validated_model_reply = False
         try:
             item = self._input(b, allowed, rid)
             data = assessed(self.processor(parse(stable(item))), b.raw[rid], rid)
+            validated_model_reply = isinstance(self.processor, LocalModel)
             if self.processor is structured and data["outcome"] == "degraded":
                 data = {**data, "reason": "notation_required",
                         "retry": "after owner passage review or explicit structured evidence"}
@@ -506,6 +509,8 @@ class Worker:
                 return "context_changed"
             ident = "digest-"+sha(stable([rid, c.session.profile.model, data]))[:48]
             result = c.gate.assess(c.session, c.scope, "private", ident, {"receipt": rid, **data})
+            if self.assessment_trace is not None and result.get("receipt"):
+                self.assessment_trace[result["receipt"]] = validated_model_reply
             return result["status"]
 
     def _sample(self, rid):
