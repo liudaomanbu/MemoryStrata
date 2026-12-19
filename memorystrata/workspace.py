@@ -98,6 +98,19 @@ def validate_config(cfg):
     require(screen(cfg) == "public", "do not store secrets or restricted identifiers in configuration")
 
 
+def _context_state(state):
+    exact(state, "config policy paused floors", "context_epochs")
+    base = {k: v for k, v in state.items() if k != "context_epochs"}
+    epochs = state.get("context_epochs", {})
+    if "context_epochs" in state:
+        scope_map = base["config"].get("scopes") if type(base["config"]) is dict else None
+        require(type(scope_map) is dict and type(epochs) is dict and epochs and all(
+            k in scope_map and type(v) is str and len(v) == 32
+            and all(c in "0123456789abcdef" for c in v) for k, v in epochs.items()),
+            "invalid context epochs")
+    return base, epochs
+
+
 class Workspace:
     """Config and handoffs are kept outside all ledger repositories."""
 
@@ -107,16 +120,16 @@ class Workspace:
         self.identity = parse((self.root/"identity").read_bytes())["vault"]
         require(name(self.identity), "workspace identity")
         self.state = parse((self.root / "current.json").read_bytes())
-        exact(self.state, "config policy paused floors")
+        self.policy_state, self.context_epochs = _context_state(self.state)
         self.policy = self.state["policy"]
         self.config = self.state["config"]
         validate_config(self.config)
-        require(name(self.policy) and self.state == parse((self.root/"policies"/self.policy).read_bytes())
+        require(name(self.policy) and self.policy_state == parse((self.root/"policies"/self.policy).read_bytes())
                 and type(self.state["paused"]) is bool, "invalid workspace state")
         self.paths = {l: self.root / (l+".git") for l in self.config["levels"]}
         self.broker = Broker(self.paths, self.config["scopes"], policy=self.policy,
                              admitted=self.config["admitted"], valid=self.active, floors=self.state["floors"],
-                             destinations=self.config["destinations"])
+                             destinations=self.config["destinations"], scope_valid=self.scope_active)
 
     @classmethod
     def create(cls, root, cfg, *, restoring=False):
@@ -140,13 +153,38 @@ class Workspace:
         atomic(root/"policies"/state["policy"], state)
         atomic(root/"current.json", state)
 
-    def active(self):
+    def _active_state(self):
+        if (self.state["paused"] or (self.root/"incomplete").exists()
+                or (self.root/"quarantined").exists()):
+            return None
         try:
-            return (not self.state["paused"] and not (self.root/"incomplete").exists()
-                    and not (self.root/"quarantined").exists()
-                    and parse((self.root/"current.json").read_bytes()) == self.state)
-        except (Invalid, OSError):
-            return False
+            state, epochs = _context_state(parse((self.root/"current.json").read_bytes()))
+            return epochs if state == self.policy_state else None
+        except (Invalid, OSError, TypeError, KeyError):
+            return None
+
+    def active(self):
+        return self._active_state() is not None
+
+    def scope_active(self, scope):
+        epochs = self._active_state()
+        return (scope in self.config["scopes"] and epochs is not None
+                and epochs.get(scope) == self.context_epochs.get(scope))
+
+    def rotate_context(self, scope):
+        """Trusted local host control only; never a model-facing MCP action."""
+        require(name(scope) and scope in self.config["scopes"], "unknown context scope")
+        with locked(self.lockfile):
+            fresh = Workspace(self.root)
+            if (fresh.identity != self.identity or fresh.policy_state != self.policy_state
+                    or not self.scope_active(scope)):
+                return False
+            # Compare with the authorization instance valid when this transition
+            # started, not the latest generation at delivery of its completion.
+            # A late or replayed event can never revoke a newer authorization.
+            epochs = {**fresh.context_epochs, scope: token_hex(16)}
+            atomic(self.root/"current.json", {**fresh.policy_state, "context_epochs": epochs})
+            return True
 
     def change(self, *, cfg=None, paused=None, expected_heads=None):
         with locked(self.lockfile):
