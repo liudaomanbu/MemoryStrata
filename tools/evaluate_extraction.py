@@ -9,12 +9,14 @@ import sys
 CHANNELS = ("random", "targeted", "correction")
 COUNTS = ("sampled verified_receipts not_received not_judged received_but_pending settled "
           "positive_receipts negative_receipts settled_empty_positives settled_empty_negatives negative_with_proposals "
-          "expected_slots proposed_claims matching_slots missing_slots extra_claims wrong_value "
-          "missing_qualifier complete_slots").split()
+          "expected_slots proposed_claims formal_proposed_claims partial_proposed_claims matching_slots "
+          "missing_slots extra_claims wrong_value missing_qualifier complete_slots "
+          "received_positives_without_proposals").split()
 
 
 def evaluate(workspace, scope, plan):
     from memorystrata.book import exact, name, text
+    from memorystrata.extraction_evidence import proposals_by_original, review_projections
     from memorystrata.ledger import cites_effective, effective_time, exact_effective
     from memorystrata.wire import require
     from memorystrata.workspace import locked
@@ -32,9 +34,8 @@ def evaluate(workspace, scope, plan):
         require("snapshot" not in plan or plan["snapshot"] == stamp["private"],
                 "audit population changed since selection")
         b = books["private"]
-        proposals = defaultdict(list)
-        for c in b.claims.values():
-            proposals[c["receipt"]].append(c)
+        projections = review_projections(b)
+        formal, staged = proposals_by_original(b, projections)
         for case in cases:
             exact(case, "receipt sha256 channel expect")
             rid, digest, channel, expected = (case[k] for k in ("receipt", "sha256", "channel", "expect"))
@@ -75,6 +76,7 @@ def evaluate(workspace, scope, plan):
                 totals["not_received"] += 1
                 totals["missing_slots"] += len(slots)
                 continue
+            require(rid not in projections, "audit the original extraction receipt, not a field-review copy")
             raw = b.raw[rid]
             require(b.events[rid]["scope"] == scope and not raw.get("authority") and not raw.get("attachment")
                     and sha256(raw["text"].encode("utf-8")).hexdigest() == digest,
@@ -92,8 +94,11 @@ def evaluate(workspace, scope, plan):
             totals["received_but_pending" if pending else "settled"] += 1
             if expected is None:
                 continue
-            rows = proposals[rid]
+            rows = formal[rid] + staged[rid]
             totals["proposed_claims"] += len(rows)
+            totals["formal_proposed_claims"] += len(formal[rid])
+            totals["partial_proposed_claims"] += len(staged[rid])
+            totals["received_positives_without_proposals"] += int(bool(slots) and not rows)
             if not slots:
                 if rows:
                     totals["negative_with_proposals"] += 1
