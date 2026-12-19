@@ -1,7 +1,8 @@
 """Only attach explicitly linked text; never guess dates or approval."""
 import unittest
 
-from memorystrata.worker import LocalModel, _passages, _standing_assessment
+from memorystrata.worker import (LocalModel, _BASE_CONFIRM_STANDING, _BASE_STANDING_RULE,
+                                 _passages, _standing_assessment)
 from memorystrata.wire import Invalid
 
 
@@ -125,3 +126,23 @@ class CandidateContinuation(unittest.TestCase):
                     self.assertEqual(candidate["grade"], "reported")
                 else:
                     self.assertEqual(result, {"outcome": "degraded", "claims": []})
+
+    def test_unbound_and_multi_target_sources_keep_existing_review_path(self):
+        raw = ("原规则继续有效：scope.policy 仍须登记。\n\n"
+               "是否采用 scope.rollout 仍待讨论。")
+        first = {"outcome": "ok", "claims": [
+            {"anchor": "scope.policy", "when": "unknown", "passage": 0}]}
+        for targets in ([], ["scope.policy", "scope.rollout"]):
+            with self.subTest(targets=targets):
+                model = object.__new__(LocalModel)
+                model.review_undated = True
+                calls = []
+                def exchange(prompt, payload, shape, **kwargs):
+                    calls.append((prompt, payload))
+                    return first if len(calls) == 1 else {"verdict": "confirmed"}
+                model._exchange = exchange
+                reply = model({"operation": "extract", "current": raw, "targets": targets})
+                self.assertEqual([p for p, _ in calls], [_BASE_STANDING_RULE, _BASE_CONFIRM_STANDING])
+                self.assertEqual(calls[1][1]["proposed"], first["claims"])
+                self.assertNotIn("selected", calls[1][1])
+                self.assertEqual([c["anchor"] for c in reply["claims"]], ["scope.policy"])
