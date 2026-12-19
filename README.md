@@ -114,3 +114,7 @@ python3 dist/memorystrata.pyz demo
 - [语言与兼容性对照](docs/compatibility.md)
 - [Go 与 Python 使用的同一份可携带样例](memorystrata/data/late-v3.json)
 - [合成分层贝叶斯小样本共享回放](docs/hierarchical-replay.md)
+
+## 开发者合成验收
+
+[本机合成边界验收](docs/synthetic-acceptance.md)：用实际本机进程或受控合成输入检查中断恢复、授权失效和向量候选隔离。
