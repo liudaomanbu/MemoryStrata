@@ -15,6 +15,7 @@ from .wire import Invalid, canonical, decode, encode, require, sha
 
 REF = "refs/heads/published"
 MAX_TREE_BYTES = 64 * 1024 * 1024
+OBJECT_WRITE_BATCH = 512
 
 
 def _git(path, *args, data=None, index=None, init=False, cwd=None):
@@ -87,9 +88,15 @@ def _stage(root, snapshot, parent=None, *, after=0):
         numbers = [str(i) for i in range(len(names))]
         for name, number in zip(names, numbers, strict=True):
             (index.parent / number).write_bytes(files[name])
-        oids = _git(root, "hash-object", "-w", "--no-filters", "--stdin-paths",
-                    data="".join(i + "\n" for i in numbers).encode(), cwd=index.parent).splitlines()
-        require(len(oids) == len(names), "incomplete object write")
+        # Bound one Git invocation, not the logical publication. The index
+        # and published ref stay untouched until every object is staged.
+        oids = []
+        for offset in range(0, len(numbers), OBJECT_WRITE_BATCH):
+            batch = numbers[offset:offset+OBJECT_WRITE_BATCH]
+            staged = _git(root, "hash-object", "-w", "--no-filters", "--stdin-paths",
+                          data="".join(i + "\n" for i in batch).encode(), cwd=index.parent).splitlines()
+            require(len(staged) == len(batch), "incomplete object write")
+            oids.extend(staged)
         entries = [b"100644 " + oid + b"\t" + name.encode() + b"\0"
                    for name, oid in zip(names, oids, strict=True)]
         _git(root, "update-index", "-z", "--index-info", data=b"".join(entries), index=index)
