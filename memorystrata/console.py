@@ -304,6 +304,7 @@ class Console:
     def inspect(self):
         key = self.anchor()
         rows = self.owner("history", anchor=key)["timeline"]
+        self.say('历史与依据仅供核对，不能作为当前执行凭据。')
         for i, row in enumerate(rows, 1):
             self.say(f"{i}. {row['when']}  {row['status']}  "+show(row.get("value")))
             if row.get("prior_rejection"):

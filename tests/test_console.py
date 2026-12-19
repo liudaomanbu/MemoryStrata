@@ -50,12 +50,22 @@ class OperatorConsole(unittest.TestCase):
     def test_search_pending_change_and_overlap(self):
         self.client.call(suggest(value="会场设在西厅"))
         self.enter("1", "1", "1", "verified", "YES", "")
-        self.client.call(suggest("change", "明天改用东厅"))
+        before = self.enter("5", "?去哪个会场？", DAY, "")
+        self.assertIn("会场设在西厅", before)
+        self.assertIn("只匹配了部分词", before)
+        replacement = self.client.call(suggest("change", "明天改用东厅"))
         shown = self.enter("5", "?去哪个会场？", DAY, "")
-        self.assertIn("会场设在西厅", shown)
-        self.assertIn("不能照旧执行", shown)
-        self.assertIn("只匹配了部分词", shown)
+        self.assertIn("没有可展示的匹配项", shown)
+        self.assertNotIn("西厅", shown)
         self.assertNotIn("东厅", shown)
+        history = self.enter("3", "channel", "", "")
+        self.assertIn("会场设在西厅", history)
+        self.assertIn("历史与依据仅供核对，不能作为当前执行凭据。", history)
+        draft = operate(self.w, "unit", {"action": "review", "anchor": "channel", "when": DAY})
+        operate(self.w, "unit", {"action": "decide", "anchor": "channel", "when": DAY,
+                                 "ticket": draft["ticket"], "choose": replacement["claim"],
+                                 "reason": "checked the synthetic venue change"})
+        self.assertIn("明天改用东厅", self.enter("5", "东厅", DAY, ""))
 
     def test_recover_pending_and_read(self):
         self.client.call({"action": "capture", "id": "fresh", "text": "a note"})
