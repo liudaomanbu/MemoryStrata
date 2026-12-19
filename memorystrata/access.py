@@ -68,12 +68,14 @@ class Session:
     pins: dict = field(default_factory=dict)
     snapshots: dict = field(default_factory=dict)
     direct_reads: dict = field(default_factory=dict)
+    retired_scopes: set = field(default_factory=set)
 
 
 class Broker:
     """One serialized broker per workspace. Acquire a fresh head at each use."""
 
-    def __init__(self, paths, defaults, *, policy, admitted, floors=None, valid=None, destinations=None):
+    def __init__(self, paths, defaults, *, policy, admitted, floors=None, valid=None, destinations=None,
+                 scope_valid=None):
         require(type(paths) is dict and paths and paths.keys() <= set(ORDER), "invalid partitions")
         require(name(policy) and type(admitted) is bool, "policy identity")
         self.stores = {k: Journal(p) for k, p in paths.items()}
@@ -90,6 +92,7 @@ class Broker:
         self.policy = policy
         self.admitted = admitted
         self.valid = valid or (lambda: True)
+        self.scope_valid = scope_valid
         self.lock = RLock()
         self.sessions = {}
         self.approvals = {}
@@ -131,13 +134,29 @@ class Broker:
             session.direct_reads.clear()
 
     def _live(self, s, scope):
-        if not self.valid():
-            self._verified.clear()
-            for issued in self.sessions.values():
-                issued.direct_reads.clear()
+        if (type(s) is not Session or self.sessions.get(s.nonce) is not s or scope not in s.profile.scopes
+                or scope not in self.defaults or scope in s.retired_scopes):
             return False
-        return (type(s) is Session and self.sessions.get(s.nonce) is s
-                and scope in s.profile.scopes and scope in self.defaults)
+        current = self.scope_valid(scope) if self.scope_valid is not None else self.valid()
+        if not current:
+            if self.scope_valid is None:
+                self._verified.clear()
+                for issued in self.sessions.values():
+                    issued.direct_reads.clear()
+            else:
+                s.retired_scopes.add(scope)
+                s.granted.difference_update([grant for grant in s.granted if grant[0] == scope])
+                for pin in [pin for pin, proof in s.pins.items() if proof[1] == scope]:
+                    del s.pins[pin]
+                for token in [token for token, view in s.snapshots.items() if view[0] == scope]:
+                    del s.snapshots[token]
+                for key in [key for key in s.direct_reads if key[0] == scope]:
+                    del s.direct_reads[key]
+                for approval in [approval for approval, entry in self.approvals.items()
+                                 if entry[:2] == (s.nonce, scope)]:
+                    del self.approvals[approval]
+            return False
+        return True
 
     def _access(self, s, scope, level):
         if not self._live(s, scope) or (scope, level) in s.refused:
@@ -333,7 +352,7 @@ class Broker:
                     return DENIED.copy()
                 data = b.raw[receipt]["text"]
                 require(rank(screen(data)) <= rank(level), "unsafe source")
-                if not self._current(stamp):
+                if not self._current(stamp) or not self._live(session, scope):
                     return PENDING.copy()
                 session.taint = highest(session.taint, level)
                 return {"status": "ready", "text": data, "untrusted": True}
@@ -475,10 +494,12 @@ class Broker:
                              self.policy, session.taint)
                     if not entry or entry[:-1] != check or monotonic() >= entry[-1]:
                         return DENIED.copy()
+                    if not self._live(session, scope):
+                        return DENIED.copy()
                     del self.approvals[approval]
                     self.audit[approval] = {"digest": digest, "status": "consumed"}
                     permitted = True
-                if not permitted:
+                if not permitted or not self._live(session, scope):
                     return DENIED.copy()
                 return {"status": "permitted", "sha256": digest}
             except (Invalid, TypeError):
