@@ -69,3 +69,30 @@ class CandidateContinuation(unittest.TestCase):
                 model(current)
         model._exchange = lambda *args: {"outcome": "ok", "claims": [{"when": "2030-10-01"}]}
         self.assertEqual(model(current)["claims"][0]["when"], "2030-10-01")
+
+    def test_confirmation_sees_source_selection_not_extractor_metadata(self):
+        selected = "提取工具柜钥匙必须登记，除非紧急疏散。"
+        other = "本页另有一个待讨论的照明方案。"
+        data = {"operation": "extract", "current": other + "\n\n" + selected,
+                "targets": ["scope.policy"]}
+        model = object.__new__(LocalModel)
+        model.review_undated = True
+        for verdict in ("confirmed", "not_final"):
+            requests = []
+            def exchange(prompt, payload, shape, **kwargs):
+                requests.append(payload)
+                if len(requests) == 1:
+                    return {"outcome": "ok", "claims": [
+                        {"anchor": "scope.policy", "when": "unknown", "passage": 1}]}
+                return {"verdict": verdict}
+            model._exchange = exchange
+            reply = model(data)
+            self.assertEqual(requests[1], {
+                "selected": [{"id": 1, "text": selected}],
+                "context": [{"id": 0, "text": other}],
+            })
+            if verdict == "not_final":
+                self.assertEqual(reply, {"outcome": "degraded", "claims": []})
+            else:
+                self.assertEqual(reply["claims"][0]["value"], selected)
+                self.assertEqual(reply["claims"][0]["when"], "unknown")
