@@ -11,6 +11,29 @@ from memorystrata.wire import Invalid
 from tools.measure_project import batch
 
 
+class StagingBoundaries(unittest.TestCase):
+    def test_object_writer_chunk_edges_keep_every_position(self):
+        def obj(index):
+            return f"{int(index):040x}".encode("ascii")
+        for count, expected in ((0, []), (511,[511]), (512,[512]),
+                                (513,[512,1]), (1024,[512,512]), (1025,[512,512,1])):
+            calls = []
+            def pretend(root, *args, data, cwd):
+                self.assertEqual(args, ("hash-object", "-w", "--no-filters", "--stdin-paths"))
+                indices = data.splitlines()
+                calls.append(len(indices))
+                return b"".join(obj(i)+b"\n" for i in indices)
+            with self.subTest(count=count), patch.object(git, "_git", side_effect=pretend):
+                numbers = [str(i) for i in range(count)]
+                self.assertEqual(git._write_objects(None,None,numbers), [obj(i) for i in numbers])
+                self.assertEqual(calls, expected)
+
+    def test_partial_object_output_refused(self):
+        with patch.object(git, "_git", return_value=b""):
+            with self.assertRaisesRegex(Invalid, "incomplete object write"):
+                git._write_objects(None,None,["0"])
+
+
 @unittest.skipUnless(which("git"), "requires Git")
 class ObjectBatches(unittest.TestCase):
     def test_failed_second_batch_preserves_ref_and_retry_matches_single_write(self):
