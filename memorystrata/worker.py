@@ -170,12 +170,41 @@ _DATE_FORMAT = {"type": "json_schema", "json_schema": {
     }}}
 
 
+# Nearby words may qualify the effective-date phrase itself. An
+# applicability exception attached to the operation ("effective on D,
+# and applies only if ...") is not a contingency on the effective date.
+_EFFECTIVE_NEGATED_PREFIX = re.compile(
+    r"\b(?:no[ \t]+longer|never|not(?:[ \t]+(?:yet|currently))?|"
+    r"ceased[ \t]+to[ \t]+be|stopped[ \t]+being)[ \t]+$",
+    re.IGNORECASE,
+)
+_EFFECTIVE_CONDITIONAL_SUFFIX = re.compile(
+    r"^[ \t]*(?:,[ \t]*)?(?:(?:only[ \t]+)?if|unless|provided[ \t]+that|"
+    r"subject[ \t]+to|contingent[ \t]+on)\b",
+    re.IGNORECASE,
+)
+
+
+def _effective_role_is_withheld(clause, occurrence):
+    return (
+        _EFFECTIVE_NEGATED_PREFIX.search(clause[:occurrence.start()]) is not None
+        or _EFFECTIVE_CONDITIONAL_SUFFIX.match(clause[occurrence.end():]) is not None
+    )
+
+
 def _day_roles(passage):
     effective, withheld = set(), set()
     for clause in re.split(r"[。！？；;\n]+|(?<=\.)\s+", passage):
         destination = withheld if _TENTATIVE_DAY.search(clause) else effective
         for pattern in _EFFECTIVE_DAY:
-            destination.update(m[1] for m in pattern.finditer(clause) if date_ok(m[1]))
+            for occurrence in pattern.finditer(clause):
+                day = occurrence[1]
+                if not date_ok(day):
+                    continue
+                if destination is withheld or _effective_role_is_withheld(clause, occurrence):
+                    withheld.add(day)
+                else:
+                    effective.add(day)
     recorded = {m[1] for m in _RECORD_DAY.finditer(passage) if date_ok(m[1])}
     return effective - withheld, recorded | withheld
 
@@ -197,6 +226,53 @@ _CONTINUATION = re.compile(
     r"(?:的)?(?:适用条件|前提|例外|限制)\s*[:：])",
     re.IGNORECASE,
 )
+
+
+_BOUND_QUALIFIER = re.compile(
+    r"^(?:(?:condition|exception|prerequisite|limit) for (?:the )?field\s+"
+    r"(?P<english>[a-z0-9._-]+)\s*[:：]"
+    r"|字段\s*(?P<chinese>[a-z0-9._-]+)\s*的(?:条件|例外|前提|限制)\s*[:：])",
+    re.IGNORECASE,
+)
+
+
+def _bound_field_qualification(spans, original, pos, anchor, targets):
+    """An explicitly named adjacent qualifier can constrain a bound decision, not form a new one."""
+    first = spans[pos]
+    if _CONTINUATION.match(first) or _BOUND_QUALIFIER.match(first):
+        return None  # owner must bind this to an actual decision; do not manufacture one
+    def mentions(k, passage):
+        return re.search(r"(?<![a-z0-9._-])"+re.escape(k)+r"(?=$|[^a-z0-9._-]|\.(?![a-z0-9._-]))", passage, re.IGNORECASE)
+    end = pos
+    while end + 1 < len(spans):
+        following = spans[end+1]
+        named = _BOUND_QUALIFIER.match(following)
+        if not named:
+            if _CONTINUATION.match(following):
+                return None  # an unassigned condition could qualify this decision; never emit a truncated rule
+            break
+        other = named.group("english") or named.group("chinese")
+        if other not in targets:
+            return None  # a selected scope cannot resolve an unbound qualification
+        if other != anchor:
+            break  # explicitly belongs to a different field, so not attached here
+        if (not mentions(anchor, first)
+            or any(k!=anchor and (mentions(k,first) or mentions(k,following)) for k in targets)):
+            return None
+        end+=1
+        if end-pos>2:
+            return None
+    if end==pos:
+        return first
+    left=cursor=0
+    for i,span in enumerate(spans[:end+1]):
+        start=original.find(span,cursor)
+        if start<cursor:
+            return None
+        cursor=start+len(span)
+        if i==pos:left=start
+    quote=original[left:cursor]
+    return quote if len(quote)<=4096 else None
 
 
 def _same_decision_passage(spans, original, pos):
@@ -228,13 +304,13 @@ class _NoSupportedCandidate(Invalid):
     """An opt-in standing extraction returned no observed decision, not a verified negative."""
 
 
-def _standing_assessment(result, spans, targets, *, original=None):
+def _standing_assessment(result, spans, targets, *, original=None, accepted_rows=None):
     exact(result, "outcome claims")
     require(result["outcome"] in ("ok", "degraded") and type(result["claims"]) is list
             and len(result["claims"]) <= 16, "invalid standing decisions")
     require(result["outcome"] == "ok" or not result["claims"], "unclear report cannot contain proposals")
     claims = []
-    for row in result["claims"]:
+    for index, row in enumerate(result["claims"]):
         exact(row, "anchor when passage")
         anchor, when, pos = row["anchor"], row["when"], row["passage"]
         require(type(pos) is int and 0 <= pos < len(spans), "invalid evidence passage")
@@ -249,9 +325,16 @@ def _standing_assessment(result, spans, targets, *, original=None):
         require(when == "unknown" or _whole_source_day(when, quote), "date is not in selected passage")
         if original is not None and len(targets) == 1:
             quote = _same_decision_passage(spans, original, pos)
+        elif original is not None and len(targets) > 1:
+            quote = _bound_field_qualification(spans, original, pos, anchor, targets)
+            if quote is None:
+                continue
         claims.append({"anchor": anchor, "when": when, "fragment": quote, "value": quote,
                        "grade": "reported"})
-    return {"outcome": result["outcome"], "claims": claims}
+        if accepted_rows is not None:
+            accepted_rows.append(index)
+    outcome = "degraded" if result["claims"] and not claims else result["outcome"]
+    return {"outcome": outcome, "claims": claims}
 
 
 class LocalModel:
@@ -285,7 +368,9 @@ class LocalModel:
             single_target = len(item["targets"]) == 1
             rule = STANDING_RULE if single_target else _BASE_STANDING_RULE
             proposed = self._exchange(rule, payload, STANDING_FORMAT)
-            supported = _standing_assessment(proposed, spans, item["targets"], original=item["current"])
+            accepted_rows = []
+            supported = _standing_assessment(proposed, spans, item["targets"], original=item["current"],
+                                             accepted_rows=accepted_rows)
             if supported["outcome"] == "ok" and not supported["claims"] and not item["targets"]:
                 # An uncalibrated extractor cannot establish that unscoped
                 # ordinary text contains no change merely by returning [].
@@ -300,7 +385,7 @@ class LocalModel:
                     }
                     prompt = CONFIRM_STANDING
                 else:
-                    confirmation = {**payload, "proposed": proposed["claims"]}
+                    confirmation = {**payload, "proposed": [proposed["claims"][i] for i in accepted_rows]}
                     prompt = _BASE_CONFIRM_STANDING
                 check = self._exchange(prompt, confirmation, CONFIRM_STANDING_FORMAT, max_tokens=64)
                 exact(check, "verdict")
@@ -309,7 +394,8 @@ class LocalModel:
                     return {"outcome": "degraded", "claims": []}
                 positions = [row["passage"] for row in proposed["claims"]]
                 day_checks_left = 1
-                for claim, pos in zip(supported["claims"], positions):
+                for claim, original_index in zip(supported["claims"], accepted_rows, strict=True):
+                    pos = positions[original_index]
                     when = claim["when"]
                     if check["verdict"] != "confirmed" or positions.count(pos) != 1:
                         claim["when"] = "unknown"
