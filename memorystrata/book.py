@@ -230,12 +230,17 @@ class Book:
         rid, outcome, claims = data["receipt"], data["outcome"], data["claims"]
         require(name(rid) and rid in self.queue and self.events[rid]["scope"] == scope,
                 "missing or settled receipt")
-        require(type(claims) is list and outcome in ("ok", "degraded", "rejected"), "assessment outcome")
-        self.scanned = max(self.scanned, self.queue[rid]["seq"])
+        require(type(claims) is list and outcome in ("ok", "partial", "degraded", "rejected"), "assessment outcome")
+        queued = self.queue[rid]
+        self.scanned = max(self.scanned, queued["seq"])
+        if outcome == "partial":
+            return self._stage_partial(rid, claims, data)
         if outcome != "ok":
             require(not claims and text(data.get("reason")) and text(data.get("retry")), "gap details")
             self.queue[rid].update(status=outcome, reason=data["reason"], retry=data["retry"])
             return set()
+        require("partial_candidates" not in queued,
+                "a partially reviewed original needs separate field decisions")
         raw = self.raw[rid]
         del self.queue[rid]
         for anchor in raw["targets"] or [None]:
@@ -262,6 +267,67 @@ class Book:
                 self._corrections_by_target[target].add(key)
         return touched
 
+    def other_pending_sources(self, scope, anchor, receipt):
+        return sorted(rid for rid, queued in self.queue.items()
+                      if rid != receipt and self.events[rid]["scope"] == scope
+                      and (not self.raw[rid]["targets"] or anchor in self.raw[rid]["targets"]
+                           and anchor not in queued.get("partial_approved", [])))
+
+    def _stage_partial(self, rid, claims, data):
+        raw, queued = self.raw[rid], self.queue[rid]
+        require(len(raw["targets"]) > 1 and not raw.get("authority")
+                and not any(k in raw for k in ("source", "reader", "attachment", "report")),
+                "partial review requires ordinary uncalibrated declared targets")
+        require(not ({"reason", "retry"} & data.keys()), "partial review uses fixed status")
+        previous = queued.get("partial_candidates", [])
+        occupied = {item["id"] for item in previous}
+        require(0 < len(claims) and len(previous)+len(claims) <= 32, "partial review candidate budget")
+        remaining = set(raw["targets"]) - set(queued.get("partial_approved", []))
+        fields = set()
+        for candidate in claims:
+            check_claim(candidate, raw)
+            cid = candidate["id"]
+            require(candidate["anchor"] in remaining and cid not in occupied and cid not in self.claims
+                    and not candidate.get("replaces") and candidate.get("grade") == "reported"
+                    and candidate.get("kind", "state") == "state"
+                    and candidate.get("direction", "for") == "for"
+                    and candidate["value"] == candidate["fragment"],
+                    "partial evidence must be a new reported standing option for a remaining target")
+            occupied.add(cid)
+            fields.add(candidate["anchor"])
+        require(previous or fields < remaining, "use the existing full-coverage assessment")
+        queued.update(status="partial", reason="partial_target_review",
+                      retry="review each grounded field; keep other targets pending",
+                      partial_candidates=sorted(previous+claims, key=lambda c: c["id"]))
+        return set()
+
+    def _partial_resolution(self, scope, key, decision):
+        pick = decision.get("partial_selection")
+        if pick is None:
+            require(not self.pending(scope, key[1]), "review cannot skip pending evidence")
+            return None
+        exact(pick, "receipt candidate")
+        rid, cid = pick["receipt"], pick["candidate"]
+        require(name(rid) and name(cid), "partial review identity")
+        queued = self.queue.get(rid, {})
+        raw = self.raw.get(rid, {})
+        stage = next((c for c in queued.get("partial_candidates", []) if c["id"] == cid), None)
+        chosen = self.claims.get(decision["choose"])
+        require(decision["actor"] == "owner" and stage and chosen and self.events[rid]["scope"] == scope
+                and stage["anchor"] == key[1] and key[1] not in queued.get("partial_approved", [])
+                and chosen["key"] == key and self._pending_counts.get(key[:2], 0) > 0,
+                "partial review must refer to this receipt and a pending field")
+        copy = self.raw[chosen["receipt"]]
+        require(copy["origin"] == "owner-partial-review" and copy["targets"] == [key[1]]
+                and copy["text"] == raw["text"] and copy.get("trace") == raw.get("trace", rid)
+                and copy.get("timezone", "UTC") == raw.get("timezone", "UTC")
+                and (stage["when"] == key[2] or (stage["when"] == "unknown" and date_ok(key[2])))
+                and all(chosen.get(k, default) == stage.get(k, default)
+                        for k, default in (("value", None), ("fragment", None), ("grade", None),
+                                           ("kind", "state"), ("direction", "for"), ("until", None)))
+                and not chosen["authority"], "partial review must bind the exact source option")
+        return rid
+
     def _withdraw(self, uid, scope, data):
         exact(data, "claims reason actor")
         require(names(data["claims"]) and data["claims"] and text(data["reason"])
@@ -275,13 +341,13 @@ class Book:
         return keys
 
     def _review(self, uid, scope, data):
-        exact(data, "anchor when reviewed choose actor reason", "attestation")
+        exact(data, "anchor when reviewed choose actor reason", "attestation partial_selection")
         require(name(data["anchor"]) and effective_time(data["when"]) and name(data["actor"])
                 and text(data["reason"]) and names(data["reviewed"]), "review fields")
         key = (scope, data["anchor"], data["when"])
         require(key in self.by_key and set(data["reviewed"]) == set(ids_for(self.by_key[key])),
                 "review must cover the current evidence")
-        require(not self.pending(scope, key[1]), "review cannot skip pending evidence")
+        partial = self._partial_resolution(scope, key, data)
         active, errors = self.active(key)
         chosen = data["choose"]
         require(not errors and (chosen is None or any(
@@ -289,6 +355,15 @@ class Book:
         self.review_support[uid] = {c["id"] for c in active if chosen and c["direction"] == "for"
                                     and option(c) == option(self.claims[chosen])}
         self.reviews[key] = uid
+        if partial is not None:
+            queued = self.queue[partial]
+            approved = sorted({*queued.get("partial_approved", []), key[1]})
+            queued["partial_approved"] = approved
+            self._pending_counts[key[:2]] -= 1  # only this source, not other originals for the field
+            if not self._pending_counts[key[:2]]:
+                del self._pending_counts[key[:2]]
+            if set(approved) == set(self.raw[partial]["targets"]):
+                del self.queue[partial]
         return {key}
 
     def _task(self, uid, scope, data, *, publish=False):

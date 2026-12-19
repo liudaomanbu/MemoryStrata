@@ -81,6 +81,57 @@ def _date_candidate(w, book, level, scope, data):
     return {**result, "status": "dated_candidate"}
 
 
+def _partial_draft(w, book, level, scope, receipt, anchor):
+    require(level == "private" and name(receipt) and name(anchor), "partial review is private and scoped")
+    queued = book.queue.get(receipt, {})
+    raw = book.raw.get(receipt, {})
+    require(queued and book.events[receipt]["scope"] == scope and anchor in raw["targets"]
+            and anchor not in queued.get("partial_approved", []), "no such pending target")
+    candidates = [row for row in queued.get("partial_candidates", []) if row["anchor"] == anchor]
+    require(candidates, "no grounded candidates for this field")
+    body = {"receipt": receipt, "scope": scope, "anchor": anchor, "version": book.version,
+            "policy": w.policy, "level": level, "candidates": candidates, "original": raw["text"],
+            "remaining": sorted(set(raw["targets"]) - set(queued.get("partial_approved", []))),
+            "other_blockers": book.other_pending_sources(scope, anchor, receipt),
+            "current": [book.effective(key) for key in sorted(book.slots(scope, anchor))]}
+    return {**body, "ticket": sha(stable([w.identity, "partial-review-1", body]))}
+
+
+def _partial_decide(w, book, level, scope, data):
+    exact(data, "receipt anchor ticket choose when reason")
+    rid, anchor, ticket, select, when, reason = (data[k] for k in
+        ("receipt", "anchor", "ticket", "choose", "when", "reason"))
+    require(level == "private" and all(name(x) for x in (rid, anchor, select))
+            and text(ticket) and len(ticket) <= 128 and text(reason) and len(reason) <= 4096
+            and effective_time(when), "explicit partial decision, date and review reason required")
+    base = "partial-owner-"+sha(stable([w.identity, level, scope, ticket]))[:40]
+    source, proposal, decision = base+"-source", base+"-claim", base+"-review"
+    if decision in book.events:
+        old = book.events[decision]["data"]
+        require(old.get("partial_selection") == {"receipt": rid, "candidate": select}
+                and all(old[k] == data[k] for k in ("anchor", "when", "reason")),
+                "partial ticket already used for a different decision")
+        return {"status": "already_recorded", "decision": decision}
+    draft = _partial_draft(w, book, level, scope, rid, anchor)
+    require(draft["ticket"] == ticket, "stale partial review ticket")
+    candidate = next((row for row in draft["candidates"] if row["id"] == select), None)
+    require(candidate and (candidate["when"] == when
+                           or (candidate["when"] == "unknown" and not exact_effective(when))),
+            "verify the effective date; do not alter a dated option")
+    raw = book.raw[rid]
+    capture = {"origin": "owner-partial-review", "edition": "v1", "targets": [anchor],
+               "text": raw["text"], "trace": raw.get("trace", rid), "timezone": raw.get("timezone", "UTC")}
+    cited = {**candidate, "id": proposal, "when": when}
+    assess = {"receipt": source, "outcome": "ok", "claims": [cited]}
+    review = {"anchor": anchor, "when": when, "choose": proposal, "reason": reason,
+              "actor": "owner", "partial_selection": {"receipt": rid, "candidate": select},
+              "reviewed": sorted([p["id"] for p in book.by_key.get((scope, anchor, when), [])] + [proposal])}
+    events = [_stamp(book, scope, eid, op, body) for eid, op, body in (
+        (source, "capture", capture), (base+"-assess", "assess", assess), (decision, "review", review))]
+    w.owner(level, events, expected=book.version)
+    return {"status": "recorded", "decision": decision}
+
+
 def _review_update(w, store, level, scope, data):
     exact(data, "anchor when", "since")
     anchor, when = data["anchor"], data["when"]
@@ -219,6 +270,11 @@ def operate(w: Workspace, scope, request):
             if any(challenges(c, choice) for c in b.unreviewed(k)):
                 cards["new_evidence"].append({"anchor": k[1], "when": k[2]})
         return cards
+    if op == "partial-review":
+        exact(data, "receipt anchor")
+        return _partial_draft(w, b, level, scope, **data)
+    if op == "partial-decide":
+        return _partial_decide(w, b, level, scope, data)
     if op == "review":
         exact(data, "anchor when")
         return _draft(w, b, level, scope, **data)

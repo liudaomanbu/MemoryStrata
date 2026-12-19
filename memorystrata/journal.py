@@ -100,7 +100,7 @@ def same_submission(event, recorded):
 def attestation(book, event, level, *, original=None):
     """Capture the exact review boundary; never accept a caller's summary."""
     d = event["data"]
-    exact(d, "actor anchor when reviewed choose reason", "attestation")
+    exact(d, "actor anchor when reviewed choose reason", "attestation partial_selection")
     scope, anchor, when = event["scope"], d["anchor"], d["when"]
     key = scope, anchor, when
     require(name(scope) and name(anchor) and type(when) is str and key in book.cards, "invalid review slot")
@@ -125,6 +125,17 @@ def attestation(book, event, level, *, original=None):
             "prior_state": previous["status"],
             "prior_value": previous.get("value"), "parameters": previous["parameters"],
             "conflicts": previous["causes"]}
+    if "partial_selection" in d:
+        rid = book._partial_resolution(scope, key, d)
+        require(rid is not None and level == "private", "invalid partial review scope")
+        queued = book.queue[rid]
+        result["partial_selection"] = {
+            **d["partial_selection"], "source_sha256": sha(stable(book.events[rid])),
+            "options": [c for c in queued["partial_candidates"] if c["anchor"] == anchor],
+            "other_source_blockers": book.other_pending_sources(scope, anchor, rid),
+            "other_pending": sorted(set(book.raw[rid]["targets"])
+                                     - set(queued.get("partial_approved", [])) - {anchor}),
+        }
     supplied = d.get("attestation") or {}
     require(type(supplied) is dict, "invalid decision receipt")
     if supplied.get("format") == "decision-1" and original is None:
@@ -150,6 +161,9 @@ def attestation(book, event, level, *, original=None):
 
 
 def _append(snapshot, head, book, event, *, publish=False, expected_entry=None):
+    if (event.get("op") == "assess" and isinstance(event.get("data"), dict)
+            and event["data"].get("outcome") == "partial"):
+        require(head.level == "private", "partial assessment is only supported in the private partition")
     inspected = event
     if event.get("op") == "review" and isinstance(event.get("data"), dict) and "attestation" in event["data"]:
         expected = attestation(book, event, head.level)
