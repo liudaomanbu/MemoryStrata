@@ -9,11 +9,15 @@ from .journal import parse, stable
 MAX_REQUEST = 1024 * 1024
 PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 TEXT = {"type": "string"}
+EFFECTIVE = {"type": "string", "description":
+             "Effective date YYYY-MM-DD or an explicit UTC second YYYY-MM-DDTHH:MM:SSZ. "
+             "Do not infer a UTC second from date-only evidence."}
 QUALIFIERS = {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 512},
               "maxItems": 8, "description": "Conditions, exceptions and limits quoted in fragment and value"}
 CLAIM_KEYS = "id anchor when fragment grade value kind until direction"
 CLAIM = {"type": "object", "required": "id anchor when fragment grade".split(),
-         "properties": {**{k: TEXT for k in CLAIM_KEYS.split()}, "qualifiers": QUALIFIERS},
+         "properties": {**{k: TEXT for k in CLAIM_KEYS.split()}, "when": EFFECTIVE,
+                        "until": EFFECTIVE, "qualifiers": QUALIFIERS},
          "additionalProperties": False}
 HANDOFF = "goal next ruled_out constraints pointers".split()
 
@@ -40,7 +44,7 @@ def _schema(key):
     if key == "level":
         return {"type": "string", "enum": list(ORDER)}
     if key in ("day", "when"):
-        return {"type": "string", "description": "Effective local date YYYY-MM-DD"}
+        return EFFECTIVE
     if key == "id":
         return {"type": "string", "description": "Stable lowercase per-operation ID, reuse for identical retries"}
     return TEXT
