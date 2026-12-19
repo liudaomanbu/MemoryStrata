@@ -7,7 +7,7 @@ from secrets import token_hex
 from .book import name, names
 from .ledger import effective_time
 from .journal import stable
-from .security import DENIED, PENDING, highest, rank, screen
+from .security import DENIED, PENDING, highest, protected as protected_level, rank, screen
 from .tasks import status
 from .wire import require, sha
 
@@ -57,7 +57,10 @@ def startup(client, day, *, required=(), lines=8, budget=4096, task=None):
             type(lines) is int and 1 <= lines <= 1000 and type(budget) is int and 1 <= budget <= 1048576
             and (task is None or name(task)), "invalid startup budget")
     s, scope, g, w = client.session, client.scope, client.gate, client.w
-    books, heads = g._snapshot()
+    # Protected workspaces do not keep verified books across requests. Hold
+    # this fully verified view only until this startup response is assembled.
+    proof = {} if any(map(protected_level, g.stores)) else None
+    books, heads = g._snapshot(proof=proof)
     baseline = s.taint
     try:
         guidance = w.guidance(s, scope)
@@ -91,6 +94,7 @@ def startup(client, day, *, required=(), lines=8, budget=4096, task=None):
     task_rows.sort(key=lambda x: (x["task"] != task, order[x["phase"]], x["task"]))
     try:
         found = client.nav.recall(s, scope, day, required=required, lines=1000, budget=1048576,
+                                  _startup_view=(books, heads, proof) if proof is not None else None,
                                   **w.config.get("navigation", {}).get(scope, {}))
     finally:
         s.taint = baseline

@@ -171,7 +171,7 @@ class Broker:
         oid = _git(path, "rev-parse", "--verify", REF).strip().decode("ascii")
         return oid, archive_bytes(path, oid)
 
-    def _snapshot(self, known_at=None, *, preloaded=None):
+    def _snapshot(self, known_at=None, *, preloaded=None, proof=None):
         require(self.floors.keys() <= self.stores.keys(), "incomplete workspace")
         books, stamp = {}, {}
         allow_cache = known_at is None and bool(self.sessions) and not any(map(protected, self.stores))
@@ -183,7 +183,10 @@ class Broker:
             # fail closed even while the previous view is warm. Never persist
             # the verified view or share mutable objects with callers.
             reuse = allow_cache and len(raw) <= MAX_VERIFIED_TREE_BYTES
-            key = (oid, sha(raw), self.floors.get(level, 0), self.policy) if reuse else None
+            digest = sha(raw) if reuse or proof is not None else None
+            if proof is not None:
+                proof[level] = digest
+            key = (oid, digest, self.floors.get(level, 0), self.policy) if reuse else None
             cached = self._verified.get(level)
             if reuse and cached and cached[0] == key:
                 books[level] = deepcopy(cached[1])
@@ -196,6 +199,16 @@ class Broker:
             if reuse:
                 self._verified[level] = (key, deepcopy(books[level]))
         return books, stamp
+
+    def _revalidate_request(self, stamp, proof):
+        """Recheck physical bytes before reusing one request's verified views."""
+        if stamp.keys() != self.stores.keys() or proof.keys() != stamp.keys() or not self._current(stamp):
+            return False
+        for level, expected in stamp.items():
+            oid, raw = self._archive(level)
+            if oid != expected or sha(raw) != proof[level]:
+                return False
+        return self._current(stamp)
 
     def _current(self, stamp):
         return self.valid() and all(

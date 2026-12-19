@@ -166,7 +166,7 @@ class Navigator:
 
     def recall(self, session, scope, valid_at, *, query="", required=(), lines=8, budget=4096,
                pinned=(), protected=(), half_life=None, index=None, build=False,
-               mode="literal", terms=()):
+               mode="literal", terms=(), _startup_view=None):
         gate = self.gate
         require(name(scope) and effective_time(valid_at) and type(query) is str and len(query) <= 512,
                 "invalid recall")
@@ -181,7 +181,12 @@ class Navigator:
             if not gate._live(session, scope):
                 return DENIED.copy()
             try:
-                books, stamp = gate._snapshot()
+                if _startup_view is None:
+                    books, stamp = gate._snapshot()
+                else:
+                    books, stamp, proof = _startup_view
+                    if not gate._revalidate_request(stamp, proof) or not gate._live(session, scope):
+                        return PENDING.copy()
                 allowed = {l: b for l, b in books.items() if not gate._access(session, scope, l)}
                 # Do not enumerate keys from inaccessible partitions. For
                 # required keys use exactly the same dependency check as read.
