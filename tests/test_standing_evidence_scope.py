@@ -83,6 +83,12 @@ class BoundQualificationRegression(unittest.TestCase):
         self.check_assessment(text, [EGRESS,ROLLOUT], [(EGRESS,0)], [])
         self.check_assessment(text, [EGRESS,ROLLOUT], [(EGRESS,0),(ROLLOUT,2)], [(ROLLOUT,ROLLOUT_TEXT)])
 
+    def test_weak_unbound_reference_is_not_attached_and_strong_or_bound_is_held(self):
+        plain = "Approved rule: carry one pass."
+        weak = "Exception to this rule: the change mentioned 2030-10-01 elsewhere."
+        self.check_assessment(plain+"\n\n"+weak,[EGRESS,ROLLOUT],[(EGRESS,0)],[(EGRESS,plain)])
+        self.check_assessment(EGRESS_TEXT+"\n\n"+weak,[EGRESS,ROLLOUT],[(EGRESS,0)],[])
+        self.check_assessment(plain+"\n\n"+GENERIC,[EGRESS,ROLLOUT],[(EGRESS,0)],[])
     def test_explicit_other_field_never_attaches_to_the_selected_field(self):
         text=EGRESS_TEXT+"\n\n"+f"Exception for field {ROLLOUT}: do not enable preview before approval."
         self.check_assessment(text,[EGRESS,ROLLOUT],[(EGRESS,0)],[(EGRESS,EGRESS_TEXT)])
