@@ -279,12 +279,13 @@ _BARE_FIELD_LABEL = re.compile(
 )
 
 
-_QUALIFIER_LIST_PREFIX = r"[ \t]*(?:[-+*]|[0-9]{1,3}[.)])[ \t]+"
+_MARKDOWN_LIST_ITEM = r"(?:[-+*]|[0-9]{1,3}[.)])[ \t]+"
+_QUALIFIER_LIST_PREFIX = r"[ \t]*(?:"+_MARKDOWN_LIST_ITEM+r")+"
 _QUALIFIER_LIST_MARKER = re.compile(r"^"+_QUALIFIER_LIST_PREFIX)
 _QUALIFIER_LIST_SIBLING = re.compile(r"^"+_QUALIFIER_LIST_PREFIX, re.MULTILINE)
 _SOURCE_FENCE = re.compile(
     r"^(?P<quote>(?:[ \t]*>)*)(?P<indent>[ \t]*)"
-    r"(?P<item>(?:(?:[-+*]|[0-9]{1,3}[.)])[ \t]+)*)"
+    r"(?P<item>(?:"+_MARKDOWN_LIST_ITEM+r")*)"
     r"(?P<mark>\x60{3,}|~{3,})(?P<rest>[^\r\n]*)(?=\r?$)", re.MULTILINE)
 
 
@@ -373,7 +374,7 @@ _QUALIFIER_BOLD_LABEL = re.compile(
 
 
 def _qualifier_label_text(passage):
-    # Meeting notes frequently set a qualification as a list item or put
+    # Meeting notes frequently set a qualification in list items or put
     # its leading label in bold. Ignore that decoration only to recognize
     # pre-existing label forms; evidence alignment still uses the original.
     inspected = _QUALIFIER_LIST_MARKER.sub("", passage, count=1)
