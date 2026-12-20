@@ -493,6 +493,30 @@ class GitNarrowQualifier(test_partial_review.PartialReview):
     def test_false_overindented_closer_holds_multi_binding_in_git(self):
         self._overindented_false_closer([ANCHOR,OTHER])
 
+    def _nested_list_fence(self, targets):
+        decision = APPROVED + " It takes effect on 2031-07-09."
+        original = ("- - ~~~text\r\n\r\n    " + decision
+                    + "\r\n\r\n    An example-only paragraph.\r\n\r\n    ~~~")
+        self.check_interleaved_conditions_block_task(
+            targets, original, selected=1, reported="2031-07-09")
+
+    def test_nested_list_fence_holds_unbound_receipt_in_git(self):
+        self._nested_list_fence([])
+
+    def test_nested_list_fence_holds_single_binding_in_git(self):
+        self._nested_list_fence([ANCHOR])
+
+    def test_nested_list_fence_holds_multi_binding_in_git(self):
+        self._nested_list_fence([ANCHOR, OTHER])
+
+    def test_closed_nested_list_fence_does_not_block_independent_prose(self):
+        decision = APPROVED + " It takes effect on 2031-07-09."
+        original = ("- - ~~~text\r\n\r\n    Example only.\r\n    ~~~\r\n\r\n"
+                    + decision)
+        self.assertEqual(assess(original, [ANCHOR], 2)[0]["claims"][0]["fragment"], decision)
+        self.assertEqual(worker._fenced_span_states(["- - Ordinary nested list."],
+                                                  "- - Ordinary nested list."), {})
+
     def _foreign_example_before_real_exception(self, targets):
         decision = APPROVED + " It takes effect on 2031-07-09."
         foreign = "- " + OTHER_RULE + "\r\n\x60\x60\x60text\r\nExample of the other field.\r\n\x60\x60\x60"
@@ -610,6 +634,10 @@ def load_tests(loader, _tests, _pattern):
         GitNarrowQualifier("test_false_overindented_closer_holds_unbound_receipt_in_git"),
         GitNarrowQualifier("test_false_overindented_closer_holds_single_binding_in_git"),
         GitNarrowQualifier("test_false_overindented_closer_holds_multi_binding_in_git"),
+        GitNarrowQualifier("test_nested_list_fence_holds_unbound_receipt_in_git"),
+        GitNarrowQualifier("test_nested_list_fence_holds_single_binding_in_git"),
+        GitNarrowQualifier("test_nested_list_fence_holds_multi_binding_in_git"),
+        GitNarrowQualifier("test_closed_nested_list_fence_does_not_block_independent_prose"),
         GitNarrowQualifier("test_foreign_example_does_not_hide_real_unbound_exception"),
         GitNarrowQualifier("test_foreign_example_does_not_hide_real_single_exception"),
         GitNarrowQualifier("test_foreign_example_does_not_hide_real_multi_exception"),
