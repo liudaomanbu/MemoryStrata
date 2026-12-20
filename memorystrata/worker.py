@@ -249,17 +249,19 @@ _CONTINUATION = re.compile(
 )
 
 
+_FIELD_SPELLING = r"(?a:[A-Za-z0-9][A-Za-z0-9._-]{0,63})"
 _BOUND_QUALIFIER = re.compile(
     r"^(?:(?:condition|exception|prerequisite|limit) for (?:the )?field\s+"
-    r"(?P<english>[a-z0-9._-]+)\s*[:：]"
-    r"|字段\s*(?P<chinese>[a-z0-9._-]+)\s*的(?:条件|例外|前提|限制)\s*[:：])",
+    r"(?P<en_tick>\x60?)(?P<english>"+_FIELD_SPELLING+r")(?P=en_tick)\s*[:\uff1a]"
+    r"|\u5b57\u6bb5\s*(?P<cn_tick>\x60?)(?P<chinese>"+_FIELD_SPELLING+r")(?P=cn_tick)"
+    r"\s*\u7684(?:\u6761\u4ef6|\u4f8b\u5916|\u524d\u63d0|\u9650\u5236)\s*[:\uff1a])",
     re.IGNORECASE,
 )
 
 
 _FIELD_LABEL = re.compile(
     r"(?:\bfield[ \t]+|\u5b57\u6bb5[ \t]*)"
-    r"(?P<tick>\x60?)(?P<id>[A-Za-z0-9][A-Za-z0-9._-]{0,63})(?P=tick)"
+    r"(?P<tick>\x60?)(?P<id>"+_FIELD_SPELLING+r")(?P=tick)"
     r"(?=$|[^A-Za-z0-9._-])",
     re.IGNORECASE | re.ASCII,
 )
@@ -400,7 +402,10 @@ def _standing_assessment(result, spans, targets, *, original=None, accepted_rows
                              "grade": "reported"}))
     # Coverage is per field, not per row. An older or second proposal cannot
     # cover a field with an unresolved competing passage for this receipt.
-    accepted = [(i, row) for i, row in rows if row["anchor"] not in held_fields]
+    # Without declared targets the ledger cannot represent partial field
+    # coverage. A conflicting row therefore holds the entire receipt.
+    accepted = ([] if held_fields and not targets else
+                [(i, row) for i, row in rows if row["anchor"] not in held_fields])
     claims = [row for _, row in accepted]
     if accepted_rows is not None:
         accepted_rows.extend(i for i, _ in accepted)

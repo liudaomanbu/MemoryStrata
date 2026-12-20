@@ -154,6 +154,24 @@ class ReviewFollowups(unittest.TestCase):
                 self.assertEqual((claim["fragment"],claim["value"]),(quote,quote))
                 self.assertEqual(len(seen),2)
 
+    def test_markdown_qualified_field_constrains_date_with_exact_id(self):
+        first=EGRESS_TEXT+f" It takes effect on {DAY}."
+        qualifier=f"Condition for field \x60{EGRESS}\x60: The effective date is contingent on approval."
+        source=first+"\n\n"+qualifier
+        out, _=replay(source,[EGRESS,ROLLOUT],[{"anchor":EGRESS,"passage":0,"when":DAY}],
+                      {"verdict":"confirmed"})
+        claim, = out["claims"]
+        self.assertEqual((claim["when"],claim["fragment"]),("unknown",source))
+        cn=f"\u5b57\u6bb5\u3000\x60{EGRESS}\x60\u3000\u7684\u6761\u4ef6\uff1a\u751f\u6548\u65e5\u671f\u5f85\u5b9a\u3002"
+        cn_source=first+"\n\n"+cn
+        out, _=replay(cn_source,[EGRESS,ROLLOUT],[{"anchor":EGRESS,"passage":0,"when":DAY}],
+                      {"verdict":"confirmed"})
+        self.assertEqual((out["claims"][0]["when"],out["claims"][0]["fragment"]),("unknown",cn_source))
+        wrong=first+"\n\n"+qualifier.replace(EGRESS,EGRESS.upper())
+        out, _=replay(wrong,[EGRESS,ROLLOUT],[{"anchor":EGRESS,"passage":0,"when":DAY}],
+                      {"verdict":"confirmed"})
+        self.assertEqual(out,{"outcome":"degraded","claims":[]})
+
     def test_bound_date_remains_selected_first_and_review_receives_whole_quote(self):
         first=EGRESS_TEXT+f" The rule takes effect on {DAY}."
         source=first+"\n\n"+f"CoNdItIoN FoR FiElD {EGRESS}: use synthetic inputs."
@@ -286,6 +304,50 @@ class HeldFieldGitReview(test_partial_review.PartialReview):
                 {"id":"finish-proof","op":"task","data":{"task":"proof","phase":"completed",
                  "previous":"begin-proof","confirm":True,"reason":"Cannot use the unresolved rule"}}])
 
+    def test_unscoped_conflict_keeps_entire_receipt_pending(self):
+        from memorystrata.client import Client
+        from memorystrata.console import Console
+        from memorystrata.tasks import status
+        from memorystrata.workspace import Workspace
+
+        field, independent=self.old
+        self.owner("submit",expected=self.owner("status")["version"],events=[
+            {"id":"begin-unscoped","op":"task","data":{"task":"unscoped","phase":"awaiting_evidence",
+             "previous":None,"reason":"Track an existing synthetic task",
+             "goal":"Use the current access rule","requirements":{field:self.old[field]}}}])
+        port=12347
+        binding=iter(["9","fixture",str(port),"YES",""])
+        Console(self.w,self.scope,ask=lambda _:next(binding),say=lambda _:None).loop()
+        self.w=Workspace(self.w.root)
+        source=self.root/"unscoped-mixed.txt"
+        text=f"The field {field} is approved, but the nearby field {independent} is still unresolved."
+        source.write_text(text+"\n\n"+self.independent,encoding="utf-8")
+        opts={"path":source,"external":"unscoped-mixed"}
+        preview=test_partial_review.intake(self.w,self.scope,**opts)
+        rid=test_partial_review.intake(self.w,self.scope,approve=preview["approve"],**opts)["receipt"]
+        digest=Client(self.w,self.scope,"digest")
+        processor=worker.LocalModel(digest,port,5,review_undated=True)
+        proposals=[{"anchor":k,"when":"unknown","passage":i}
+                   for k,i in ((field,0),(independent,1))]
+        calls=[]
+        def exchange(_prompt,payload,shape,**_kw):
+            stage=shape["json_schema"]["name"]
+            calls.append(stage)
+            return ({"outcome":"ok","claims":proposals} if stage=="standing_decisions"
+                    else {"verdict":"confirmed"})
+        processor._exchange=exchange
+        result=worker.Worker(digest,processor).step(1)
+        self.w=Workspace(self.w.root)
+        b=self.w.broker.stores["private"].read()
+        self.assertEqual((result,rid in b.queue),({"degraded":1},True))
+        self.assertNotIn("partial_candidates",b.queue[rid])
+        self.assertFalse([r for r in b.claims.values() if r["receipt"]==rid])
+        self.assertEqual(calls,["standing_decisions"])
+        self.assertEqual(status(b,self.scope,"unscoped",self.day)["missing"],[field])
+        fresh=Client(self.w,self.scope)
+        self.assertNotIn("pin",self.state(fresh,field))
+        self.assertNotEqual(fresh.call({"action":"check","day":self.day,"pin":self.pins[field]})["status"],"ready")
+
 
 def load_tests(loader, tests, pattern):
     return unittest.TestSuite((
@@ -293,6 +355,7 @@ def load_tests(loader, tests, pattern):
         loader.loadTestsFromTestCase(BoundQualificationRegression),
         loader.loadTestsFromTestCase(ReviewFollowups),
         HeldFieldGitReview("test_unassignable_change_cannot_be_covered_by_older_row_for_same_field"),
+        HeldFieldGitReview("test_unscoped_conflict_keeps_entire_receipt_pending"),
     ))
 
 if __name__ == "__main__":
