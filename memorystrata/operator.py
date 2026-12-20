@@ -9,7 +9,7 @@ from .recall import Lexicon, Navigator, historical_urgent, review_queue, urgent_
 from .recovery import Kit
 from .security import protected, utc
 from .tasks import status
-from .wire import Reuse, encode, require, sha
+from .wire import Reuse, Stale, encode, require, sha
 from .workspace import Workspace
 
 
@@ -207,10 +207,46 @@ def _owner_intake_ticket(w, b, level, scope, rid):
             "ticket": sha(stable([w.identity, w.policy, level, scope, rid, b.version, basis]))}
 
 
+def _owner_capture_basis(authority, level, scope, anchor, when, version):
+    return {"when": when, "version": version, "proof": sha(stable([
+        "owner-capture-v1", list(authority), level, scope, anchor, when, version]))}
+
+
+def _prepare_owner_capture(w, store, level, scope, data):
+    exact(data, "anchor when")
+    anchor, when = data["anchor"], data["when"]
+    require(level == "private" and name(anchor) and effective_time(when),
+            "private field and valid query time required")
+    require(w.scope_active(scope), "owner intake scope changed")
+    oid, snapshot = git_bridge.pinned_snapshot(store.path)
+    book = read_snapshot(snapshot)[2]
+    authority = w.owner_authority(scope)
+    # Field status and version come from the same pinned publication.
+    field = book.query(scope, anchor, when)
+    if not git_bridge.still_published(store.path, oid) or not w.scope_active(scope):
+        raise Stale("owner intake field changed; review again")
+    return {"status": "owner_capture_prepared", "field": field,
+            "basis": _owner_capture_basis(authority, level, scope, anchor, when, book.version)}
+
+
 def _owner_intake(w, b, level, scope, op, data):
     require(level == "private", "owner-reserved intake is private-only")
     if op == "owner-intake-capture":
-        exact(data, "id anchor source value rationale")
+        exact(data, "id anchor source value rationale", "expected_version basis")
+        guarded = "basis" in data
+        expected = data.get("expected_version", b.version)
+        require(type(expected) is int and expected >= 0, "invalid expected version")
+        if guarded:
+            require("expected_version" not in data, "choose one owner intake precondition")
+            supplied = data["basis"]
+            exact(supplied, "when version proof")
+            expected = supplied["version"]
+            require(type(expected) is int and expected >= 0 and effective_time(supplied["when"]),
+                    "invalid owner intake basis")
+            authority = w.owner_authority(scope)
+            if (not w.scope_active(scope) or supplied != _owner_capture_basis(
+                    authority, level, scope, data["anchor"], supplied["when"], expected)):
+                raise Stale("owner intake authority or field changed; review again")
         uid = data["id"]
         require(name(uid) and name(data["anchor"]) and text(data["source"])
                 and len(data["source"]) <= 4096, "invalid reserved receipt")
@@ -229,7 +265,12 @@ def _owner_intake(w, b, level, scope, op, data):
         if uid in b.events:
             queued = uid in b.queue
             return {"status": "owner_review_pending" if queued else "already_reviewed", "receipt": uid}
-        w.owner_reserved(level, event, expected=b.version)
+        if expected != b.version:
+            raise Stale("owner intake publication changed; review again")
+        if guarded:
+            w.owner_reserved(level, event, expected=expected, expected_authority=authority)
+        else:
+            w.owner_reserved(level, event, expected=expected)
         return {"status": "owner_review_pending", "receipt": uid}
     if op == "owner-intake-list":
         exact(data, "")
@@ -290,6 +331,8 @@ def operate(w: Workspace, scope, request):
     level = data.pop("level", w.config["scopes"][scope])
     require(level in w.paths, "unknown partition")
     store = w.broker.stores[level]
+    if op == "owner-intake-prepare":
+        return _prepare_owner_capture(w, store, level, scope, data)
     if op == "review-update":
         return _review_update(w, store, level, scope, data)
     if op == "urgent-list":
