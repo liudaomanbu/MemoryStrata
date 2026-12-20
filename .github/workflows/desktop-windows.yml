@@ -1,0 +1,29 @@
+name: Windows Desktop local baseline
+on:
+  pull_request:
+    paths:
+      - 'desktop/windows/**'
+      - 'tools/build_desktop_windows.py'
+      - 'tools/check_desktop_windows.py'
+      - 'tools/build_zipapp.py'
+      - 'memorystrata/**'
+      - 'LICENSE'
+      - '.github/workflows/desktop-windows.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    runs-on: windows-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c61a1 # v6.3.0
+        with:
+          python-version: '3.11'
+      - run: git --version
+      - run: python -I -O -B tools/check_desktop_windows.py
