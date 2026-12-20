@@ -279,6 +279,29 @@ _BARE_FIELD_LABEL = re.compile(
 )
 
 
+_QUALIFIER_LIST_MARKER = re.compile(r"^(?:[-+*]|[0-9]{1,3}[.)])[ \t]+")
+_QUALIFIER_BOLD_LABEL = re.compile(
+    r"^(?P<mark>\*\*|__)(?P<label>[^:\r\n\uff1a]{1,180}?)"
+    r"(?:(?P<inner>[:\uff1a])(?P=mark)|(?P=mark)(?P<outer>[ \t]*[:\uff1a]))")
+
+
+def _qualifier_label_text(passage):
+    # Meeting notes frequently set a qualification as a list item or put
+    # its leading label in bold. Ignore that decoration only to recognize
+    # pre-existing label forms; evidence alignment still uses the original.
+    inspected = _QUALIFIER_LIST_MARKER.sub("", passage, count=1)
+    return _QUALIFIER_BOLD_LABEL.sub(
+        lambda m: m["label"] + (m["inner"] or m["outer"]), inspected, count=1)
+
+
+def _named_qualifier(passage):
+    return _BOUND_QUALIFIER.match(_qualifier_label_text(passage))
+
+
+def _same_rule_reference(passage):
+    return _CONTINUATION.match(_qualifier_label_text(passage))
+
+
 def _field_token(key):
     # A final period can be sentence punctuation but an internal one is
     # always part of an identifier. ASCII letters under flags stay ASCII.
@@ -311,9 +334,9 @@ def _qualifier_tail_needs_review(spans, start, anchor, *, after_other_field=True
     # Without a crossing, look for an explicit same-field qualifier even if
     # the opening generic reference alone would not be attached.
     for span in spans[start:]:
-        named = _BOUND_QUALIFIER.match(span)
+        named = _named_qualifier(span)
         if not named:
-            if not _CONTINUATION.match(span):
+            if not _same_rule_reference(span):
                 break
             if after_other_field:
                 return True
@@ -327,15 +350,15 @@ def _qualifier_tail_needs_review(spans, start, anchor, *, after_other_field=True
 def _bound_field_qualification(spans, original, pos, anchor, targets):
     """An explicitly named adjacent qualifier can constrain a bound decision, not form a new one."""
     first = spans[pos]
-    if _CONTINUATION.match(first) or _BOUND_QUALIFIER.match(first):
+    if _same_rule_reference(first) or _named_qualifier(first):
         return None  # owner must bind this to an actual decision; do not manufacture one
     anchor_token = re.compile(_field_token(anchor))
     end = pos
     while end + 1 < len(spans):
         following = spans[end+1]
-        named = _BOUND_QUALIFIER.match(following)
+        named = _named_qualifier(following)
         if not named:
-            weak = _CONTINUATION.match(following)
+            weak = _same_rule_reference(following)
             if weak and (anchor_token.search(first)
                          or re.search(
                                  r"\b(?:this same|that same|the same)\b|同一", weak.group(), re.IGNORECASE)
@@ -374,11 +397,11 @@ def _same_decision_passage(spans, original, pos, anchor, targets):
     """Copy adjacent qualification for one selected or independently named field."""
     first = spans[pos]
     if targets:
-        require(not _CONTINUATION.match(first), "a qualification is not a standalone decision")
+        require(not _same_rule_reference(first), "a qualification is not a standalone decision")
     end = pos
     while end + 1 < len(spans):
         following = spans[end+1]
-        named = _BOUND_QUALIFIER.match(following)
+        named = _named_qualifier(following)
         if named:
             bound = named.group("english") or named.group("chinese")
             if not name(bound):
@@ -390,7 +413,7 @@ def _same_decision_passage(spans, original, pos, anchor, targets):
             if (not re.search(_field_token(anchor), first)
                     or _conflicting_field(following, anchor, targets)):
                 return None
-        elif _CONTINUATION.match(following):
+        elif _same_rule_reference(following):
             if not targets:
                 # Keep the legacy handling of a weak reference alone, but it
                 # cannot hide a later explicit condition in the same block.
@@ -445,7 +468,7 @@ def _standing_assessment(result, spans, targets, *, original=None, accepted_rows
                     r"(?<![A-Za-z0-9._-])"+re.escape(anchor)+r"(?![A-Za-z0-9._-])", quote):
                 raise _OwnerFieldNeeded("ungrounded standing decision")
         require(when == "unknown" or _whole_source_day(when, quote), "date is not in selected passage")
-        if (_BOUND_QUALIFIER.match(quote) or (not targets and _CONTINUATION.match(quote))
+        if (_named_qualifier(quote) or (not targets and _same_rule_reference(quote))
                 or _conflicting_field(quote, anchor, targets)):
             held_fields.add(anchor)
             continue
