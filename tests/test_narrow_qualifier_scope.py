@@ -74,6 +74,31 @@ class NarrowQualifierReview(unittest.TestCase):
             self.assertEqual(assess(source, targets, 0),
                              ({"outcome": "degraded", "claims": []}, []))
 
+    def test_soft_wrapped_and_full_width_bold_header_retains_original_bytes(self):
+        qualifier = ("- **\u5b57\u6bb5\r\n  \x60room.access\x60 \u7684"
+                     "\u4f8b\u5916**\u3000\uff1a\u4ec5\u5ba1\u6838\u540e\u9002\u7528\u3002")
+        source = APPROVED + "\r\n\r\n" + qualifier
+        for targets in ([ANCHOR], [], [ANCHOR, OTHER]):
+            got, kept = assess(source, targets, 0)
+            self.assertEqual(kept, [0])
+            self.assertEqual(got["claims"][0]["fragment"], source)
+            self.assertEqual(assess(source, targets, 1),
+                             ({"outcome": "degraded", "claims": []}, []))
+        # The ordinary first-reply passage numbering is unchanged; the
+        # continuation inside the list is only additional safety evidence.
+        adjacent = "1. " + OTHER_RULE + "\r\n" + qualifier
+        self.assertEqual(worker._passages(APPROVED + "\r\n\r\n" + adjacent),
+                         [APPROVED, adjacent])
+        with_body = "1. " + OTHER_RULE + "\r\n   - Check every label first.\r\n" + qualifier
+        self.assertEqual(assess(APPROVED + "\r\n\r\n" + with_body, [ANCHOR], 0),
+                         ({"outcome": "degraded", "claims": []}, []))
+        for sep in ("\r\n", "\r\n\r\n"):
+            with_example = ("1. " + OTHER_RULE + "\r\n\x60\x60\x60md"
+                            + sep + qualifier + sep + "\x60\x60\x60")
+            got, _ = assess(APPROVED + "\r\n\r\n" + with_example, [ANCHOR], 0)
+            self.assertEqual(got["claims"][0]["fragment"], APPROVED)
+
+
     def test_markdown_decoration_does_not_make_an_ambiguous_heading_a_qualifier(self):
         for following in ("- **Exceptions:** unrelated planning material.",
                           "2. " + OTHER_RULE,
@@ -215,11 +240,13 @@ class GitNarrowQualifier(test_partial_review.PartialReview):
     earliest = "2020-06-01"
 
     def synthetic_ingress(self, name, targets, selected, source=APPROVED + "\r\n\r\n" + CHINESE,
-                          reported="unknown"):
+                          reported="unknown", pre_receive=None):
         port = 12347
         ans = iter(["9", "fixture", str(port), "YES", ""])
         Console(self.w, self.scope, ask=lambda _: next(ans), say=lambda _: None).loop()
         self.w = Workspace(self.w.root)
+        if pre_receive is not None:
+            pre_receive(self.w)
         p = self.root / (name + ".md")
         p.write_bytes(source.encode("utf-8"))
         options = {"path": p, "external": name}
@@ -273,6 +300,29 @@ class GitNarrowQualifier(test_partial_review.PartialReview):
                                     "**" + LATER_EXCEPTION.replace(":", "**:", 1)))
         self.check_interleaved_conditions_block_task([ANCHOR], source)
 
+    def _same_paragraph_list(self, targets):
+        other = "1. " + OTHER_RULE
+        extra = "2. **" + LATER_EXCEPTION.replace(":", "**:", 1)
+        source = APPROVED + "\r\n\r\n" + other + "\r\n" + extra
+        self.check_interleaved_conditions_block_task(targets, source)
+        if targets == [ANCHOR]:
+            reader = Client(self.w, self.scope)
+            self.addCleanup(reader.close)
+            unaffected = self.state(reader, OTHER)
+            self.assertEqual((unaffected["status"], unaffected["value"]),
+                             ("ready", self.old[OTHER]))
+            self.assertEqual(reader.call({"action": "check", "day": self.day,
+                                          "pin": unaffected["pin"]})["status"], "ready")
+
+    def test_adjacent_list_with_no_field_binding_blocks_truncated_task(self):
+        self._same_paragraph_list([])
+
+    def test_adjacent_list_with_single_binding_blocks_truncated_task(self):
+        self._same_paragraph_list([ANCHOR])
+
+    def test_adjacent_list_with_multiple_bindings_blocks_truncated_task(self):
+        self._same_paragraph_list([ANCHOR, OTHER])
+
     def test_no_binding_selected_condition_keeps_original_pending_and_old_pin_unusable(self):
         rid, _, result, stages = self.synthetic_ingress("narrow-unbound", [], 1)
         fresh_w = Workspace(self.w.root)
@@ -298,7 +348,16 @@ class GitNarrowQualifier(test_partial_review.PartialReview):
                 "requirements": {ANCHOR: self.old[ANCHOR]}}}])
         before = self.w.broker.stores["private"].read()
         self.assertTrue(status(before, self.scope, task, self.day)["can_confirm"])
-        rid, _, result, stages = self.synthetic_ingress("interleaved", targets, 0, source)
+        prior_proof = {}
+        def observe_before_receive(workspace):
+            client = Client(workspace, self.scope)
+            self.addCleanup(client.close)
+            proof = self.state(client, ANCHOR)["pin"]
+            self.assertEqual(client.call({"action": "check", "day": self.day, "pin": proof})["status"],
+                             "ready")
+            prior_proof.update(client=client, pin=proof)
+        rid, _, result, stages = self.synthetic_ingress("interleaved", targets, 0, source,
+                                                        pre_receive=observe_before_receive)
         self.assertEqual((result, stages), ({"degraded": 1}, ["standing_decisions"]))
         self.w = Workspace(self.w.root)
         book = self.w.broker.stores["private"].read()
@@ -310,8 +369,8 @@ class GitNarrowQualifier(test_partial_review.PartialReview):
         self.assertEqual(live["status"], "pending")
         self.assertNotIn("value", live)
         self.assertNotIn("pin", live)
-        self.assertNotEqual(fresh.call({
-            "action": "check", "day": self.day, "pin": self.pins[ANCHOR]})["status"], "ready")
+        self.assertNotEqual(prior_proof["client"].call({
+            "action": "check", "day": self.day, "pin": prior_proof["pin"]})["status"], "ready")
         self.assertEqual(status(book, self.scope, task, self.day)["missing"], [ANCHOR])
         with self.assertRaisesRegex(Invalid, "acceptance criteria not met"):
             self.owner("submit", expected=self.owner("status")["version"], events=[
@@ -344,6 +403,9 @@ def load_tests(loader, _tests, _pattern):
         GitNarrowQualifier("test_single_binding_keeps_verbatim_full_candidate_in_git"),
         GitNarrowQualifier("test_chinese_minutes_keep_markdown_condition_and_hold_stated_date_in_git"),
         GitNarrowQualifier("test_decorated_interleaving_blocks_task_without_consuming_old_pin"),
+        GitNarrowQualifier("test_adjacent_list_with_no_field_binding_blocks_truncated_task"),
+        GitNarrowQualifier("test_adjacent_list_with_single_binding_blocks_truncated_task"),
+        GitNarrowQualifier("test_adjacent_list_with_multiple_bindings_blocks_truncated_task"),
         GitNarrowQualifier("test_no_binding_selected_condition_keeps_original_pending_and_old_pin_unusable"),
         GitNarrowQualifier("test_bound_interleaved_conditions_block_task"),
         GitNarrowQualifier("test_unbound_interleaved_conditions_block_task"),
