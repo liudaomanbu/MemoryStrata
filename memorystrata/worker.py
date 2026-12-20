@@ -284,7 +284,7 @@ _QUALIFIER_LIST_MARKER = re.compile(r"^"+_QUALIFIER_LIST_PREFIX)
 _QUALIFIER_LIST_SIBLING = re.compile(r"^"+_QUALIFIER_LIST_PREFIX, re.MULTILINE)
 _SOURCE_FENCE = re.compile(
     r"^(?P<quote>(?:[ \t]*>)*)(?P<indent>[ \t]*)"
-    r"(?P<item>(?:[-+*]|[0-9]{1,3}[.)])[ \t]+)?"
+    r"(?P<item>(?:(?:[-+*]|[0-9]{1,3}[.)])[ \t]+)*)"
     r"(?P<mark>\x60{3,}|~{3,})(?P<rest>[^\r\n]*)(?=\r?$)", re.MULTILINE)
 
 
