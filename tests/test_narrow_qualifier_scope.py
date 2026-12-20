@@ -156,6 +156,34 @@ class NarrowQualifierReview(unittest.TestCase):
         self.assertEqual(worker._passages(text), [text])
         self.assertEqual(worker._fenced_span_states([text], text), {})
 
+    def test_container_indentation_and_closed_foreign_example_boundaries(self):
+        for prefix, opening, body, real_close in (
+                ("","\x60\x60\x60text","    ","   \x60\x60\x60"),
+                ("> ","> \x60\x60\x60text",">     ",">    \x60\x60\x60"),
+                ("","1. \x60\x60\x60text","       ","      \x60\x60\x60")):
+            # A marker four spaces deeper than the container is code text.
+            fenced = (opening+"\r\n"+body+"\x60\x60\x60\r\n\r\n"+prefix+APPROVED
+                      +"\r\n\r\n"+prefix+"An example note.\r\n\r\n"+real_close)
+            self.assertEqual(assess(fenced, [ANCHOR], 1),
+                             ({"outcome": "degraded", "claims": []}, []))
+            # Closing at the maximum legal indent still leaves real prose available.
+            outside = opening+"\r\n"+prefix+"Example prose.\r\n"+real_close+"\r\n\r\n"+APPROVED
+            got, kept = assess(outside, [ANCHOR], 1)
+            self.assertEqual(kept,[0])
+            self.assertEqual(got["claims"][0]["fragment"], APPROVED)
+        other = "- " + OTHER_RULE + "\r\n\x60\x60\x60text\r\nExample for the other field.\r\n\x60\x60\x60"
+        for targets in ([ANCHOR], [], [ANCHOR, OTHER]):
+            source = "\r\n\r\n".join((APPROVED,other,LATER_EXCEPTION))
+            self.assertEqual(assess(source, targets, 0),
+                             ({"outcome": "degraded", "claims": []}, []))
+            control = "\r\n\r\n".join((APPROVED,other,"A separate planning note.",LATER_EXCEPTION))
+            got, kept = assess(control, targets, 0)
+            self.assertEqual(kept,[0])
+            self.assertEqual(got["claims"][0]["fragment"],APPROVED)
+            mixed = other + "\r\n" + LATER_EXCEPTION + "\r\n\x60\x60\x60text\r\nAnother example.\r\n\x60\x60\x60"
+            self.assertEqual(assess(APPROVED + "\r\n\r\n" + mixed, targets, 0),
+                             ({"outcome": "degraded", "claims": []}, []))
+
     def test_markdown_decoration_does_not_make_an_ambiguous_heading_a_qualifier(self):
         for following in ("- **Exceptions:** unrelated planning material.",
                           "2. " + OTHER_RULE,
@@ -450,6 +478,41 @@ class GitNarrowQualifier(test_partial_review.PartialReview):
     def test_spanning_example_before_real_multi_exception_blocks_task(self):
         self._blocked_example_range([ANCHOR,OTHER],inside=False)
 
+    def _overindented_false_closer(self, targets):
+        decision = APPROVED + " It takes effect on 2031-07-09."
+        original = ("\x60\x60\x60text\r\n    \x60\x60\x60\r\n\r\n" + decision
+                    + "\r\n\r\nAn example-only paragraph.\r\n\r\n\x60\x60\x60")
+        self.check_interleaved_conditions_block_task(targets,original,selected=1,reported="2031-07-09")
+
+    def test_false_overindented_closer_holds_unbound_receipt_in_git(self):
+        self._overindented_false_closer([])
+
+    def test_false_overindented_closer_holds_single_binding_in_git(self):
+        self._overindented_false_closer([ANCHOR])
+
+    def test_false_overindented_closer_holds_multi_binding_in_git(self):
+        self._overindented_false_closer([ANCHOR,OTHER])
+
+    def _foreign_example_before_real_exception(self, targets):
+        decision = APPROVED + " It takes effect on 2031-07-09."
+        foreign = "- " + OTHER_RULE + "\r\n\x60\x60\x60text\r\nExample of the other field.\r\n\x60\x60\x60"
+        original = "\r\n\r\n".join((decision,foreign,LATER_EXCEPTION))
+        self.check_interleaved_conditions_block_task(targets,original,reported="2031-07-09")
+
+    def test_foreign_example_does_not_hide_real_unbound_exception(self):
+        self._foreign_example_before_real_exception([])
+
+    def test_foreign_example_does_not_hide_real_single_exception(self):
+        self._foreign_example_before_real_exception([ANCHOR])
+        reader = Client(self.w,self.scope)
+        self.addCleanup(reader.close)
+        fact = self.state(reader,OTHER)
+        self.assertEqual((fact["status"],fact["value"]),("ready",self.old[OTHER]))
+        self.assertEqual(reader.call({"action":"check","day":self.day,"pin":fact["pin"]})["status"],"ready")
+
+    def test_foreign_example_does_not_hide_real_multi_exception(self):
+        self._foreign_example_before_real_exception([ANCHOR,OTHER])
+
     def test_no_binding_selected_condition_keeps_original_pending_and_old_pin_unusable(self):
         rid, _, result, stages = self.synthetic_ingress("narrow-unbound", [], 1)
         fresh_w = Workspace(self.w.root)
@@ -544,6 +607,12 @@ def load_tests(loader, _tests, _pattern):
         GitNarrowQualifier("test_spanning_example_before_real_unbound_exception_blocks_task"),
         GitNarrowQualifier("test_spanning_example_before_real_single_exception_blocks_task"),
         GitNarrowQualifier("test_spanning_example_before_real_multi_exception_blocks_task"),
+        GitNarrowQualifier("test_false_overindented_closer_holds_unbound_receipt_in_git"),
+        GitNarrowQualifier("test_false_overindented_closer_holds_single_binding_in_git"),
+        GitNarrowQualifier("test_false_overindented_closer_holds_multi_binding_in_git"),
+        GitNarrowQualifier("test_foreign_example_does_not_hide_real_unbound_exception"),
+        GitNarrowQualifier("test_foreign_example_does_not_hide_real_single_exception"),
+        GitNarrowQualifier("test_foreign_example_does_not_hide_real_multi_exception"),
         GitNarrowQualifier("test_no_binding_selected_condition_keeps_original_pending_and_old_pin_unusable"),
         GitNarrowQualifier("test_bound_interleaved_conditions_block_task"),
         GitNarrowQualifier("test_unbound_interleaved_conditions_block_task"),
