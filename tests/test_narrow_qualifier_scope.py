@@ -112,6 +112,50 @@ class NarrowQualifierReview(unittest.TestCase):
                     self.assertEqual(assess(APPROVED + "\r\n\r\n" + following, targets, 0),
                                      ({"outcome": "degraded", "claims": []}, []))
 
+    def test_quoted_fences_are_held_but_prose_quotes_and_lists_remain_eligible(self):
+        for quote, marker in (("> ", "\x60\x60\x60"), ("> > ", "~~~~")):
+            example = "\r\n".join((quote+marker+"text", quote+"The effective date is contingent.",
+                                     quote+marker))
+            original = "\r\n\r\n".join((APPROVED, "- "+ENGLISH+"\r\n"+example))
+            for targets in ([ANCHOR], [], [ANCHOR, OTHER]):
+                self.assertEqual(assess(original, targets, 0),
+                                 ({"outcome": "degraded", "claims": []}, []))
+            # An already separated foreign qualifier still does not get attached.
+            foreign = "\r\n\r\n".join((APPROVED, "- "+OTHER_RULE+"\r\n"+example))
+            self.assertEqual(assess(foreign, [ANCHOR], 0)[0]["claims"][0]["fragment"], APPROVED)
+        for text in ("> A supporting note uses \x60\x60\x60 inside prose.",
+                     "- A clerk records the reviewed sample.",
+                     "> \x60\x60\x60 inline marker \x60\x60\x60 is not a fence opener."):
+            original = "\r\n\r\n".join((APPROVED, "- "+ENGLISH+"\r\n"+text))
+            self.assertEqual(assess(original, [ANCHOR], 0)[0]["claims"][0]["fragment"], original)
+
+    def test_spanning_fences_do_not_renumber_passages_or_cross_independent_text(self):
+        example = APPROVED + " It takes effect on 2031-07-09."
+        for decorated in (("\x60\x60\x60text",example,"\x60\x60\x60"),
+                          ("> ~~~~text","> "+example,"> ~~~~"),
+                          ("1. \x60\x60\x60text","   "+example,"   \x60\x60\x60")):
+            block = "\r\n\r\n".join(decorated)
+            self.assertEqual(len(worker._passages(block)), 3)
+            for targets in ([ANCHOR], [], [ANCHOR, OTHER]):
+                self.assertEqual(assess(block, targets, 1),
+                                 ({"outcome": "degraded", "claims": []}, []))
+                near = "\r\n\r\n".join((APPROVED, block, "- " + LATER_EXCEPTION))
+                self.assertEqual(assess(near, targets, 0),
+                                 ({"outcome": "degraded", "claims": []}, []))
+                note = "An independent note on the archive."
+                far = "\r\n\r\n".join((APPROVED, block, note, "- "+LATER_EXCEPTION))
+                got, kept = assess(far, targets, 0)
+                self.assertEqual(kept,[0])
+                self.assertEqual(got["claims"][0]["fragment"], APPROVED)
+                separate_field = "\r\n\r\n".join((APPROVED, block, "- " + OTHER_RULE))
+                self.assertEqual(assess(separate_field, targets, 0)[0]["claims"][0]["fragment"],
+                                 APPROVED)
+
+    def test_long_ordinary_quote_prefix_is_not_a_fence(self):
+        text = ("> " * 400) + "Independent text."
+        self.assertEqual(worker._passages(text), [text])
+        self.assertEqual(worker._fenced_span_states([text], text), {})
+
     def test_markdown_decoration_does_not_make_an_ambiguous_heading_a_qualifier(self):
         for following in ("- **Exceptions:** unrelated planning material.",
                           "2. " + OTHER_RULE,
@@ -366,6 +410,46 @@ class GitNarrowQualifier(test_partial_review.PartialReview):
         self.assertEqual((row["fragment"], row["value"], row["when"]), (expected, expected, effective))
         self.assertEqual(book.raw[rid]["text"], source)
 
+    def test_quoted_fenced_illustration_keeps_the_rule_pending_in_git(self):
+        selected = APPROVED + " It takes effect on 2031-07-09."
+        quoted = ("> \x60\x60\x60text\r\n> The effective date is contingent on approval."
+                  "\r\n> \x60\x60\x60")
+        original = selected + "\r\n\r\n- " + ENGLISH + "\r\n" + quoted
+        self.check_interleaved_conditions_block_task([ANCHOR], original)
+
+    def _blocked_example_range(self, targets, *, inside):
+        decision = APPROVED + " It takes effect on 2031-07-09."
+        example = "\r\n\r\n".join(("\x60\x60\x60text",decision,"\x60\x60\x60"))
+        if inside:
+            self.check_interleaved_conditions_block_task(
+                targets,example,selected=1,reported="2031-07-09")
+        else:
+            self.check_interleaved_conditions_block_task(
+                targets,"\r\n\r\n".join((decision,example,"- " + LATER_EXCEPTION)),reported="2031-07-09")
+
+    def test_spanning_example_selected_unbound_never_creates_a_candidate(self):
+        self._blocked_example_range([],inside=True)
+
+    def test_spanning_example_selected_single_never_creates_a_candidate(self):
+        self._blocked_example_range([ANCHOR],inside=True)
+
+    def test_spanning_example_selected_multi_never_creates_a_candidate(self):
+        self._blocked_example_range([ANCHOR,OTHER],inside=True)
+
+    def test_spanning_example_before_real_unbound_exception_blocks_task(self):
+        self._blocked_example_range([],inside=False)
+
+    def test_spanning_example_before_real_single_exception_blocks_task(self):
+        self._blocked_example_range([ANCHOR],inside=False)
+        reader = Client(self.w,self.scope)
+        self.addCleanup(reader.close)
+        fact = self.state(reader,OTHER)
+        self.assertEqual((fact["status"],fact["value"]),("ready",self.old[OTHER]))
+        self.assertEqual(reader.call({"action":"check","day":self.day,"pin":fact["pin"]})["status"],"ready")
+
+    def test_spanning_example_before_real_multi_exception_blocks_task(self):
+        self._blocked_example_range([ANCHOR,OTHER],inside=False)
+
     def test_no_binding_selected_condition_keeps_original_pending_and_old_pin_unusable(self):
         rid, _, result, stages = self.synthetic_ingress("narrow-unbound", [], 1)
         fresh_w = Workspace(self.w.root)
@@ -382,7 +466,7 @@ class GitNarrowQualifier(test_partial_review.PartialReview):
         result = fresh.call({"action": "check", "day": self.day, "pin": self.pins[ANCHOR]})
         self.assertNotEqual(result["status"], "ready")
 
-    def check_interleaved_conditions_block_task(self, targets, source=INTERLEAVED):
+    def check_interleaved_conditions_block_task(self, targets, source=INTERLEAVED, *, selected=0, reported="unknown"):
         task = "register-check"
         self.owner("submit", expected=self.owner("status")["version"], events=[
             {"id": "begin-register", "op": "task", "data": {
@@ -399,8 +483,8 @@ class GitNarrowQualifier(test_partial_review.PartialReview):
             self.assertEqual(client.call({"action": "check", "day": self.day, "pin": proof})["status"],
                              "ready")
             prior_proof.update(client=client, pin=proof)
-        rid, _, result, stages = self.synthetic_ingress("interleaved", targets, 0, source,
-                                                        pre_receive=observe_before_receive)
+        rid, _, result, stages = self.synthetic_ingress("interleaved", targets, selected, source,
+                                                        reported=reported, pre_receive=observe_before_receive)
         self.assertEqual((result, stages), ({"degraded": 1}, ["standing_decisions"]))
         self.w = Workspace(self.w.root)
         book = self.w.broker.stores["private"].read()
@@ -453,6 +537,13 @@ def load_tests(loader, _tests, _pattern):
         GitNarrowQualifier("test_decorated_alpha_foreign_scope_with_single_binding_is_not_attached"),
         GitNarrowQualifier("test_decorated_alpha_foreign_scope_with_multi_binding_is_not_attached"),
         GitNarrowQualifier("test_fenced_illustration_does_not_enter_source_or_veto_real_date"),
+        GitNarrowQualifier("test_quoted_fenced_illustration_keeps_the_rule_pending_in_git"),
+        GitNarrowQualifier("test_spanning_example_selected_unbound_never_creates_a_candidate"),
+        GitNarrowQualifier("test_spanning_example_selected_single_never_creates_a_candidate"),
+        GitNarrowQualifier("test_spanning_example_selected_multi_never_creates_a_candidate"),
+        GitNarrowQualifier("test_spanning_example_before_real_unbound_exception_blocks_task"),
+        GitNarrowQualifier("test_spanning_example_before_real_single_exception_blocks_task"),
+        GitNarrowQualifier("test_spanning_example_before_real_multi_exception_blocks_task"),
         GitNarrowQualifier("test_no_binding_selected_condition_keeps_original_pending_and_old_pin_unusable"),
         GitNarrowQualifier("test_bound_interleaved_conditions_block_task"),
         GitNarrowQualifier("test_unbound_interleaved_conditions_block_task"),
