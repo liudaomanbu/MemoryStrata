@@ -41,9 +41,15 @@ def main(commit, tree):
         (ambient / "fixture.txt").write_bytes(b"Fictional unrelated worktree.")
         invoke(["git", "-C", str(ambient), "add", "fixture.txt"])
         untouched = snapshot(ambient)
+        template = lab / "ambient-template"
+        template.mkdir()
+        marker = "memorystrata-template-check.txt"
+        (template / marker).write_bytes(b"Fictional plain-text Git template marker.")
+        untouched_template = snapshot(template)
         environment = {**os.environ, "GIT_DIR": str(ambient / ".git"),
                        "GIT_WORK_TREE": str(ambient),
-                       "GIT_INDEX_FILE": str(ambient / ".git" / "index")}
+                       "GIT_INDEX_FILE": str(ambient / ".git" / "index"),
+                       "GIT_TEMPLATE_DIR": str(template)}
         command = ["pwsh", "-NoProfile", "-NonInteractive", "-File",
                    str(INSTALLER), "-Commit", commit]
         bad = lab / "bad-pin"
@@ -54,6 +60,7 @@ def main(commit, tree):
                         for suffix in ("program", "ledger")),
                 "Wrong pin produced an installed program or ledger")
         require(snapshot(ambient) == untouched, "Wrong pin changed unrelated Git worktree")
+        require(snapshot(template) == untouched_template, "Wrong pin changed the ambient template")
 
         stage = lab / "fresh"
         stdout, _ = invoke([*command, "-Tree", tree, "-WorkDir", str(stage) + chr(92)],
@@ -68,6 +75,11 @@ def main(commit, tree):
                 and receipt["outbound_enabled"] is False,
                 "Unexpected installer receipt, paths or default state")
         require(snapshot(ambient) == untouched, "Installer changed unrelated Git worktree")
+        require(snapshot(template) == untouched_template, "Installer changed the ambient template")
+        checkout_git, ledger_git = stage / "checkout" / ".git", ledger / "private" / "private.git"
+        require(checkout_git.is_dir() and ledger_git.is_dir(), "Expected two new Git repositories")
+        require(not (checkout_git / marker).exists(), "Source checkout inherited caller Git template")
+        require(not (ledger_git / marker).exists(), "Private ledger inherited caller Git template")
         target = ["--program", str(program), "--home", str(ledger)]
         stdout, _ = invoke([*PYTHON, str(setup), "status", *target])
         require(json.loads(stdout) == {"local_active": False, "outbound_enabled": False},
@@ -80,6 +92,7 @@ def main(commit, tree):
         require(not program.exists() and snapshot(ledger) == before,
                 "Uninstall did not preserve the full ledger and binding")
         require(snapshot(ambient) == untouched, "Lifecycle changed unrelated Git worktree")
+        require(snapshot(template) == untouched_template, "Lifecycle changed the ambient template")
     print("Pinned GitHub PowerShell installer: bad tree refused, paused install and safe uninstall passed")
 
 

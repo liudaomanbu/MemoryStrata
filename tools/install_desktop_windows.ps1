@@ -95,6 +95,7 @@ function Invoke-WithCleanGitEnvironment([scriptblock]$Run) {
     $clear=@('GIT_DIR','GIT_WORK_TREE','GIT_COMMON_DIR','GIT_INDEX_FILE',
         'GIT_OBJECT_DIRECTORY','GIT_ALTERNATE_OBJECT_DIRECTORIES','GIT_QUARANTINE_PATH',
         'GIT_NAMESPACE','GIT_SHALLOW_FILE','GIT_GRAFT_FILE','GIT_REPLACE_REF_BASE',
+        'GIT_TEMPLATE_DIR',
         'GIT_CONFIG','GIT_CONFIG_SYSTEM','GIT_CONFIG_COUNT','GIT_CONFIG_PARAMETERS')
     $clear+=@(Get-ChildItem Env: | Where-Object Name -match '^GIT_CONFIG_(KEY|VALUE)_\d+$' | ForEach-Object Name)
     foreach($name in ($clear+@('GIT_CONFIG_NOSYSTEM','GIT_CONFIG_GLOBAL','GIT_TERMINAL_PROMPT'))){
