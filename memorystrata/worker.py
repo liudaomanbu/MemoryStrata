@@ -279,10 +279,15 @@ _BARE_FIELD_LABEL = re.compile(
 )
 
 
-_QUALIFIER_LIST_MARKER = re.compile(r"^(?:[-+*]|[0-9]{1,3}[.)])[ \t]+")
+_QUALIFIER_LIST_PREFIX = r"[ \t]*(?:[-+*]|[0-9]{1,3}[.)])[ \t]+"
+_QUALIFIER_LIST_MARKER = re.compile(r"^"+_QUALIFIER_LIST_PREFIX)
+_QUALIFIER_LIST_SIBLING = re.compile(r"^"+_QUALIFIER_LIST_PREFIX, re.MULTILINE)
+_QUALIFIER_FENCE = re.compile(r"^[ \t]*(?:\x60{3,}|~{3,})", re.MULTILINE)
+_BOLD_LABEL_CHARS = r"[^:\r\n\uff1a]{1,180}?"
 _QUALIFIER_BOLD_LABEL = re.compile(
-    r"^(?P<mark>\*\*|__)(?P<label>[^:\r\n\uff1a]{1,180}?)"
-    r"(?:(?P<inner>[:\uff1a])(?P=mark)|(?P=mark)(?P<outer>[ \t]*[:\uff1a]))")
+    r"^(?P<mark>\*\*|__)(?P<label>"+_BOLD_LABEL_CHARS
+    +r"(?:"+_FIELD_WRAP+_BOLD_LABEL_CHARS+r")?)"
+    r"(?:(?P<inner>[:\uff1a])(?P=mark)|(?P=mark)(?P<outer>"+_FIELD_GAP+r"[:\uff1a]))")
 
 
 def _qualifier_label_text(passage):
@@ -328,22 +333,40 @@ def _conflicting_field(passage, anchor, targets):
                for m in re.finditer(_field_token(k), passage, re.IGNORECASE | re.ASCII))
 
 
+def _qualifier_list_items(span):
+    # Only the scope check walks explicit consecutive Markdown list items.
+    # Source passages, model indices, and candidate quotes are unchanged.
+    fence = _QUALIFIER_FENCE.search(span)
+    if fence:
+        span = span[:fence.start()]
+    cuts = [0, *(m.start() for m in _QUALIFIER_LIST_SIBLING.finditer(span) if m.start()), len(span)]
+    return [span[left:right].strip() for left, right in zip(cuts, cuts[1:])], fence is not None
+
+
 def _qualifier_tail_needs_review(spans, start, anchor, *, after_other_field=True):
-    # Inspect only this continuous qualifier block. Do not extend the quote
-    # across another field or guess what a generic reference qualifies.
-    # Without a crossing, look for an explicit same-field qualifier even if
-    # the opening generic reference alone would not be attached.
-    for span in spans[start:]:
-        named = _named_qualifier(span)
-        if not named:
-            if not _same_rule_reference(span):
-                break
-            if after_other_field:
+    # Start at the passage whose initial qualifier was already resolved.
+    # The rest of that paragraph can still have separate list qualifiers.
+    for i, span in enumerate(spans[start:]):
+        items, has_fence = _qualifier_list_items(span)
+        if i == 0:
+            items = items[1:]
+        for j, item in enumerate(items):
+            named = _named_qualifier(item)
+            if not named:
+                if not _same_rule_reference(item):
+                    if i == 0 or j:
+                        # Another bullet in this same paragraph may just be
+                        # a list body. Keep looking for explicitly named limits.
+                        continue
+                    return False  # a new independent passage ends the block
+                if after_other_field:
+                    return True
+                continue
+            field = named.group("english") or named.group("chinese")
+            if field.casefold() == anchor.casefold():
                 return True
-            continue
-        field = named.group("english") or named.group("chinese")
-        if field.casefold() == anchor.casefold():
-            return True
+        if has_fence:
+            return False
     return False
 
 
@@ -363,7 +386,7 @@ def _bound_field_qualification(spans, original, pos, anchor, targets):
                          or re.search(
                                  r"\b(?:this same|that same|the same)\b|同一", weak.group(), re.IGNORECASE)
                          or _qualifier_tail_needs_review(
-                                 spans, end+2, anchor, after_other_field=False)):
+                                 spans, end+1, anchor, after_other_field=False)):
                 return None  # same-field continuation cannot be assigned without guessing
             # Keep the pre-existing multi-target behavior for weak references
             # not followed by an explicitly named condition for this field.
@@ -372,7 +395,7 @@ def _bound_field_qualification(spans, original, pos, anchor, targets):
         if other not in targets:
             return None  # a selected scope cannot resolve an unbound qualification
         if other != anchor:
-            if _qualifier_tail_needs_review(spans, end+2, anchor):
+            if _qualifier_tail_needs_review(spans, end+1, anchor):
                 return None  # the candidate's remaining conditions cannot be assigned safely
             break  # explicitly belongs to a different field, so not attached here
         if not anchor_token.search(first) or _conflicting_field(following, anchor, targets):
@@ -407,7 +430,7 @@ def _same_decision_passage(spans, original, pos, anchor, targets):
             if not name(bound):
                 return None  # not an exact canonical field spelling
             if bound != anchor:
-                if _qualifier_tail_needs_review(spans, end+2, anchor):
+                if _qualifier_tail_needs_review(spans, end+1, anchor):
                     return None  # interleaved scopes cannot be quoted as a complete decision
                 break
             if (not re.search(_field_token(anchor), first)
@@ -418,7 +441,7 @@ def _same_decision_passage(spans, original, pos, anchor, targets):
                 # Keep the legacy handling of a weak reference alone, but it
                 # cannot hide a later explicit condition in the same block.
                 if end != pos or _qualifier_tail_needs_review(
-                        spans, end+2, anchor, after_other_field=False):
+                        spans, end+1, anchor, after_other_field=False):
                     return None
                 return first
         else:
