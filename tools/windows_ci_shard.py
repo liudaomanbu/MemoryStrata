@@ -88,11 +88,16 @@ def main():
     parser.add_argument("--list", action="store_true", help="print test IDs instead of running")
     args = parser.parse_args()
     suite = partition(unittest.defaultTestLoader.discover("tests"))[args.shard - 1]
+    if suite.countTestCases() == 0:
+        parser.exit(1, f"Windows shard {args.shard} contains no tests\n")
     if args.list:
         for case in cases(suite):
             print(case.id())
         return 0
-    return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    if result.testsRun == 0:
+        parser.exit(1, f"Windows shard {args.shard} did not execute any tests\n")
+    return 0 if result.wasSuccessful() else 1
 
 
 if __name__ == "__main__":
