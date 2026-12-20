@@ -517,6 +517,49 @@ class GitNarrowQualifier(test_partial_review.PartialReview):
         self.assertEqual(worker._fenced_span_states(["- - Ordinary nested list."],
                                                   "- - Ordinary nested list."), {})
 
+    def _nested_list_exception(self, targets):
+        source = APPROVED + "\r\n\r\n- - " + LATER_EXCEPTION
+        rid, _, result, stages = self.synthetic_ingress("nested-exception", targets, 0, source)
+        self.assertEqual(stages, ["standing_decisions", "confirm_standing"])
+        book = Workspace(self.w.root).broker.stores["private"].read()
+        formal = [c for c in book.claims.values() if c["receipt"] == rid]
+        if targets == [ANCHOR, OTHER]:
+            self.assertEqual(result, {"partial": 1})
+            self.assertEqual(formal, [])
+            draft = self.owner("partial-review", receipt=rid, anchor=ANCHOR)
+            row, = draft["candidates"]
+            self.assertCountEqual(draft["remaining"], [ANCHOR, OTHER])
+        else:
+            self.assertEqual(result, {"ok": 1})
+            row, = formal
+        self.assertEqual((row["fragment"], row["value"], row["when"]), (source, source, "unknown"))
+        live_client = Client(Workspace(self.w.root), self.scope)
+        self.addCleanup(live_client.close)
+        live = self.state(live_client, ANCHOR)
+        self.assertEqual(live["status"], "pending")
+        self.assertNotIn("pin", live)
+        self.assertNotIn("value", live)
+        if targets == [ANCHOR]:
+            unrelated = self.state(live_client, OTHER)
+            self.assertEqual((unrelated["status"], unrelated["value"]),
+                             ("ready", self.old[OTHER]))
+
+    def test_nested_exception_is_verbatim_for_unbound_git_intake(self):
+        self._nested_list_exception([])
+
+    def test_nested_exception_is_verbatim_for_single_bound_git_intake(self):
+        self._nested_list_exception([ANCHOR])
+
+    def test_nested_exception_is_verbatim_for_multi_bound_git_intake(self):
+        self._nested_list_exception([ANCHOR, OTHER])
+
+    def test_unrelated_nested_exception_and_normal_nested_prose_are_not_attached(self):
+        for paragraph in ("- - Exception for field room.rollout: pause during an audit.",
+                          "- - A new paragraph reporting a public meeting."):
+            with self.subTest(paragraph=paragraph):
+                whole = APPROVED + "\r\n\r\n" + paragraph
+                self.assertEqual(assess(whole, [ANCHOR], 0)[0]["claims"][0]["fragment"], APPROVED)
+
     def _foreign_example_before_real_exception(self, targets):
         decision = APPROVED + " It takes effect on 2031-07-09."
         foreign = "- " + OTHER_RULE + "\r\n\x60\x60\x60text\r\nExample of the other field.\r\n\x60\x60\x60"
@@ -638,6 +681,10 @@ def load_tests(loader, _tests, _pattern):
         GitNarrowQualifier("test_nested_list_fence_holds_single_binding_in_git"),
         GitNarrowQualifier("test_nested_list_fence_holds_multi_binding_in_git"),
         GitNarrowQualifier("test_closed_nested_list_fence_does_not_block_independent_prose"),
+        GitNarrowQualifier("test_nested_exception_is_verbatim_for_unbound_git_intake"),
+        GitNarrowQualifier("test_nested_exception_is_verbatim_for_single_bound_git_intake"),
+        GitNarrowQualifier("test_nested_exception_is_verbatim_for_multi_bound_git_intake"),
+        GitNarrowQualifier("test_unrelated_nested_exception_and_normal_nested_prose_are_not_attached"),
         GitNarrowQualifier("test_foreign_example_does_not_hide_real_unbound_exception"),
         GitNarrowQualifier("test_foreign_example_does_not_hide_real_single_exception"),
         GitNarrowQualifier("test_foreign_example_does_not_hide_real_multi_exception"),
