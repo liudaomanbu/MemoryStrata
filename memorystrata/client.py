@@ -150,7 +150,8 @@ class Client:
             items = []
             for rid, gap in book.queue.items():
                 raw = book.raw[rid]
-                if book.events[rid]["scope"] != scope or raw.get("authority"):
+                if (book.events[rid]["scope"] != scope or raw.get("authority")
+                        or book.owner_only_source(rid)):
                     continue
                 if not s.profile.raw_access and raw["origin"] != s.profile.actor:
                     continue

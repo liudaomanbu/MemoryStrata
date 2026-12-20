@@ -8,7 +8,7 @@ from datetime import date, datetime, timedelta
 import re
 
 from .wire import (
-    FORMAT, LEVELS, Invalid, Reuse, Stale, canonical, decode, digest, encode,
+    FORMAT, OWNER_REVIEW_FORMAT, LEVELS, Invalid, Reuse, Stale, canonical, decode, digest, encode,
     receipt, require, sha,
 )
 
@@ -347,8 +347,10 @@ def empty(level):
     return {"format": FORMAT, "level": level}
 
 
-def replay(s, *, version=None, known_at=None):
-    require(s["format"] == FORMAT, "unsupported protocol")
+def replay(s, *, version=None, known_at=None, _transport=False):
+    require(s["format"] == FORMAT
+            or (_transport and s["format"] == OWNER_REVIEW_FORMAT and s["level"] == "private"),
+            "unsupported protocol; owner-review history requires the project reader")
     require(version is None or known_at is None, "choose one publication cutoff")
     history = s.get("history", [])
     require(version is None or 0 <= version <= len(history), "version outside of snapshot")
@@ -365,7 +367,7 @@ def replay(s, *, version=None, known_at=None):
 def _checked_package(s):
     """Stamp one canonical snapshot after independently replaying every portable receipt."""
     s = canonical(s, "snapshot")
-    replay(s)
+    replay(s, _transport=True)
     # Preserve the exact bytes that were hashed. Rewalking the full snapshot
     # to place it in this fixed two-field envelope added no second validation.
     raw = encode(s)
@@ -380,5 +382,5 @@ def package(s):
 def unpackage(data):
     env = canonical(decode(data), "envelope")
     require(digest(env["snapshot"]) == env["sha256"], "snapshot digest mismatch")
-    replay(env["snapshot"])
+    replay(env["snapshot"], _transport=True)
     return env["snapshot"]

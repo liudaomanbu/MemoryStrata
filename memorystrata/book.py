@@ -165,7 +165,8 @@ class Book:
         self.events[uid] = event
         handlers = {"capture": self._capture, "assess": self._assess, "withdraw": self._withdraw,
                     "review": self._review, "audit": self._audit, "parameters": self._parameters,
-                    "signal": self._signal, "task": self._task, "spotcheck": self._spotcheck}
+                    "signal": self._signal, "task": self._task, "spotcheck": self._spotcheck,
+                    "owner-intake-review": self._owner_intake_review}
         op = event["op"]
         require(name(op) and op in handlers, "unsupported project event")
         touched = (self._task(uid, scope, arg, publish=publish) if op == "task"
@@ -195,7 +196,7 @@ class Book:
 
     def _capture(self, uid, scope, raw):
         exact(raw, "origin edition text targets",
-              "issued authority independent trace source reader context attachment media timezone report")
+              "issued authority independent trace source reader context attachment media timezone report owner_review owner_source")
         require(name(raw["origin"]) and name(raw["edition"]) and text(raw["text"])
                 and names(raw["targets"]), "receipt metadata")
         for k in ("authority", "independent"):
@@ -219,19 +220,64 @@ class Book:
             exact(raw["attachment"], "sha256 bytes")
             require(type(raw["attachment"]["bytes"]) is str, "attachment encoding")
             attachment(raw["attachment"])
+        reserved = "owner_review" in raw
+        if "owner_source" in raw:
+            origin = raw["owner_source"]
+            require(name(origin) and origin in self.raw and self.events[origin]["scope"] == scope
+                    and self.owner_only_source(origin) and raw["origin"] == "owner-date-review"
+                    and raw["targets"] == self.raw[origin]["targets"] and not reserved,
+                    "owner-only derived source needs verified local lineage")
+        if reserved:
+            draft = raw["owner_review"]
+            exact(draft, "value rationale")
+            require(raw["origin"] == "owner-reserved" and len(raw["targets"]) == 1
+                    and not set(raw) & {"authority", "independent", "issued", "reader", "source",
+                                        "attachment", "media", "report", "context"}
+                    and text(draft["value"]) and len(draft["value"]) <= 1024
+                    and text(draft["rationale"]) and len(draft["rationale"]) <= 1024,
+                    "owner-reserved intake requires one explicit field and an immutable draft")
         self.raw[uid] = raw
-        self.queue[uid] = {"status": "received", "seq": len(self.raw)}
+        self.queue[uid] = {"status": "owner_review_pending" if reserved else "received",
+                           "seq": len(self.raw)}
         for anchor in raw["targets"] or [None]:
             self._pending_counts[scope, anchor] += 1
         return set()
 
-    def _assess(self, uid, scope, data):
+    def owner_only_source(self, receipt):
+        raw = self.raw.get(receipt, {})
+        return "owner_review" in raw or "owner_source" in raw
+
+    def _owner_intake_review(self, uid, scope, data):
+        exact(data, "receipt choice basis reason")
+        rid = data["receipt"]
+        require(name(rid) and rid in self.queue and self.events[rid]["scope"] == scope
+                and self.queue[rid]["status"] == "owner_review_pending",
+                "no pending owner-reserved receipt")
+        raw = self.raw[rid]
+        require("owner_review" in raw and text(data["reason"]) and len(data["reason"]) <= 1024
+                and data["reason"].strip() != raw["owner_review"]["rationale"].strip(),
+                "separate owner review rationale required")
+        require(data["basis"] == sha256(encode(raw)).hexdigest(), "reserved review basis changed")
+        choice = data["choice"]
+        require(choice in ("nominate", "dismiss"), "explicit reserved review decision required")
+        claims = []
+        if choice == "nominate":
+            cid = "owner-draft-" + sha256(encode([scope, rid])).hexdigest()[:42]
+            claims.append({"id": cid, "anchor": raw["targets"][0], "when": "unknown",
+                           "fragment": raw["text"], "grade": "reported",
+                           "value": raw["owner_review"]["value"]})
+        return self._assess(uid, scope, {"receipt": rid, "outcome": "ok", "claims": claims},
+                            owner_review=True)
+
+    def _assess(self, uid, scope, data, *, owner_review=False):
         exact(data, "receipt outcome claims", "reason retry")
         rid, outcome, claims = data["receipt"], data["outcome"], data["claims"]
         require(name(rid) and rid in self.queue and self.events[rid]["scope"] == scope,
                 "missing or settled receipt")
         require(type(claims) is list and outcome in ("ok", "partial", "degraded", "rejected"), "assessment outcome")
         queued = self.queue[rid]
+        require(("owner_review" in self.raw[rid]) == owner_review,
+                "owner-reserved intake cannot be processed by ordinary assessment")
         self.scanned = max(self.scanned, queued["seq"])
         if outcome == "partial":
             return self._stage_partial(rid, claims, data)

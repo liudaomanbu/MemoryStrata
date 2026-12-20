@@ -8,7 +8,7 @@ import os
 import sqlite3
 
 from .ledger import Ledger, empty, replay, unpackage
-from .wire import FORMAT, canonical, decode, digest, encode, require
+from .wire import FORMAT, OWNER_REVIEW_FORMAT, canonical, decode, digest, encode, require
 
 META_SQL = """CREATE TABLE metadata(
     only_row INTEGER PRIMARY KEY CHECK(only_row = 1),
@@ -50,7 +50,7 @@ def _read_verified(conn):
     meta = conn.execute("SELECT format,level,published,sha256 FROM metadata WHERE only_row=1").fetchone()
     require(meta is not None, "database is not a published snapshot")
     fmt, level, published, checksum = meta
-    require(fmt == FORMAT, "unsupported protocol")
+    require(fmt == FORMAT or (fmt == OWNER_REVIEW_FORMAT and level == "private"), "unsupported protocol")
     s = {"format": fmt, "level": level}
     p = Ledger(level)
     manifest = hashlib.sha256(b'{"format":' + encode(fmt) + b',"level":' + encode(level))
@@ -88,7 +88,7 @@ def _read(conn):
 
 def initialize(path, level="private", *, snapshot=None):
     s = empty(level) if snapshot is None else canonical(snapshot, "snapshot")
-    project = replay(s)
+    project = replay(s, _transport=True)
     checksum = digest(s)
     # Won't overwrite a file, symlink or another valid destination.
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -104,13 +104,16 @@ def initialize(path, level="private", *, snapshot=None):
 
 def load(path):
     with connection(path) as conn:
-        return _read(conn)
+        snapshot, view = _read(conn)
+        require(snapshot["format"] == FORMAT, "owner-review history is transport-only in SQLite")
+        return snapshot, view
 
 
 def commit(path, request):
     m = canonical(request, "mutation")
     with connection(path, write=True) as conn:
         snapshot, view = _read(conn)
+        require(snapshot["format"] == FORMAT, "owner-review history is transport-only in SQLite")
         prior = view.matches(m)
         if prior is not None:
             return prior

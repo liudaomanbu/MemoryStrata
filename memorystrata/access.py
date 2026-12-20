@@ -361,7 +361,8 @@ class Broker:
             try:
                 books, stamp = self._snapshot()
                 b = books[level]
-                if receipt not in b.raw or b.events[receipt]["scope"] != scope:
+                if (receipt not in b.raw or b.events[receipt]["scope"] != scope
+                        or b.owner_only_source(receipt)):
                     return DENIED.copy()
                 data = b.raw[receipt]["text"]
                 require(rank(screen(data)) <= rank(level), "unsafe source")
@@ -452,7 +453,7 @@ class Broker:
                 "cannot replay between partitions")
         if op == "assess":
             raw = b.raw.get(data.get("receipt"))
-            require(raw and not raw.get("authority") and
+            require(raw and not raw.get("authority") and not b.owner_only_source(data["receipt"]) and
                     (session.profile.raw_access or session.profile.actor == raw["origin"]),
                     "checked or unrelated input needs owner assessment")
             if data.get("outcome") == "partial":

@@ -11,7 +11,7 @@ import tarfile
 from tempfile import TemporaryDirectory
 
 from .ledger import _checked_package, attachment, empty, package, unpackage
-from .wire import Invalid, canonical, decode, encode, require, sha
+from .wire import FORMAT, OWNER_REVIEW_FORMAT, Invalid, canonical, decode, encode, require, sha
 
 REF = "refs/heads/published"
 MAX_TREE_BYTES = 64 * 1024 * 1024
@@ -183,7 +183,9 @@ def _parse(files):
         require(key not in records, "duplicate Markdown identity")
         records[key] = r
     s = empty(h["level"])
-    require(s["format"] == h["format"], "unsupported Git format")
+    require(h["format"] == FORMAT
+            or (h["format"] == OWNER_REVIEW_FORMAT and h["level"] == "private"), "unsupported Git format")
+    s["format"] = h["format"]
     blobs = set()
     for i in range(1, count + 1):
         entry = decode(_take(files, f"manifest/{i:06}.json"))

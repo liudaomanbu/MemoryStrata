@@ -15,7 +15,7 @@ from . import authority, git_bridge
 from .book import Book, POLICY, exact, name
 from .ledger import Ledger, attachment, empty, instant, package
 from .security import protected, rank, screen
-from .wire import Invalid, Reuse, Stale, canonical, decode, digest, encode, require, sha
+from .wire import FORMAT, OWNER_REVIEW_FORMAT, Invalid, Reuse, Stale, canonical, decode, digest, encode, require, sha
 
 
 def parse(raw):
@@ -165,6 +165,14 @@ def _append(snapshot, head, book, event, *, publish=False, expected_entry=None):
             and event["data"].get("outcome") == "partial"):
         require(head.level == "private", "partial assessment is only supported in the private partition")
     inspected = event
+    data = event.get("data")
+    if type(data) is dict and ((event.get("op") == "capture" and {"owner_review", "owner_source"} & data.keys())
+                               or event.get("op") == "owner-intake-review"):
+        require(head.level == "private", "owner-reserved intake is private-only")
+        if event["op"] == "owner-intake-review":
+            # The replay layer verifies the digest from the exact raw record.
+            # Do not mistake random digits in this protocol field for PII.
+            inspected = {**event, "data": {k: v for k, v in data.items() if k != "basis"}}
     if event.get("op") == "review" and isinstance(event.get("data"), dict) and "attestation" in event["data"]:
         expected = attestation(book, event, head.level)
         require(stable(event["data"]["attestation"]) == stable(expected),
@@ -181,6 +189,10 @@ def _append(snapshot, head, book, event, *, publish=False, expected_entry=None):
         require(protected(head.level) and event["data"].get("authority") is True,
                 "opaque media requires operator inspection in a restricted partition")
     changed = book.accept(event, publish=publish)
+    if event.get("op") == "capture" and type(data) is dict and "owner_review" in data:
+        # Changed in the same Git ref publication as the first reserved event.
+        # Keep it even after a review settles; history still has the new rule.
+        snapshot["format"] = OWNER_REVIEW_FORMAT
     req = _project(book, event, changed, head)
     ack, request_bytes, receipt_bytes = head._append(req)
     if expected_entry is not None:
@@ -227,7 +239,11 @@ def read_snapshot(s, *, version=None, known_at=None):
             require(op["policy"] == POLICY and len(op.get("sources", [])) == 1, "not a project stream")
             yield parse(attachment(op["sources"][0])), entry
 
-    return _reconstruct(s["level"], entries())
+    result = _reconstruct(s["level"], entries())
+    if version is None and known_at is None:
+        require(s["format"] in (FORMAT, OWNER_REVIEW_FORMAT)
+                and s["format"] == result[0]["format"], "owner-review capability does not match project history")
+    return result
 
 
 def validate_lineage(book, event):
