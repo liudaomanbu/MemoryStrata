@@ -83,6 +83,17 @@ def qualified(claim):
     return {k: v for k, v in claim.items() if k != "qualifiers"}
 
 
+def date_review_material(pending, when, reason):
+    # Owner-checked date is separate from the original verbatim citation.
+    return (f"Operator-verified effective date: {when}\n"
+            f"Source receipt: {pending['receipt']}\n"
+            f"Date evidence: {reason}\n\n{pending['fragment']}")
+
+
+def owner_date_claim_id(receipt):
+    return "owner-date-" + sha256(encode(receipt)).hexdigest()[:44]
+
+
 def check_claim(c, raw):
     exact(c, "id anchor when fragment grade", "value kind until direction replaces")
     require(all(name(c[k]) for k in ("id", "anchor", "grade")), "claim identity")
@@ -165,7 +176,9 @@ class Book:
         self.events[uid] = event
         handlers = {"capture": self._capture, "assess": self._assess, "withdraw": self._withdraw,
                     "review": self._review, "audit": self._audit, "parameters": self._parameters,
-                    "signal": self._signal, "task": self._task, "spotcheck": self._spotcheck}
+                    "signal": self._signal, "task": self._task, "spotcheck": self._spotcheck,
+                    "owner-intake-review": self._owner_intake_review,
+                    "owner-intake-date": self._owner_intake_date}
         op = event["op"]
         require(name(op) and op in handlers, "unsupported project event")
         touched = (self._task(uid, scope, arg, publish=publish) if op == "task"
@@ -193,9 +206,9 @@ class Book:
                                              "status": current["status"], "causes": current["causes"]})
         return changed
 
-    def _capture(self, uid, scope, raw):
+    def _capture(self, uid, scope, raw, *, owner_date=False):
         exact(raw, "origin edition text targets",
-              "issued authority independent trace source reader context attachment media timezone report")
+              "issued authority independent trace source reader context attachment media timezone report owner_review owner_source")
         require(name(raw["origin"]) and name(raw["edition"]) and text(raw["text"])
                 and names(raw["targets"]), "receipt metadata")
         for k in ("authority", "independent"):
@@ -219,19 +232,101 @@ class Book:
             exact(raw["attachment"], "sha256 bytes")
             require(type(raw["attachment"]["bytes"]) is str, "attachment encoding")
             attachment(raw["attachment"])
+        reserved = "owner_review" in raw
+        require(("owner_source" in raw) == owner_date,
+                "owner-only dated sources require the atomic date review")
+        if owner_date:
+            origin = raw["owner_source"]
+            require(name(origin) and origin in self.raw and self.events[origin]["scope"] == scope
+                    and self.owner_only_source(origin) and raw["origin"] == "owner-date-review"
+                    and raw["targets"] == self.raw[origin]["targets"] and not reserved,
+                    "owner-only derived source needs verified local lineage")
+        if reserved:
+            draft = raw["owner_review"]
+            exact(draft, "value rationale")
+            require(raw["origin"] == "owner-reserved" and len(raw["targets"]) == 1
+                    and not set(raw) & {"authority", "independent", "issued", "reader", "source",
+                                        "attachment", "media", "report", "context"}
+                    and text(draft["value"]) and len(draft["value"]) <= 1024
+                    and text(draft["rationale"]) and len(draft["rationale"]) <= 1024,
+                    "owner-reserved intake requires one explicit field and an immutable draft")
+            established = self.zones.get((scope, raw["targets"][0]))
+            require("timezone" not in raw or established is None or zone == established,
+                    "reserved source must preserve the established field timezone")
         self.raw[uid] = raw
-        self.queue[uid] = {"status": "received", "seq": len(self.raw)}
+        self.queue[uid] = {"status": "owner_review_pending" if reserved else "received",
+                           "seq": len(self.raw)}
         for anchor in raw["targets"] or [None]:
             self._pending_counts[scope, anchor] += 1
         return set()
 
-    def _assess(self, uid, scope, data):
+    def owner_only_source(self, receipt):
+        raw = self.raw.get(receipt, {})
+        return "owner_review" in raw or "owner_source" in raw
+
+    def _owner_intake_review(self, uid, scope, data):
+        exact(data, "receipt choice basis reason")
+        rid = data["receipt"]
+        require(name(rid) and rid in self.queue and self.events[rid]["scope"] == scope
+                and self.queue[rid]["status"] == "owner_review_pending",
+                "no pending owner-reserved receipt")
+        raw = self.raw[rid]
+        require("owner_review" in raw and text(data["reason"]) and len(data["reason"]) <= 1024
+                and data["reason"].strip() != raw["owner_review"]["rationale"].strip(),
+                "separate owner review rationale required")
+        require(data["basis"] == sha256(encode(raw)).hexdigest(), "reserved review basis changed")
+        choice = data["choice"]
+        require(choice in ("nominate", "dismiss"), "explicit reserved review decision required")
+        claims = []
+        if choice == "nominate":
+            cid = "owner-draft-" + sha256(encode([scope, rid])).hexdigest()[:42]
+            claims.append({"id": cid, "anchor": raw["targets"][0], "when": "unknown",
+                           "fragment": raw["text"], "grade": "reported",
+                           "value": raw["owner_review"]["value"]})
+        return self._assess(uid, scope, {"receipt": rid, "outcome": "ok", "claims": claims},
+                            owner_review=True)
+
+    def _owner_intake_date(self, uid, scope, data):
+        """One replay event: date the active nomination and retire its undated claim."""
+        exact(data, "claim when reason")
+        cid, when, reason = data["claim"], data["when"], data["reason"]
+        require(name(cid) and effective_time(when) and text(reason) and len(reason) <= 4096,
+                "owner date review requires verified date and reason")
+        pending = self.claims.get(cid)
+        require(pending and pending["key"][0] == scope and pending["key"][2] == "unknown"
+                and pending["kind"] == "state" and pending["direction"] == "for",
+                "owner date review needs an active undated nomination")
+        key = pending["key"]
+        rid = pending["receipt"]
+        nomination = self.events[pending["assessment"]]
+        require(cid in self.effective(key)["active"] and nomination["op"] == "owner-intake-review"
+                and nomination["data"]["receipt"] == rid and nomination["data"]["choice"] == "nominate"
+                and "owner_review" in self.raw[rid] and rid not in self.queue,
+                "owner date review needs an active undated nomination")
+        material = date_review_material(pending, when, reason)
+        require(len(material) <= 65536, "select a smaller complete quoted passage")
+        raw = {"origin": "owner-date-review", "edition": "v1", "text": material, "targets": [key[1]],
+               "trace": self.raw[rid].get("trace", rid), "timezone": self.zones[key[:2]],
+               "owner_source": rid}
+        proposal = {"id": owner_date_claim_id(uid), "anchor": key[1], "when": when,
+                    "grade": "reported", "kind": pending["kind"], "value": pending["value"],
+                    "fragment": material if exact_effective(when) else pending["fragment"]}
+        self._capture(uid, scope, raw, owner_date=True)
+        touched = self._assess(uid, scope, {"receipt": uid, "outcome": "ok", "claims": [proposal]},
+                               owner_date=True)
+        return touched | self._withdraw(uid, scope, {
+            "actor": "owner", "claims": [cid], "reason": f"Effective date reviewed in {uid}."})
+
+    def _assess(self, uid, scope, data, *, owner_review=False, owner_date=False):
         exact(data, "receipt outcome claims", "reason retry")
         rid, outcome, claims = data["receipt"], data["outcome"], data["claims"]
         require(name(rid) and rid in self.queue and self.events[rid]["scope"] == scope,
                 "missing or settled receipt")
         require(type(claims) is list and outcome in ("ok", "partial", "degraded", "rejected"), "assessment outcome")
         queued = self.queue[rid]
+        require(("owner_review" in self.raw[rid]) == owner_review
+                and ("owner_source" in self.raw[rid]) == owner_date,
+                "owner-reserved intake cannot be processed by ordinary assessment")
         self.scanned = max(self.scanned, queued["seq"])
         if outcome == "partial":
             return self._stage_partial(rid, claims, data)
@@ -254,7 +349,9 @@ class Book:
             cid = proposal["id"]
             require(cid not in self.claims, "duplicate claim identity")
             key = scope, proposal["anchor"], proposal["when"]
-            zone = raw.get("timezone", "UTC")
+            # An undated reserved edit does not invent timezone information
+            # if the field's zone was not established when it was received.
+            zone = raw.get("timezone", self.zones.get(key[:2], "UTC") if owner_review else "UTC")
             require(self.zones.setdefault(key[:2], zone) == zone, "anchor timezone changed")
             c = {"kind": "state", "direction": "for", **proposal, "key": key,
                  "receipt": rid, "assessment": uid, "authority": raw.get("authority", False)}

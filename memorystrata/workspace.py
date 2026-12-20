@@ -210,12 +210,25 @@ class Workspace:
         return self.broker.issue(profile_for(self.config, profile))
 
     def owner(self, level, events, *, expected):
-        """Versioned control-plane mutation. Never expose this to a model."""
+        """Versioned ordinary control-plane mutation. Never expose to a model."""
+        return self._owner_commit(level, events, expected=expected)
+
+    def owner_reserved(self, level, event, *, expected):
+        """Separate one-event operator commit for the human-only intake path."""
+        return self._owner_commit(level, [event], expected=expected, reserved=True)
+
+    def _owner_commit(self, level, events, *, expected, reserved=False):
         with locked(self.lockfile):
             require(self.active() and level in self.paths and type(expected) is int, "inactive or missing level")
             books, stamp = self.broker._snapshot()
             for event in events:
                 scope, data = event["scope"], event["data"]
+                require(not (event["op"] == "capture" and type(data) is dict and "owner_source" in data),
+                        "owner-only dated sources require the atomic date review")
+                distinct = (event["op"] in ("owner-intake-review", "owner-intake-date")
+                            or event["op"] == "capture" and type(data) is dict and "owner_review" in data)
+                require(distinct == reserved and (not reserved or level == "private"),
+                        "owner-reserved intake needs the dedicated private operator entry")
                 require(scope in self.config["scopes"] and rank(level) >= rank(self.config["scopes"][scope]),
                         "unsafe partition")
                 require(not any(event["id"] in b.events for l, b in books.items() if l != level),

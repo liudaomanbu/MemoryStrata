@@ -678,6 +678,7 @@ class Worker:
             b = books["private"]
             allowed = [rid for rid, raw in b.raw.items()
                        if b.events[rid]["scope"] == c.scope and not raw.get("authority")
+                       and not b.owner_only_source(rid)
                        and "attachment" not in raw and raw["origin"] == s.profile.actor
                        and raw["edition"] == s.profile.edition]
             require(c.gate._current(stamp), "worker generation changed")

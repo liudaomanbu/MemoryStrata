@@ -2,14 +2,14 @@
 from __future__ import annotations
 
 from . import git_bridge
-from .book import challenges, exact, name, text
+from .book import challenges, date_review_material, exact, name, owner_date_claim_id, text
 from .ledger import effective_time, exact_effective
 from .journal import read_snapshot, same_submission, stable
 from .recall import Lexicon, Navigator, historical_urgent, review_queue, urgent_metadata, urgent_update
 from .recovery import Kit
 from .security import protected, utc
 from .tasks import status
-from .wire import Reuse, require, sha
+from .wire import Reuse, encode, require, sha
 from .workspace import Workspace
 
 
@@ -52,13 +52,21 @@ def _date_candidate(w, book, level, scope, data):
     require(not raw.get("authority") and "attachment" not in raw, "owner text proposal required")
     base = "date-"+sha(stable([w.identity, w.policy, level, scope, ticket]))[:44]
     sourced = base+"-source"
+    if "owner_review" in raw:
+        payload = {k: data[k] for k in ("claim", "when", "reason")}
+        event = _stamp(book, scope, sourced, "owner-intake-date", payload)
+        result = {"receipt": sourced, "claim": owner_date_claim_id(sourced), "anchor": anchor, "when": when}
+        if sourced in book.events:
+            return {**result, "status": "already_dated"}
+        draft = _draft(w, book, level, scope, anchor, "unknown")
+        require(ticket == draft["ticket"] and cid in draft["card"]["active"], "stale date review ticket")
+        w.owner_reserved(level, event, expected=book.version)
+        return {**result, "status": "dated_candidate"}
     proposal = base+"-claim"
     # Retain the source and cited wording. The newly checked date is the
     # operator's evidence, not something retroactively attributed to the
     # original source. The two receipts share one lineage, never two votes.
-    material = (f"Operator-verified effective date: {when}\n"
-                f"Source receipt: {pending['receipt']}\n"
-                f"Date evidence: {reason}\n\n{pending['fragment']}")
+    material = date_review_material(pending, when, reason)
     require(len(material) <= 65536, "select a smaller complete quoted passage")
     capture = {"origin": "owner-date-review", "edition": "v1", "text": material, "targets": [anchor],
                "trace": raw.get("trace", pending["receipt"]), "timezone": book.zones[scope, anchor]}
@@ -187,6 +195,71 @@ def _urgent_list(w, store, level, scope, data):
     return {"status": "urgent_list", "version": book.version, "items": items, "next": next_page}
 
 
+def _owner_intake_ticket(w, b, level, scope, rid):
+    require(level == "private" and name(rid) and b.events.get(rid, {}).get("scope") == scope
+            and b.queue.get(rid, {}).get("status") == "owner_review_pending",
+            "no such pending owner-reserved receipt")
+    raw = b.raw[rid]
+    require(w.active(), "workspace changed during owner review")
+    basis = sha(encode(raw))
+    return {"receipt": rid, "field": raw["targets"][0], "status": "owner_review_pending",
+            "source": raw["text"], "draft": raw["owner_review"], "basis": basis,
+            "ticket": sha(stable([w.identity, w.policy, level, scope, rid, b.version, basis]))}
+
+
+def _owner_intake(w, b, level, scope, op, data):
+    require(level == "private", "owner-reserved intake is private-only")
+    if op == "owner-intake-capture":
+        exact(data, "id anchor source value rationale")
+        uid = data["id"]
+        require(name(uid) and name(data["anchor"]) and text(data["source"])
+                and len(data["source"]) <= 4096, "invalid reserved receipt")
+        raw = {"origin": "owner-reserved", "edition": "owner-intake-1", "text": data["source"],
+               "targets": [data["anchor"]],
+               "owner_review": {"value": data["value"], "rationale": data["rationale"]}}
+        if uid in b.raw and "owner_review" in b.raw[uid]:
+            # Read the original optional zone on retries. A field may have
+            # established its zone after this undated receipt was recorded.
+            zone = b.raw[uid].get("timezone")
+        else:
+            zone = b.zones.get((scope, data["anchor"]))
+        if zone is not None:
+            raw["timezone"] = zone
+        event = _stamp(b, scope, uid, "capture", raw)
+        if uid in b.events:
+            queued = uid in b.queue
+            return {"status": "owner_review_pending" if queued else "already_reviewed", "receipt": uid}
+        w.owner_reserved(level, event, expected=b.version)
+        return {"status": "owner_review_pending", "receipt": uid}
+    if op == "owner-intake-list":
+        exact(data, "")
+        require(w.active(), "workspace changed during owner review")
+        return {"receipts": [{"receipt": rid, "field": b.raw[rid]["targets"][0]}
+                             for rid, q in b.queue.items()
+                             if q["status"] == "owner_review_pending" and b.events[rid]["scope"] == scope]}
+    if op == "owner-intake-view":
+        exact(data, "receipt")
+        return _owner_intake_ticket(w, b, level, scope, data["receipt"])
+    exact(data, "receipt ticket choice reason")
+    rid = data["receipt"]
+    require(name(rid) and text(data["ticket"]), "receipt and review ticket required")
+    # One review per source ticket. Replaying identical reviewed bytes is a
+    # read of its receipt, not another nomination or a way to edit scope.
+    uid = "owner-intake-" + sha(stable([w.identity, level, scope, rid, data["ticket"]]))[:44]
+    prior = b.events.get(uid)
+    if prior:
+        require(prior["op"] == "owner-intake-review" and prior["scope"] == scope
+                and all(prior["data"][k] == data[k] for k in ("receipt", "choice", "reason")),
+                "owner intake review changed on retry")
+        return {"status": "already_reviewed", "receipt": rid, "review": uid}
+    view = _owner_intake_ticket(w, b, level, scope, rid)
+    require(data["ticket"] == view["ticket"], "stale owner intake review")
+    payload = {k: data[k] for k in ("receipt", "choice", "reason")}
+    payload["basis"] = view["basis"]
+    w.owner_reserved(level, _stamp(b, scope, uid, "owner-intake-review", payload), expected=b.version)
+    return {"status": "reviewed", "receipt": rid, "review": uid}
+
+
 def operate(w: Workspace, scope, request):
     """Operator only. Never pass an arbitrary client payload to this function."""
     require(type(request) is dict and name(request.get("action")), "administrative action required")
@@ -231,6 +304,8 @@ def operate(w: Workspace, scope, request):
         require(w.active(), "workspace paused or policy changed during historical replay")
         return {"status": "history", "version": b.version, "urgent": urgent}
     b = store.read()
+    if op in ("owner-intake-capture", "owner-intake-list", "owner-intake-view", "owner-intake-review"):
+        return _owner_intake(w, b, level, scope, op, data)
     if op == "status":
         exact(data, "")
         return {"scope": scope, "level": level, "version": b.version, "policy": w.policy,
