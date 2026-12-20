@@ -49,6 +49,40 @@ class NarrowQualifierReview(unittest.TestCase):
                     self.assertEqual(got["claims"], [{"anchor": ANCHOR, "when": "unknown",
                         "fragment": source, "value": source, "grade": "reported"}])
 
+    def test_documented_markdown_qualifiers_survive_verbatim_or_stay_pending(self):
+        decorated = (
+            "- " + ENGLISH,
+            "2. " + CHINESE,
+            "**" + ENGLISH.replace(":", "**:", 1),
+            "- **" + CHINESE.replace("\uff1a", "\uff1a**", 1),
+        )
+        for qualifier in decorated:
+            for targets in ([ANCHOR], [], [ANCHOR, OTHER]):
+                with self.subTest(qualifier=qualifier, targets=targets):
+                    source = APPROVED + "\r\n\r\n" + qualifier
+                    got, kept = assess(source, targets, 0)
+                    self.assertEqual(kept, [0])
+                    self.assertEqual(got["claims"][0]["fragment"], source)
+                    self.assertEqual(got["claims"][0]["value"], source)
+                    self.assertEqual(assess(source, targets, 1),
+                                     ({"outcome": "degraded", "claims": []}, []))
+        weak = "- **" + GENERIC_RULE.replace(":", ":**", 1)
+        later = "+ " + LATER_EXCEPTION
+        other = "1. " + OTHER_RULE
+        for targets in ([ANCHOR], [], [ANCHOR, OTHER]):
+            source = "\r\n\r\n".join((APPROVED, other, weak, later))
+            self.assertEqual(assess(source, targets, 0),
+                             ({"outcome": "degraded", "claims": []}, []))
+
+    def test_markdown_decoration_does_not_make_an_ambiguous_heading_a_qualifier(self):
+        for following in ("- **Exceptions:** unrelated planning material.",
+                          "2. " + OTHER_RULE,
+                          "```text\n- " + ENGLISH + "\n```",
+                          "- " + ENGLISH.replace(ANCHOR, ANCHOR+".backup")):
+            got, kept = assess(APPROVED + "\n\n" + following, [ANCHOR], 0)
+            self.assertEqual(kept, [0])
+            self.assertEqual(got["claims"][0]["fragment"], APPROVED)
+
     def test_selected_named_qualifier_never_creates_a_decision_or_closes_its_field(self):
         for condition in (ENGLISH, CHINESE):
             source = APPROVED + "\n\n" + condition
@@ -180,7 +214,8 @@ class NarrowQualifierReview(unittest.TestCase):
 class GitNarrowQualifier(test_partial_review.PartialReview):
     earliest = "2020-06-01"
 
-    def synthetic_ingress(self, name, targets, selected, source=APPROVED + "\r\n\r\n" + CHINESE):
+    def synthetic_ingress(self, name, targets, selected, source=APPROVED + "\r\n\r\n" + CHINESE,
+                          reported="unknown"):
         port = 12347
         ans = iter(["9", "fixture", str(port), "YES", ""])
         Console(self.w, self.scope, ask=lambda _: next(ans), say=lambda _: None).loop()
@@ -200,7 +235,7 @@ class GitNarrowQualifier(test_partial_review.PartialReview):
             k = shape["json_schema"]["name"]
             stages.append(k)
             if k == "standing_decisions":
-                return {"outcome": "ok", "claims": [{"anchor": ANCHOR, "passage": selected, "when": "unknown"}]}
+                return {"outcome": "ok", "claims": [{"anchor": ANCHOR, "passage": selected, "when": reported}]}
             return {"verdict": "confirmed"}
         processor._exchange = reply
         return rid, source, worker.Worker(digest, processor).step(1), stages
@@ -212,6 +247,31 @@ class GitNarrowQualifier(test_partial_review.PartialReview):
         row, = [c for c in book.claims.values() if c["receipt"] == rid]
         self.assertEqual((row["fragment"], row["value"], row["when"]), (source, source, "unknown"))
         self.assertEqual(stages, ["standing_decisions", "confirm_standing"])
+
+    def test_chinese_minutes_keep_markdown_condition_and_hold_stated_date_in_git(self):
+        selected = ("\u5b57\u6bb5 \x60room.access\x60\uff1a\u5df2\u6279\u51c6\u672c\u5730\u590d\u5236\u767b\u8bb0\u7c3f\u3002"
+                    "\u751f\u6548\u65e5\u671f\uff1a2031-03-17\u3002")
+        clause = ("- **\u5b57\u6bb5 \x60room.access\x60 \u7684\u6761\u4ef6\uff1a**"
+                  "\u751f\u6548\u65e5\u671f\u5f85\u5b9a\uff1b\u5ba1\u6838\u671f\u95f4\u4e0d\u5f97\u590d\u5236\u3002")
+        source = selected + "\r\n\r\n" + clause
+        rid, _, result, stages = self.synthetic_ingress(
+            "markdown-chinese-minutes", [ANCHOR], 0, source, reported="2031-03-17")
+        self.assertEqual((result, stages), ({"ok": 1}, ["standing_decisions", "confirm_standing"]))
+        fresh = Workspace(self.w.root)
+        book = fresh.broker.stores["private"].read()
+        row, = [c for c in book.claims.values() if c["receipt"] == rid]
+        self.assertEqual((row["fragment"], row["value"], row["when"]), (source, source, "unknown"))
+        client = Client(fresh, self.scope)
+        self.addCleanup(client.close)
+        live = self.state(client, ANCHOR)
+        self.assertNotIn("value", live)
+        self.assertNotIn("pin", live)
+
+    def test_decorated_interleaving_blocks_task_without_consuming_old_pin(self):
+        source = "\r\n\r\n".join((APPROVED, "1. " + OTHER_RULE,
+                                    "- " + GENERIC_RULE,
+                                    "**" + LATER_EXCEPTION.replace(":", "**:", 1)))
+        self.check_interleaved_conditions_block_task([ANCHOR], source)
 
     def test_no_binding_selected_condition_keeps_original_pending_and_old_pin_unusable(self):
         rid, _, result, stages = self.synthetic_ingress("narrow-unbound", [], 1)
@@ -282,6 +342,8 @@ class GitNarrowQualifier(test_partial_review.PartialReview):
 def load_tests(loader, _tests, _pattern):
     return unittest.TestSuite((loader.loadTestsFromTestCase(NarrowQualifierReview),
         GitNarrowQualifier("test_single_binding_keeps_verbatim_full_candidate_in_git"),
+        GitNarrowQualifier("test_chinese_minutes_keep_markdown_condition_and_hold_stated_date_in_git"),
+        GitNarrowQualifier("test_decorated_interleaving_blocks_task_without_consuming_old_pin"),
         GitNarrowQualifier("test_no_binding_selected_condition_keeps_original_pending_and_old_pin_unusable"),
         GitNarrowQualifier("test_bound_interleaved_conditions_block_task"),
         GitNarrowQualifier("test_unbound_interleaved_conditions_block_task"),
