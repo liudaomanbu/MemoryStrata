@@ -305,12 +305,15 @@ def _conflicting_field(passage, anchor, targets):
                for m in re.finditer(_field_token(k), passage, re.IGNORECASE | re.ASCII))
 
 
-def _qualifier_reappears(spans, start, anchor):
-    # This inspect-only check cannot extend the quote across a different
-    # field. Stop at the first paragraph outside the named qualifier block.
+def _qualifier_tail_needs_review(spans, start, anchor):
+    # Inspect only the continuous qualifier block after a different named
+    # field. Do not extend across it or guess which field a generic reference
+    # modifies. A real prose break ends this block.
     for span in spans[start:]:
         named = _BOUND_QUALIFIER.match(span)
         if not named:
+            if _CONTINUATION.match(span):
+                return True
             break
         field = named.group("english") or named.group("chinese")
         if field.casefold() == anchor.casefold():
@@ -340,8 +343,8 @@ def _bound_field_qualification(spans, original, pos, anchor, targets):
         if other not in targets:
             return None  # a selected scope cannot resolve an unbound qualification
         if other != anchor:
-            if _qualifier_reappears(spans, end+2, anchor):
-                return None  # accepting a prefix would discard the later qualification
+            if _qualifier_tail_needs_review(spans, end+2, anchor):
+                return None  # the candidate's remaining conditions cannot be assigned safely
             break  # explicitly belongs to a different field, so not attached here
         if not anchor_token.search(first) or _conflicting_field(following, anchor, targets):
             return None
@@ -375,7 +378,7 @@ def _same_decision_passage(spans, original, pos, anchor, targets):
             if not name(bound):
                 return None  # not an exact canonical field spelling
             if bound != anchor:
-                if _qualifier_reappears(spans, end+2, anchor):
+                if _qualifier_tail_needs_review(spans, end+2, anchor):
                     return None  # interleaved scopes cannot be quoted as a complete decision
                 break
             if (not re.search(_field_token(anchor), first)
@@ -427,8 +430,10 @@ def _standing_assessment(result, spans, targets, *, original=None, accepted_rows
             require(name(anchor) and anchor in targets, "standing decision outside selected field")
         else:
             require(name(anchor), "ungrounded standing decision")
+            # The proposal is canonical, but surrounding source characters
+            # can still be part of a longer identifier in either ASCII case.
             if "." not in anchor or not re.search(
-                    r"(?<![a-z0-9._-])"+re.escape(anchor)+r"(?![a-z0-9._-])", quote):
+                    r"(?<![A-Za-z0-9._-])"+re.escape(anchor)+r"(?![A-Za-z0-9._-])", quote):
                 raise _OwnerFieldNeeded("ungrounded standing decision")
         require(when == "unknown" or _whole_source_day(when, quote), "date is not in selected passage")
         if (_BOUND_QUALIFIER.match(quote) or (not targets and _CONTINUATION.match(quote))
