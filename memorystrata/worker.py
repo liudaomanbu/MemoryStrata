@@ -132,7 +132,8 @@ def _whole_source_day(when, source):
         return False
     token = (r"(?<![A-Za-z0-9_+./-])" + re.escape(when)
              + r"(?![A-Za-z0-9_+/-]|[.]\d|[ \t]+\d{1,2}:\d{2})")
-    return re.search(token, source) is not None
+    return any(re.search(token, _HARD_WRAP.sub(" ", p))
+               for p in _PARAGRAPH_SPLIT.split(source))
 
 
 # These markers only nominate an exact day for a second, field-specific
@@ -170,17 +171,66 @@ _DATE_FORMAT = {"type": "json_schema", "json_schema": {
     }}}
 
 
+# Nearby words may qualify the effective-date phrase itself. An
+# applicability exception attached to the operation ("effective on D,
+# and applies only if ...") is not a contingency on the effective date.
+_EFFECTIVE_NEGATED_PREFIX = re.compile(
+    r"\b(?:no[ \t]+longer|never|not(?:[ \t]+(?:yet|currently))?|"
+    r"ceased[ \t]+to[ \t]+be|stopped[ \t]+being)[ \t]+$",
+    re.IGNORECASE,
+)
+_EFFECTIVE_CONDITIONAL_SUFFIX = re.compile(
+    r"^[ \t]*(?:,[ \t]*)?(?:(?:only[ \t]+)?if|unless|provided[ \t]+that|"
+    r"subject[ \t]+to|contingent[ \t]+on)\b",
+    re.IGNORECASE,
+)
+
+
+def _effective_role_is_withheld(clause, occurrence):
+    return (
+        _EFFECTIVE_NEGATED_PREFIX.search(clause[:occurrence.start()]) is not None
+        or _EFFECTIVE_CONDITIONAL_SUFFIX.match(clause[occurrence.end():]) is not None
+    )
+
+
+# Split distinct paragraphs before folding hard wraps. Normalizing only for
+# inspection keeps original evidence bytes and paragraph boundaries intact.
+_PARAGRAPH_SPLIT = re.compile(r"\r?\n[ \t]*\r?\n+")
+_HARD_WRAP = re.compile(r"[ \t]*\r?\n[ \t]*")
+_LINKED_ACTIVATION_VETO = re.compile(
+    r"\b(?:no[ \t]+longer|never|not(?:[ \t]+yet)?)[ \t]+"
+    r"(?:(?:currently|be)[ \t]+)?(?:effective|in[ \t]+effect|take[ \t]+effect)\b"
+    r"|\b(?:effective[ \t]+date|effective[ \t]+start|date[ \t]+of[ \t]+effect|"
+    r"takes?[ \t]+effect|starts?[ \t]+applying)\b[^.;!?\r\n\u3002\uff1b]{0,80}"
+    r"\b(?:contingent|conditional|subject[ \t]+to|pending|not[ \t]+confirmed|"
+    r"unconfirmed|unsettled|unknown|only[ \t]+if|unless|not[ \t]+yet[ \t]+set)\b"
+    r"|\b(?:approval|authorization|activation|effective[ \t]+date)\b"
+    r"[^.;!?\r\n\u3002\uff1b]{0,40}\b(?:withdrawn|revoked|cancelled|canceled|rescinded|deferred)\b"
+    r"|\u5c1a\u672a\u751f\u6548|\u672a\u751f\u6548|\u4e0d\u751f\u6548|"
+    r"(?:\u751f\u6548|\u5b9e\u65bd)\u65e5\u671f[^;\u3002\uff1b]{0,30}(?:\u5f85\u5b9a|\u672a\u5b9a|\u4ee5.+\u4e3a\u524d\u63d0)",
+    re.IGNORECASE,
+)
+
+
 def _day_roles(passage):
-    effective, withheld = set(), set()
-    for clause in re.split(r"[。！？；;\n]+|(?<=\.)\s+", passage):
-        destination = withheld if _TENTATIVE_DAY.search(clause) else effective
-        for pattern in _EFFECTIVE_DAY:
-            destination.update(m[1] for m in pattern.finditer(clause) if date_ok(m[1]))
-    recorded = {m[1] for m in _RECORD_DAY.finditer(passage) if date_ok(m[1])}
+    effective, withheld, recorded = set(), set(), set()
+    for paragraph in _PARAGRAPH_SPLIT.split(passage):
+        normalized = _HARD_WRAP.sub(" ", paragraph)
+        for clause in re.split(r"[\u3002\uff01\uff1f\uff1b;]+|(?<=\.)\s+", normalized):
+            for pattern in _EFFECTIVE_DAY:
+                for occurrence in pattern.finditer(clause):
+                    day = occurrence[1]
+                    if not date_ok(day):
+                        continue
+                    if _TENTATIVE_DAY.search(clause) or _effective_role_is_withheld(clause, occurrence):
+                        withheld.add(day)
+                    else:
+                        effective.add(day)
+        recorded.update(m[1] for m in _RECORD_DAY.finditer(normalized) if date_ok(m[1]))
     return effective - withheld, recorded | withheld
 
 def _passages(current):
-    spans = [p.strip() for p in re.split(r"\r?\n[ \t]*\r?\n+", current) if p.strip()]
+    spans = [p.strip() for p in _PARAGRAPH_SPLIT.split(current) if p.strip()]
     require(1 <= len(spans) <= 16 and all(len(p) <= 2048 for p in spans)
             and sum(map(len, spans)) <= 6000, "select a smaller complete original")
     return spans
@@ -197,6 +247,103 @@ _CONTINUATION = re.compile(
     r"(?:的)?(?:适用条件|前提|例外|限制)\s*[:：])",
     re.IGNORECASE,
 )
+
+
+_FIELD_SPELLING = r"(?a:[A-Za-z0-9][A-Za-z0-9._-]{0,63})"
+# Whitespace between the label and ID can include full-width spacing
+# and one soft line wrap, but never a blank paragraph or part of the ID.
+_FIELD_SPACE = r"[ \t\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]"
+_FIELD_WRAP = _FIELD_SPACE+r"*\r?\n"+_FIELD_SPACE+r"*"
+_FIELD_GAP = r"(?:"+_FIELD_WRAP+r"|"+_FIELD_SPACE+r"*)"
+_EN_FIELD = r"\bfield(?:"+_FIELD_WRAP+r"|"+_FIELD_SPACE+r"+)"
+_ZH_FIELD = r"\u5b57\u6bb5"+_FIELD_GAP
+_BOUND_QUALIFIER = re.compile(
+    r"^(?:(?:condition|exception|prerequisite|limit) for (?:the )?"+_EN_FIELD
+    +r"(?P<en_tick>\x60?)(?P<english>"+_FIELD_SPELLING+r")(?P=en_tick)"+_FIELD_GAP+r"[:\uff1a]"
+    +r"|"+_ZH_FIELD+r"(?P<cn_tick>\x60?)(?P<chinese>"+_FIELD_SPELLING+r")(?P=cn_tick)"
+    +_FIELD_GAP+r"\u7684(?:\u6761\u4ef6|\u4f8b\u5916|\u524d\u63d0|\u9650\u5236)"
+    +_FIELD_GAP+r"[:\uff1a])",
+    re.IGNORECASE,
+)
+
+
+_FIELD_LABEL = re.compile(
+    r"(?:"+_EN_FIELD+r"|"+_ZH_FIELD+r")"
+    r"(?P<tick>\x60?)(?P<id>"+_FIELD_SPELLING+r")(?P=tick)"
+    r"(?=$|[^A-Za-z0-9._-])",
+    re.IGNORECASE | re.ASCII,
+)
+_BARE_FIELD_LABEL = re.compile(
+    r"^"+_FIELD_GAP+r"(?:[:=\uff1a]|\b(?:is|was|has|takes?|means)\b|\u662f|\u5df2|\u4e3a)",
+    re.IGNORECASE | re.ASCII,
+)
+
+
+def _field_token(key):
+    # A final period can be sentence punctuation but an internal one is
+    # always part of an identifier. ASCII letters under flags stay ASCII.
+    return (r"(?<![A-Za-z0-9._-])" + re.escape(key)
+            + r"(?=$|[^A-Za-z0-9._-]|\.(?![A-Za-z0-9._-]))")
+
+
+def _conflicting_field(passage, anchor, targets):
+    # Recognize labels case-insensitively, never reinterpret the captured
+    # spelling as the ledger's case-sensitive identifier.
+    for m in _FIELD_LABEL.finditer(passage):
+        field = m["id"]
+        tail = passage[m.end():]
+        if field == anchor:
+            continue
+        # A punctuation period after an unquoted identifier is not part
+        # of the name unless that exact spelling is a declared target.
+        if not m["tick"] and field not in targets and field.endswith(".") and (
+                not tail or tail[0].isspace()):
+            field = field[:-1]
+        if field != anchor and (m["tick"] or not field.isalpha() or _BARE_FIELD_LABEL.match(tail)):
+            return True
+    return any(m[0] != anchor for k in targets
+               for m in re.finditer(_field_token(k), passage, re.IGNORECASE | re.ASCII))
+
+
+def _bound_field_qualification(spans, original, pos, anchor, targets):
+    """An explicitly named adjacent qualifier can constrain a bound decision, not form a new one."""
+    first = spans[pos]
+    if _CONTINUATION.match(first) or _BOUND_QUALIFIER.match(first):
+        return None  # owner must bind this to an actual decision; do not manufacture one
+    anchor_token = re.compile(_field_token(anchor))
+    end = pos
+    while end + 1 < len(spans):
+        following = spans[end+1]
+        named = _BOUND_QUALIFIER.match(following)
+        if not named:
+            weak = _CONTINUATION.match(following)
+            if weak and (anchor_token.search(first) or re.search(
+                    r"\b(?:this same|that same|the same)\b|同一", weak.group(), re.IGNORECASE)):
+                return None  # likely same decision, but not directly assigned to an exact field
+            # Keep the pre-existing multi-target behavior for weaker, unbound cross-references.
+            # The original remains available for owner review; do not attach text to a guessed field.
+            break
+        other = named.group("english") or named.group("chinese")
+        if other not in targets:
+            return None  # a selected scope cannot resolve an unbound qualification
+        if other != anchor:
+            break  # explicitly belongs to a different field, so not attached here
+        if not anchor_token.search(first) or _conflicting_field(following, anchor, targets):
+            return None
+        end+=1
+        if end-pos>2:
+            return None
+    if end==pos:
+        return first
+    left=cursor=0
+    for i,span in enumerate(spans[:end+1]):
+        start=original.find(span,cursor)
+        if start<cursor:
+            return None
+        cursor=start+len(span)
+        if i==pos:left=start
+    quote=original[left:cursor]
+    return quote if len(quote)<=4096 else None
 
 
 def _same_decision_passage(spans, original, pos):
@@ -228,13 +375,13 @@ class _NoSupportedCandidate(Invalid):
     """An opt-in standing extraction returned no observed decision, not a verified negative."""
 
 
-def _standing_assessment(result, spans, targets, *, original=None):
+def _standing_assessment(result, spans, targets, *, original=None, accepted_rows=None):
     exact(result, "outcome claims")
     require(result["outcome"] in ("ok", "degraded") and type(result["claims"]) is list
             and len(result["claims"]) <= 16, "invalid standing decisions")
     require(result["outcome"] == "ok" or not result["claims"], "unclear report cannot contain proposals")
-    claims = []
-    for row in result["claims"]:
+    rows, held_fields = [], set()
+    for index, row in enumerate(result["claims"]):
         exact(row, "anchor when passage")
         anchor, when, pos = row["anchor"], row["when"], row["passage"]
         require(type(pos) is int and 0 <= pos < len(spans), "invalid evidence passage")
@@ -247,11 +394,31 @@ def _standing_assessment(result, spans, targets, *, original=None):
                     r"(?<![a-z0-9._-])"+re.escape(anchor)+r"(?![a-z0-9._-])", quote):
                 raise _OwnerFieldNeeded("ungrounded standing decision")
         require(when == "unknown" or _whole_source_day(when, quote), "date is not in selected passage")
+        if _conflicting_field(quote, anchor, targets):
+            held_fields.add(anchor)
+            continue
         if original is not None and len(targets) == 1:
             quote = _same_decision_passage(spans, original, pos)
-        claims.append({"anchor": anchor, "when": when, "fragment": quote, "value": quote,
-                       "grade": "reported"})
-    return {"outcome": result["outcome"], "claims": claims}
+            if _conflicting_field(quote, anchor, targets):
+                quote = None
+        elif original is not None and len(targets) > 1:
+            quote = _bound_field_qualification(spans, original, pos, anchor, targets)
+        if quote is None:
+            held_fields.add(anchor)
+            continue
+        rows.append((index, {"anchor": anchor, "when": when, "fragment": quote, "value": quote,
+                             "grade": "reported"}))
+    # Coverage is per field, not per row. An older or second proposal cannot
+    # cover a field with an unresolved competing passage for this receipt.
+    # Without declared targets the ledger cannot represent partial field
+    # coverage. A conflicting row therefore holds the entire receipt.
+    accepted = ([] if held_fields and not targets else
+                [(i, row) for i, row in rows if row["anchor"] not in held_fields])
+    claims = [row for _, row in accepted]
+    if accepted_rows is not None:
+        accepted_rows.extend(i for i, _ in accepted)
+    outcome = "degraded" if result["claims"] and not claims else result["outcome"]
+    return {"outcome": outcome, "claims": claims}
 
 
 class LocalModel:
@@ -285,7 +452,9 @@ class LocalModel:
             single_target = len(item["targets"]) == 1
             rule = STANDING_RULE if single_target else _BASE_STANDING_RULE
             proposed = self._exchange(rule, payload, STANDING_FORMAT)
-            supported = _standing_assessment(proposed, spans, item["targets"], original=item["current"])
+            accepted_rows = []
+            supported = _standing_assessment(proposed, spans, item["targets"], original=item["current"],
+                                             accepted_rows=accepted_rows)
             if supported["outcome"] == "ok" and not supported["claims"] and not item["targets"]:
                 # An uncalibrated extractor cannot establish that unscoped
                 # ordinary text contains no change merely by returning [].
@@ -293,14 +462,14 @@ class LocalModel:
             if supported["claims"]:
                 if single_target:
                     # Selection by this system is not a proposal in the source.
-                    picked = {row["passage"] for row in proposed["claims"]}
+                    picked = {proposed["claims"][i]["passage"] for i in accepted_rows}
                     confirmation = {
                         "selected": [x for x in payload["passages"] if x["id"] in picked],
                         "context": [x for x in payload["passages"] if x["id"] not in picked],
                     }
                     prompt = CONFIRM_STANDING
                 else:
-                    confirmation = {**payload, "proposed": proposed["claims"]}
+                    confirmation = {**payload, "proposed": [proposed["claims"][i] for i in accepted_rows]}
                     prompt = _BASE_CONFIRM_STANDING
                 check = self._exchange(prompt, confirmation, CONFIRM_STANDING_FORMAT, max_tokens=64)
                 exact(check, "verdict")
@@ -309,13 +478,24 @@ class LocalModel:
                     return {"outcome": "degraded", "claims": []}
                 positions = [row["passage"] for row in proposed["claims"]]
                 day_checks_left = 1
-                for claim, pos in zip(supported["claims"], positions):
+                for claim, original_index in zip(supported["claims"], accepted_rows, strict=True):
+                    pos = positions[original_index]
                     when = claim["when"]
                     if check["verdict"] != "confirmed" or positions.count(pos) != 1:
                         claim["when"] = "unknown"
                         continue
-                    source = spans[pos]
+                    selected, source = spans[pos], claim["fragment"]
                     days, excluded = _day_roles(source)
+                    if source != selected:
+                        selected_days, _ = _day_roles(selected)
+                        extra = source[len(selected):]
+                        # A bound qualification may invalidate a nominated
+                        # day but may not supply an effective day on its own.
+                        if (days - selected_days
+                                or any(_LINKED_ACTIVATION_VETO.search(_HARD_WRAP.sub(" ", p))
+                                       for p in _PARAGRAPH_SPLIT.split(extra) if p.strip())):
+                            claim["when"] = "unknown"
+                            continue
                     if len(days) > 1 or (when != "unknown" and when in excluded and when not in days):
                         claim["when"] = "unknown"
                         continue
@@ -328,7 +508,7 @@ class LocalModel:
                         continue
                     day = when if when != "unknown" else next(iter(days))
                     claim["when"] = "unknown"  # literal support does not establish effective semantics
-                    if not day_checks_left or not _whole_source_day(day, source):
+                    if not day_checks_left or not _whole_source_day(day, selected):
                         continue
                     day_checks_left -= 1
                     try:
