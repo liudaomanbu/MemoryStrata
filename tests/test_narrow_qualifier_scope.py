@@ -99,6 +99,19 @@ class NarrowQualifierReview(unittest.TestCase):
             self.assertEqual(got["claims"][0]["fragment"], APPROVED)
 
 
+    def test_incomplete_prefence_qualification_keeps_selected_rule_pending(self):
+        cases = (
+            "- Condition for field room.access:\r\n\x60\x60\x60text\r\nIllustrative condition.\r\n\x60\x60\x60",
+            "- " + ENGLISH + "\r\n\x60\x60\x60text\r\nUnclosed example.",
+            "- " + ENGLISH + "\r\n\x60\x60\x60text\r\nExample.\r\n\x60\x60\x60\r\n" + LATER_EXCEPTION,
+            "- " + ENGLISH + "\r\n\x60\x60\x60text\r\nExample.\r\n\x60\x60\x60\r\n\r\n" + LATER_EXCEPTION,
+        )
+        for targets in ([ANCHOR], [], [ANCHOR, OTHER]):
+            for following in cases:
+                with self.subTest(following=following, targets=targets):
+                    self.assertEqual(assess(APPROVED + "\r\n\r\n" + following, targets, 0),
+                                     ({"outcome": "degraded", "claims": []}, []))
+
     def test_markdown_decoration_does_not_make_an_ambiguous_heading_a_qualifier(self):
         for following in ("- **Exceptions:** unrelated planning material.",
                           "2. " + OTHER_RULE,
@@ -323,6 +336,36 @@ class GitNarrowQualifier(test_partial_review.PartialReview):
     def test_adjacent_list_with_multiple_bindings_blocks_truncated_task(self):
         self._same_paragraph_list([ANCHOR, OTHER])
 
+    def _bold_alpha_foreign_scope(self, targets):
+        source = (APPROVED + "\r\n\r\n- " + ENGLISH
+                  + "\r\n- **Exception for field billing**: never include invoice text.")
+        self.check_interleaved_conditions_block_task(targets, source)
+
+    def test_decorated_alpha_foreign_scope_with_no_binding_is_not_attached(self):
+        self._bold_alpha_foreign_scope([])
+
+    def test_decorated_alpha_foreign_scope_with_single_binding_is_not_attached(self):
+        self._bold_alpha_foreign_scope([ANCHOR])
+
+    def test_decorated_alpha_foreign_scope_with_multi_binding_is_not_attached(self):
+        self._bold_alpha_foreign_scope([ANCHOR, OTHER])
+
+    def test_fenced_illustration_does_not_enter_source_or_veto_real_date(self):
+        effective = "2031-07-09"
+        selected = APPROVED + " It takes effect on " + effective + "."
+        condition = "- " + ENGLISH
+        source = ("\r\n\r\n".join((selected, condition))
+                  + "\r\n\x60\x60\x60text\r\nThe effective date is contingent on approval."
+                  + "\r\n- Exception for field room.access: never copy the example.\r\n\x60\x60\x60")
+        rid, _, result, stages = self.synthetic_ingress(
+            "markdown-fence-illustration", [ANCHOR], 0, source, reported=effective)
+        self.assertEqual((result, stages), ({"ok": 1}, ["standing_decisions", "confirm_standing"]))
+        book = Workspace(self.w.root).broker.stores["private"].read()
+        row, = [c for c in book.claims.values() if c["receipt"] == rid]
+        expected = selected + "\r\n\r\n" + condition
+        self.assertEqual((row["fragment"], row["value"], row["when"]), (expected, expected, effective))
+        self.assertEqual(book.raw[rid]["text"], source)
+
     def test_no_binding_selected_condition_keeps_original_pending_and_old_pin_unusable(self):
         rid, _, result, stages = self.synthetic_ingress("narrow-unbound", [], 1)
         fresh_w = Workspace(self.w.root)
@@ -406,6 +449,10 @@ def load_tests(loader, _tests, _pattern):
         GitNarrowQualifier("test_adjacent_list_with_no_field_binding_blocks_truncated_task"),
         GitNarrowQualifier("test_adjacent_list_with_single_binding_blocks_truncated_task"),
         GitNarrowQualifier("test_adjacent_list_with_multiple_bindings_blocks_truncated_task"),
+        GitNarrowQualifier("test_decorated_alpha_foreign_scope_with_no_binding_is_not_attached"),
+        GitNarrowQualifier("test_decorated_alpha_foreign_scope_with_single_binding_is_not_attached"),
+        GitNarrowQualifier("test_decorated_alpha_foreign_scope_with_multi_binding_is_not_attached"),
+        GitNarrowQualifier("test_fenced_illustration_does_not_enter_source_or_veto_real_date"),
         GitNarrowQualifier("test_no_binding_selected_condition_keeps_original_pending_and_old_pin_unusable"),
         GitNarrowQualifier("test_bound_interleaved_conditions_block_task"),
         GitNarrowQualifier("test_unbound_interleaved_conditions_block_task"),
