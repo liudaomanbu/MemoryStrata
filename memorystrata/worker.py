@@ -305,6 +305,19 @@ def _conflicting_field(passage, anchor, targets):
                for m in re.finditer(_field_token(k), passage, re.IGNORECASE | re.ASCII))
 
 
+def _qualifier_reappears(spans, start, anchor):
+    # This inspect-only check cannot extend the quote across a different
+    # field. Stop at the first paragraph outside the named qualifier block.
+    for span in spans[start:]:
+        named = _BOUND_QUALIFIER.match(span)
+        if not named:
+            break
+        field = named.group("english") or named.group("chinese")
+        if field.casefold() == anchor.casefold():
+            return True
+    return False
+
+
 def _bound_field_qualification(spans, original, pos, anchor, targets):
     """An explicitly named adjacent qualifier can constrain a bound decision, not form a new one."""
     first = spans[pos]
@@ -327,6 +340,8 @@ def _bound_field_qualification(spans, original, pos, anchor, targets):
         if other not in targets:
             return None  # a selected scope cannot resolve an unbound qualification
         if other != anchor:
+            if _qualifier_reappears(spans, end+2, anchor):
+                return None  # accepting a prefix would discard the later qualification
             break  # explicitly belongs to a different field, so not attached here
         if not anchor_token.search(first) or _conflicting_field(following, anchor, targets):
             return None
@@ -346,11 +361,33 @@ def _bound_field_qualification(spans, original, pos, anchor, targets):
     return quote if len(quote)<=4096 else None
 
 
-def _same_decision_passage(spans, original, pos):
-    """Copy bounded adjacent qualification verbatim; never recognize approval."""
-    require(not _CONTINUATION.match(spans[pos]), "a qualification is not a standalone decision")
+def _same_decision_passage(spans, original, pos, anchor, targets):
+    """Copy adjacent qualification for one selected or independently named field."""
+    first = spans[pos]
+    if targets:
+        require(not _CONTINUATION.match(first), "a qualification is not a standalone decision")
     end = pos
-    while end + 1 < len(spans) and _CONTINUATION.match(spans[end+1]):
+    while end + 1 < len(spans):
+        following = spans[end+1]
+        named = _BOUND_QUALIFIER.match(following)
+        if named:
+            bound = named.group("english") or named.group("chinese")
+            if not name(bound):
+                return None  # not an exact canonical field spelling
+            if bound != anchor:
+                if _qualifier_reappears(spans, end+2, anchor):
+                    return None  # interleaved scopes cannot be quoted as a complete decision
+                break
+            if (not re.search(_field_token(anchor), first)
+                    or _conflicting_field(following, anchor, targets)):
+                return None
+        elif _CONTINUATION.match(following):
+            if not targets:
+                # An unbound source keeps its old behavior for weak references.
+                # Do not end a new explicit expansion with ambiguous scope.
+                return None if end != pos else first
+        else:
+            break
         end += 1
     require(end - pos <= 2, "select a smaller complete original")
     if end == pos:
@@ -394,12 +431,13 @@ def _standing_assessment(result, spans, targets, *, original=None, accepted_rows
                     r"(?<![a-z0-9._-])"+re.escape(anchor)+r"(?![a-z0-9._-])", quote):
                 raise _OwnerFieldNeeded("ungrounded standing decision")
         require(when == "unknown" or _whole_source_day(when, quote), "date is not in selected passage")
-        if _conflicting_field(quote, anchor, targets):
+        if (_BOUND_QUALIFIER.match(quote) or (not targets and _CONTINUATION.match(quote))
+                or _conflicting_field(quote, anchor, targets)):
             held_fields.add(anchor)
             continue
-        if original is not None and len(targets) == 1:
-            quote = _same_decision_passage(spans, original, pos)
-            if _conflicting_field(quote, anchor, targets):
+        if original is not None and len(targets) <= 1:
+            quote = _same_decision_passage(spans, original, pos, anchor, targets)
+            if quote is not None and _conflicting_field(quote, anchor, targets):
                 quote = None
         elif original is not None and len(targets) > 1:
             quote = _bound_field_qualification(spans, original, pos, anchor, targets)
