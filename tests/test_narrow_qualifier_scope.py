@@ -1,4 +1,5 @@
 """Synthetic checks for explicitly bound conditions under single/absent field selection."""
+from itertools import product
 import unittest
 
 from memorystrata import worker
@@ -23,6 +24,9 @@ LATER_EXCEPTION = "Exception for field room.access: never copy during an audit."
 INTERLEAVED = "\n\n".join((APPROVED, OTHER_RULE, GENERIC_RULE, LATER_EXCEPTION))
 GENERIC_PREFIX = "\n\n".join((APPROVED, GENERIC_RULE, LATER_EXCEPTION))
 LONGER_FIELD = "The steward may use room.accessV2 to copy the register."
+UNNAMED_RULE = "Approved rule: the clerk may copy the register locally."
+WEAK_MULTI = "Condition for this rule: return the register before noon."
+WEAK_MULTI_SOURCE = "\n\n".join((UNNAMED_RULE, WEAK_MULTI, LATER_EXCEPTION))
 
 
 def assess(text, targets, *positions):
@@ -101,6 +105,47 @@ class NarrowQualifierReview(unittest.TestCase):
             got, _ = assess(text, [], 0)
             self.assertEqual(got["claims"][0]["fragment"], APPROVED)
 
+    def test_multi_binding_weak_prefix_cannot_hide_a_named_same_field_qualifier(self):
+        targets = [ANCHOR, OTHER]
+        for tail in ((LATER_EXCEPTION,), (OTHER_RULE, LATER_EXCEPTION),
+                     (WEAK_MULTI, LATER_EXCEPTION)):
+            text = "\n\n".join((UNNAMED_RULE, WEAK_MULTI, *tail))
+            self.assertEqual(assess(text, targets, 0), ({"outcome": "degraded", "claims": []}, []))
+        for tail in ((), (OTHER_RULE,), ("Independent operations.", LATER_EXCEPTION)):
+            text = "\n\n".join((UNNAMED_RULE, WEAK_MULTI, *tail))
+            got, _ = assess(text, targets, 0)
+            self.assertEqual(got["claims"][0]["fragment"], UNNAMED_RULE)
+
+    def test_no_accepted_prefix_omits_a_named_condition_in_the_contiguous_block(self):
+        # Check combinations rather than just one weak/named ordering. Each
+        # paragraph has unique text so a repeated heading cannot hide omission.
+        forms = {
+            "same": "Exception for field room.access: review sample {}.",
+            "other": "Condition for field room.rollout: archive sample {}.",
+            "weak": "Condition for this rule: return sample {}.",
+            "strong": "Condition for this same rule: return sample {}.",
+            "prose": "A separate deliberation concerns sample {}.",
+        }
+        for targets in ([], [ANCHOR], [ANCHOR, OTHER]):
+            for head in (APPROVED, UNNAMED_RULE):
+                for length in range(5):
+                    for labels in product(forms, repeat=length):
+                        rows = [forms[label].format(i) for i, label in enumerate(labels)]
+                        try:
+                            evidence, _ = assess("\n\n".join((head, *rows)), targets, 0)
+                        except Invalid:
+                            continue  # rejecting ambiguous evidence is allowed
+                        if not evidence["claims"]:
+                            continue
+                        quote = evidence["claims"][0]["fragment"]
+                        end = labels.index("prose") if "prose" in labels else len(labels)
+                        description = (targets, head, labels)
+                        for i, label in enumerate(labels):
+                            if label == "same" and i < end:
+                                self.assertIn(rows[i], quote, description)
+                            if label == "other":
+                                self.assertNotIn(rows[i], quote, description)
+
     def test_unbound_field_is_not_a_substring_of_a_longer_source_identifier(self):
         for field in ("room.accessV2", "Newroom.access", "room.access.V2",
                       "room.access-v2", "space.room.access", "Room.access"):
@@ -135,7 +180,7 @@ class NarrowQualifierReview(unittest.TestCase):
 class GitNarrowQualifier(test_partial_review.PartialReview):
     earliest = "2020-06-01"
 
-    def synthetic_ingress(self, name, bound, selected, source=APPROVED + "\r\n\r\n" + CHINESE):
+    def synthetic_ingress(self, name, targets, selected, source=APPROVED + "\r\n\r\n" + CHINESE):
         port = 12347
         ans = iter(["9", "fixture", str(port), "YES", ""])
         Console(self.w, self.scope, ask=lambda _: next(ans), say=lambda _: None).loop()
@@ -143,8 +188,8 @@ class GitNarrowQualifier(test_partial_review.PartialReview):
         p = self.root / (name + ".md")
         p.write_bytes(source.encode("utf-8"))
         options = {"path": p, "external": name}
-        if bound:
-            options["targets"] = [ANCHOR]
+        if targets:
+            options["targets"] = targets
         prev = intake(self.w, self.scope, **options)
         rid = intake(self.w, self.scope, approve=prev["approve"], **options)["receipt"]
         digest = Client(self.w, self.scope, "digest")
@@ -161,7 +206,7 @@ class GitNarrowQualifier(test_partial_review.PartialReview):
         return rid, source, worker.Worker(digest, processor).step(1), stages
 
     def test_single_binding_keeps_verbatim_full_candidate_in_git(self):
-        rid, source, result, stages = self.synthetic_ingress("narrow-bound", True, 0)
+        rid, source, result, stages = self.synthetic_ingress("narrow-bound", [ANCHOR], 0)
         self.assertEqual(result, {"ok": 1})
         book = Workspace(self.w.root).broker.stores["private"].read()
         row, = [c for c in book.claims.values() if c["receipt"] == rid]
@@ -169,7 +214,7 @@ class GitNarrowQualifier(test_partial_review.PartialReview):
         self.assertEqual(stages, ["standing_decisions", "confirm_standing"])
 
     def test_no_binding_selected_condition_keeps_original_pending_and_old_pin_unusable(self):
-        rid, _, result, stages = self.synthetic_ingress("narrow-unbound", False, 1)
+        rid, _, result, stages = self.synthetic_ingress("narrow-unbound", [], 1)
         fresh_w = Workspace(self.w.root)
         book = fresh_w.broker.stores["private"].read()
         self.assertEqual((result, rid in book.queue), ({"degraded": 1}, True))
@@ -184,7 +229,7 @@ class GitNarrowQualifier(test_partial_review.PartialReview):
         result = fresh.call({"action": "check", "day": self.day, "pin": self.pins[ANCHOR]})
         self.assertNotEqual(result["status"], "ready")
 
-    def check_interleaved_conditions_block_task(self, bound, source=INTERLEAVED):
+    def check_interleaved_conditions_block_task(self, targets, source=INTERLEAVED):
         task = "register-check"
         self.owner("submit", expected=self.owner("status")["version"], events=[
             {"id": "begin-register", "op": "task", "data": {
@@ -193,7 +238,7 @@ class GitNarrowQualifier(test_partial_review.PartialReview):
                 "requirements": {ANCHOR: self.old[ANCHOR]}}}])
         before = self.w.broker.stores["private"].read()
         self.assertTrue(status(before, self.scope, task, self.day)["can_confirm"])
-        rid, _, result, stages = self.synthetic_ingress("interleaved", bound, 0, source)
+        rid, _, result, stages = self.synthetic_ingress("interleaved", targets, 0, source)
         self.assertEqual((result, stages), ({"degraded": 1}, ["standing_decisions"]))
         self.w = Workspace(self.w.root)
         book = self.w.broker.stores["private"].read()
@@ -215,16 +260,19 @@ class GitNarrowQualifier(test_partial_review.PartialReview):
                     "confirm": True, "reason": "Try to finish with unresolved conditions"}}])
 
     def test_bound_interleaved_conditions_block_task(self):
-        self.check_interleaved_conditions_block_task(True)
+        self.check_interleaved_conditions_block_task([ANCHOR])
 
     def test_unbound_interleaved_conditions_block_task(self):
-        self.check_interleaved_conditions_block_task(False)
+        self.check_interleaved_conditions_block_task([])
 
     def test_unbound_generic_prefix_holds_later_explicit_condition_and_blocks_task(self):
-        self.check_interleaved_conditions_block_task(False, GENERIC_PREFIX)
+        self.check_interleaved_conditions_block_task([], GENERIC_PREFIX)
+
+    def test_multi_binding_weak_prefix_holds_later_explicit_condition_and_blocks_task(self):
+        self.check_interleaved_conditions_block_task([ANCHOR, OTHER], WEAK_MULTI_SOURCE)
 
     def test_unbound_longer_identifier_requires_owner_field_binding(self):
-        rid, _, result, stages = self.synthetic_ingress("identifier-prefix", False, 0, LONGER_FIELD)
+        rid, _, result, stages = self.synthetic_ingress("identifier-prefix", [], 0, LONGER_FIELD)
         self.assertEqual((result, stages), ({"degraded": 1}, ["standing_decisions"]))
         book = Workspace(self.w.root).broker.stores["private"].read()
         self.assertIn(rid, book.queue)
@@ -238,4 +286,5 @@ def load_tests(loader, _tests, _pattern):
         GitNarrowQualifier("test_bound_interleaved_conditions_block_task"),
         GitNarrowQualifier("test_unbound_interleaved_conditions_block_task"),
         GitNarrowQualifier("test_unbound_generic_prefix_holds_later_explicit_condition_and_blocks_task"),
+        GitNarrowQualifier("test_multi_binding_weak_prefix_holds_later_explicit_condition_and_blocks_task"),
         GitNarrowQualifier("test_unbound_longer_identifier_requires_owner_field_binding")))

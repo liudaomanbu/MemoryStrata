@@ -336,11 +336,14 @@ def _bound_field_qualification(spans, original, pos, anchor, targets):
         named = _BOUND_QUALIFIER.match(following)
         if not named:
             weak = _CONTINUATION.match(following)
-            if weak and (anchor_token.search(first) or re.search(
-                    r"\b(?:this same|that same|the same)\b|同一", weak.group(), re.IGNORECASE)):
-                return None  # likely same decision, but not directly assigned to an exact field
-            # Keep the pre-existing multi-target behavior for weaker, unbound cross-references.
-            # The original remains available for owner review; do not attach text to a guessed field.
+            if weak and (anchor_token.search(first)
+                         or re.search(
+                                 r"\b(?:this same|that same|the same)\b|同一", weak.group(), re.IGNORECASE)
+                         or _qualifier_tail_needs_review(
+                                 spans, end+2, anchor, after_other_field=False)):
+                return None  # same-field continuation cannot be assigned without guessing
+            # Keep the pre-existing multi-target behavior for weak references
+            # not followed by an explicitly named condition for this field.
             break
         other = named.group("english") or named.group("chinese")
         if other not in targets:
