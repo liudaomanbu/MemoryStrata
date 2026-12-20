@@ -14,7 +14,21 @@ function Get-FullLocal([string]$Path) {
     if ($Path -notmatch '^[A-Za-z]:[\\/]' -or $Path.Substring(2).Contains(':')) {
         throw 'Use an explicit absolute local Windows path.'
     }
+    foreach($part in ($Path.Substring(3) -split '[\\/]')){
+        if ($part -and $part -notin '.','..' -and $part -match '[. ]$|[~]'){
+            throw 'Ambiguous Windows path component is not supported.'
+        }
+    }
+    # Normalize trailing separators before creating sibling paths.
     $full=[IO.Path]::GetFullPath($Path)
+    $root=[IO.Path]::GetPathRoot($full)
+    if ($full -ieq $root){throw 'A drive root is not a preview path.'}
+    $full=$full.TrimEnd([char]92,[char]47)
+    foreach($component in $full.Substring($root.Length).Split([char]92)){
+        if ($component -match '[. ]$|[~]' -or $component -match '^(CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(?:\.|$)'){
+            throw 'Ambiguous Windows path component is not supported.'
+        }
+    }
     if ([IO.Path]::GetPathRoot($full) -ieq $full){throw 'A drive root is not an installation, ledger, or staging path.'}
     $parent=$full
     while ($parent){
@@ -75,7 +89,7 @@ function Expand-VerifiedDesktop([string]$Zip,[string]$Destination) {
     } finally {$reader.Dispose()}
     return (Join-Path $Destination 'setup.py')
 }
-function Invoke-SourceGit([string[]]$ArgList) {
+function Invoke-WithCleanGitEnvironment([scriptblock]$Run) {
     $old=@{}
     # These variables can redirect even a Git invocation with an explicit -C.
     $clear=@('GIT_DIR','GIT_WORK_TREE','GIT_COMMON_DIR','GIT_INDEX_FILE',
@@ -89,12 +103,15 @@ function Invoke-SourceGit([string[]]$ArgList) {
     try {
         foreach($name in $clear){if (Test-Path -LiteralPath "Env:$name"){Remove-Item -LiteralPath "Env:$name"}}
         $env:GIT_CONFIG_NOSYSTEM='1'; $env:GIT_CONFIG_GLOBAL='NUL'; $env:GIT_TERMINAL_PROMPT='0'
-        $nativeOptions=@('-C',$SourceDir,'-c','core.autocrlf=false','-c','core.askPass=','-c','credential.helper=','-c','http.lowSpeedLimit=1','-c','http.lowSpeedTime=15')
-        & $Git @nativeOptions @ArgList
-        if ($LASTEXITCODE -ne 0){throw 'Pinned public Git source command failed; no program was selected.'}
+        & $Run
     } finally {
         foreach($name in $old.Keys){if ($null -ne $old[$name]){[Environment]::SetEnvironmentVariable($name,$old[$name])} elseif (Test-Path -LiteralPath "Env:$name"){Remove-Item -LiteralPath "Env:$name"}}
     }
+}
+function Invoke-SourceGit([string[]]$ArgList) {
+        $nativeOptions=@('-C',$SourceDir,'-c','core.autocrlf=false','-c','core.askPass=','-c','credential.helper=','-c','http.lowSpeedLimit=1','-c','http.lowSpeedTime=15')
+        & $Git @nativeOptions @ArgList
+        if ($LASTEXITCODE -ne 0){throw 'Pinned public Git source command failed; no program was selected.'}
 }
 function Get-PinnedSource {
     if (!$Tree){throw 'Source mode also requires the published full Git tree SHA.'}
@@ -118,7 +135,17 @@ if (!$WorkDir) {
 $WorkDir=Get-FullLocal $WorkDir
 $ProgramPath=Get-FullLocal ($WorkDir+'-program')
 $LedgerHome=Get-FullLocal ($WorkDir+'-ledger')
-foreach ($path in $WorkDir,$ProgramPath,$LedgerHome){
+$previewPaths=@($WorkDir,$ProgramPath,$LedgerHome)
+for ($i=0; $i -lt $previewPaths.Count; $i++){
+    for ($j=$i+1; $j -lt $previewPaths.Count; $j++){
+        $a=$previewPaths[$i]; $b=$previewPaths[$j]
+        $comparison=[StringComparison]::OrdinalIgnoreCase
+        if ($a.Equals($b,$comparison) -or $a.StartsWith($b+[char]92,$comparison) -or $b.StartsWith($a+[char]92,$comparison)){
+            throw 'Staging, program and ledger paths must be distinct and non-nested.'
+        }
+    }
+}
+foreach ($path in $previewPaths){
     if (Test-Path -LiteralPath $path){throw 'All three preview paths must be unused; no existing program or ledger may be replaced.'}
 }
 $Python=(Get-Command python -CommandType Application | Select-Object -First 1).Source
@@ -129,6 +156,7 @@ $gitText=& $Git --version
 if ($LASTEXITCODE -or $gitText -notmatch '^git version (\d+)\.(\d+)'){throw 'Git 2.28+ is required.'}
 if ([version]::new([int]$Matches[1],[int]$Matches[2]) -lt [version]'2.28'){throw 'Git 2.28+ is required.'}
 
+Invoke-WithCleanGitEnvironment {
 $SourceDir=Join-Path $WorkDir 'checkout'
 Get-PinnedSource
 $builder=Join-Path $SourceDir 'tools/build_desktop_windows.py'
@@ -148,3 +176,4 @@ if ($status.local_active -isnot [bool] -or $status.local_active -or
     throw 'New preview did not report a paused local ledger with outbound disabled.'
 }
 [pscustomobject]@{product='Desktop-source-preview';commit=$Commit;tree=$Tree;sha256=$PackageSha256;program=$ProgramPath;ledger=$LedgerHome;setup=$Setup;local_active=$status.local_active;outbound_enabled=$status.outbound_enabled} | ConvertTo-Json -Compress
+}

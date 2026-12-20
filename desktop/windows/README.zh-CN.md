@@ -9,23 +9,42 @@
 这是给开发者的本机预览路径，不是 GitHub Release。需要 Windows、PowerShell 7.2+、Python 3.11+、Git 2.28+。从已复审的 GitHub 提交页面取得完整提交与 Git tree 的 40 位标识；入口本身也应来自已审查的固定提交，按下列命令核对后再执行。示例中的两个占位符须替换成已审查的真实值，不能用可变的 main 或把网上内容直接管道给 PowerShell 执行（例如 irm | iex）。
 
 ```powershell
-# 下载入口本身也必须从普通 PowerShell 会话开始，不能继承其他 Git 工作树。
-if (Get-ChildItem Env: | Where-Object Name -match '^GIT_') {
-    throw '请从没有继承 GIT_* 变量的 PowerShell 会话开始，再执行下面的下载命令'
-}
 $commit = '<经复审的完整提交 SHA>'
 $tree = '<同一提交的完整 Git tree SHA>'
 $source = Join-Path $env:LOCALAPPDATA ('MemoryStrata-source-' + [guid]::NewGuid().ToString('N'))
-git -c core.autocrlf=false init $source
-if ($LASTEXITCODE) { throw '无法初始化空下载目录' }
-git -C $source -c core.autocrlf=false fetch --depth=1 https://github.com/liudaomanbu/MemoryStrata.git $commit
-if ($LASTEXITCODE) { throw '无法取得固定提交' }
-$actualCommit = git -C $source rev-parse FETCH_HEAD
-if ($LASTEXITCODE -or $actualCommit -cne $commit) { throw '提交与预期不一致' }
-$actualTree = git -C $source rev-parse 'FETCH_HEAD^{tree}'
-if ($LASTEXITCODE -or $actualTree -cne $tree) { throw 'Git tree 与预期不一致' }
-git -C $source -c core.autocrlf=false checkout --detach $commit
-if ($LASTEXITCODE -or (git -C $source status --porcelain)) { throw '工作副本未通过检查' }
+if (Test-Path -LiteralPath $source) { throw '必须使用未占用的新下载目录' }
+# 隔离 Git 到新路径，不复用其他工作树、配置或凭据。
+$gitNames=@(Get-ChildItem Env:GIT_* | ForEach-Object Name)
+$saved=@{}
+try {
+    foreach($name in $gitNames){
+        $saved[$name]=(Get-Item -LiteralPath "Env:$name").Value
+        Remove-Item -LiteralPath "Env:$name"
+    }
+    $env:GIT_CONFIG_NOSYSTEM='1'
+    $env:GIT_CONFIG_GLOBAL='NUL'
+    $env:GIT_TERMINAL_PROMPT='0'
+    $gitOptions=@('-c','core.autocrlf=false','-c','credential.helper=','-c','core.askPass=')
+    git @gitOptions init $source
+    if ($LASTEXITCODE) { throw '无法初始化空下载目录' }
+    git -C $source @gitOptions fetch --depth=1 https://github.com/liudaomanbu/MemoryStrata.git $commit
+    if ($LASTEXITCODE) { throw '无法取得固定提交' }
+    $actualCommit = git -C $source @gitOptions rev-parse FETCH_HEAD
+    if ($LASTEXITCODE -or $actualCommit -cne $commit) { throw '提交与预期不一致' }
+    $actualTree = git -C $source @gitOptions rev-parse 'FETCH_HEAD^{tree}'
+    if ($LASTEXITCODE -or $actualTree -cne $tree) { throw 'Git tree 与预期不一致' }
+    git -C $source @gitOptions checkout --detach $commit
+    if ($LASTEXITCODE) { throw '签出的工作副本失败' }
+    $status = git -C $source @gitOptions status --porcelain
+    if ($LASTEXITCODE) { throw '无法检查工作副本状态' }
+    if ($status) { throw '工作副本包含未预期文件' }
+}
+finally {
+    foreach($name in 'GIT_CONFIG_NOSYSTEM','GIT_CONFIG_GLOBAL','GIT_TERMINAL_PROMPT'){
+        if(Test-Path -LiteralPath "Env:$name"){Remove-Item -LiteralPath "Env:$name"}
+    }
+    foreach($name in $saved.Keys){Set-Item -LiteralPath "Env:$name" -Value $saved[$name]}
+}
 $entry = Join-Path $source 'tools/install_desktop_windows.ps1'
 $preview = & $entry -Commit $commit -Tree $tree | ConvertFrom-Json
 $preview
