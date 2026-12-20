@@ -282,8 +282,6 @@ _BARE_FIELD_LABEL = re.compile(
 _QUALIFIER_LIST_PREFIX = r"[ \t]*(?:[-+*]|[0-9]{1,3}[.)])[ \t]+"
 _QUALIFIER_LIST_MARKER = re.compile(r"^"+_QUALIFIER_LIST_PREFIX)
 _QUALIFIER_LIST_SIBLING = re.compile(r"^"+_QUALIFIER_LIST_PREFIX, re.MULTILINE)
-_QUALIFIER_FENCE = re.compile(
-    r"^[ \t]*(?P<mark>\x60{3,}|~{3,})(?P<rest>[^\r\n]*)", re.MULTILINE)
 _SOURCE_FENCE = re.compile(
     r"^(?P<quote>(?:[ \t]*>)*)(?P<indent>[ \t]*)"
     r"(?P<item>(?:[-+*]|[0-9]{1,3}[.)])[ \t]+)?"
@@ -299,6 +297,24 @@ def _first_qualification_fence(span):
     return first, bool(first and (first["quote"] or first["item"]))
 
 
+def _fence_indent(found, *, include_item=False):
+    indent = found["indent"]
+    # A blockquote marker can consume one following space before its
+    # contents. List indentation is measured in the remaining container.
+    if found["quote"] and indent.startswith(" "):
+        indent = indent[1:]
+    if include_item:
+        indent += found["item"] or ""
+    return len(indent.expandtabs(4))
+
+
+def _is_fence_close(found, opener, depth, body_indent):
+    mark = found["mark"]
+    return (found["quote"].count(">") == depth and not found["item"]
+            and body_indent <= _fence_indent(found) <= body_indent + 3
+            and len(mark) >= len(opener) and mark[0] == opener[0] and not found["rest"].strip())
+
+
 def _fenced_span_states(spans, original):
     """Align the unchanged passages to original, then mark example-only or mixed passages."""
     if original is None:
@@ -310,16 +326,13 @@ def _fenced_span_states(spans, original):
         if found:
             mark = found["mark"]
             depth = found["quote"].count(">")
-            indent = len(found["indent"].expandtabs(4))
-            item = found["item"]
             if opening:
                 start, opener, opener_depth, item_body = opening
-                if (depth == opener_depth and not item and indent >= item_body
-                        and len(mark) >= len(opener) and mark[0] == opener[0] and not found["rest"].strip()):
+                if _is_fence_close(found, opener, opener_depth, item_body):
                     ranges.append((start, next_offset, True))
                     opening = None
             elif _valid_fence_opener(found):
-                body = len((found["indent"] + item).expandtabs(4)) if item else 0
+                body = _fence_indent(found, include_item=True) if found["item"] else 0
                 opening = (offset, mark, depth, body)
         offset = next_offset
     if opening:
@@ -332,6 +345,8 @@ def _fenced_span_states(spans, original):
         require(start >= cursor, "cannot align fenced evidence")
         cursor = start + len(span)
         for left, right, closed in ranges:
+            if states.get(i) == "blocked":
+                break  # a later terminal example cannot make mixed prose safe
             if left >= cursor or start >= right:
                 continue
             if left <= start:
@@ -343,8 +358,10 @@ def _fenced_span_states(spans, original):
                 states[i] = "leading"
             elif right < cursor and original[right:cursor].strip():
                 states[i] = "blocked"
-            # A fully contained terminal example after prose is handled
-            # by the exact-prefix rule; do not change passage numbering.
+            else:
+                # Prose followed by an exact terminal example. Scope checks
+                # may continue afterward without including the example.
+                states[i] = "terminal"
     return states
 
 
@@ -444,7 +461,7 @@ def _qualifier_tail_needs_review(spans, start, anchor, *, after_other_field=True
             field = named.group("english") or named.group("chinese")
             if field.casefold() == anchor.casefold():
                 return True
-        if has_fence and state != "leading":
+        if has_fence and state not in ("leading", "terminal"):
             return False
     return False
 
@@ -464,9 +481,8 @@ def _prose_before_fence(span):
     if not prefix.endswith((".", "!", "?", "\u3002", "\uff01", "\uff1f")):
         return None
     opening = fence["mark"]
-    for closing in _QUALIFIER_FENCE.finditer(span, fence.end()):
-        mark = closing["mark"]
-        if mark[0] == opening[0] and len(mark) >= len(opening) and not closing["rest"].strip():
+    for closing in _SOURCE_FENCE.finditer(span, fence.end()):
+        if _is_fence_close(closing, opening, 0, 0):
             return prefix if not span[closing.end():].strip() else None
     return None
 
@@ -610,7 +626,7 @@ def _standing_assessment(result, spans, targets, *, original=None, accepted_rows
         exact(row, "anchor when passage")
         anchor, when, pos = row["anchor"], row["when"], row["passage"]
         require(type(pos) is int and 0 <= pos < len(spans), "invalid evidence passage")
-        quote = None if pos in states else _prose_before_fence(spans[pos])
+        quote = None if states.get(pos) in ("example", "blocked", "leading") else _prose_before_fence(spans[pos])
         if targets:
             require(name(anchor) and anchor in targets, "standing decision outside selected field")
         else:
