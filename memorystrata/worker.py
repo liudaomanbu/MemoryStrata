@@ -284,6 +284,70 @@ _QUALIFIER_LIST_MARKER = re.compile(r"^"+_QUALIFIER_LIST_PREFIX)
 _QUALIFIER_LIST_SIBLING = re.compile(r"^"+_QUALIFIER_LIST_PREFIX, re.MULTILINE)
 _QUALIFIER_FENCE = re.compile(
     r"^[ \t]*(?P<mark>\x60{3,}|~{3,})(?P<rest>[^\r\n]*)", re.MULTILINE)
+_SOURCE_FENCE = re.compile(
+    r"^(?P<quote>(?:[ \t]*>)*)(?P<indent>[ \t]*)"
+    r"(?P<item>(?:[-+*]|[0-9]{1,3}[.)])[ \t]+)?"
+    r"(?P<mark>\x60{3,}|~{3,})(?P<rest>[^\r\n]*)(?=\r?$)", re.MULTILINE)
+
+
+def _valid_fence_opener(m):
+    return m["mark"][0] != "\x60" or "\x60" not in m["rest"]
+
+
+def _first_qualification_fence(span):
+    first = next((m for m in _SOURCE_FENCE.finditer(span) if _valid_fence_opener(m)), None)
+    return first, bool(first and (first["quote"] or first["item"]))
+
+
+def _fenced_span_states(spans, original):
+    """Align the unchanged passages to original, then mark example-only or mixed passages."""
+    if original is None:
+        return {}
+    ranges, opening, offset = [], None, 0
+    for line in original.splitlines(keepends=True):
+        next_offset = offset + len(line)
+        found = _SOURCE_FENCE.fullmatch(line.rstrip("\r\n"))
+        if found:
+            mark = found["mark"]
+            depth = found["quote"].count(">")
+            indent = len(found["indent"].expandtabs(4))
+            item = found["item"]
+            if opening:
+                start, opener, opener_depth, item_body = opening
+                if (depth == opener_depth and not item and indent >= item_body
+                        and len(mark) >= len(opener) and mark[0] == opener[0] and not found["rest"].strip()):
+                    ranges.append((start, next_offset, True))
+                    opening = None
+            elif _valid_fence_opener(found):
+                body = len((found["indent"] + item).expandtabs(4)) if item else 0
+                opening = (offset, mark, depth, body)
+        offset = next_offset
+    if opening:
+        ranges.append((opening[0], len(original), False))
+    if not ranges:
+        return {}
+    states, cursor = {}, 0
+    for i, span in enumerate(spans):
+        start = original.find(span, cursor)
+        require(start >= cursor, "cannot align fenced evidence")
+        cursor = start + len(span)
+        for left, right, closed in ranges:
+            if left >= cursor or start >= right:
+                continue
+            if left <= start:
+                states[i] = "example" if closed and cursor <= right else "blocked"
+            elif not closed or (right > cursor and original[cursor:right].strip()):
+                # The initial prose is outside the example. Its label
+                # still establishes whether adjoining fields are relevant,
+                # but the mixed passage itself cannot be selected.
+                states[i] = "leading"
+            elif right < cursor and original[right:cursor].strip():
+                states[i] = "blocked"
+            # A fully contained terminal example after prose is handled
+            # by the exact-prefix rule; do not change passage numbering.
+    return states
+
+
 _BOLD_LABEL_CHARS = r"[^:\r\n\uff1a]{1,180}?"
 _QUALIFIER_BOLD_LABEL = re.compile(
     r"^(?P<mark>\*\*|__)(?P<label>"+_BOLD_LABEL_CHARS
@@ -345,17 +409,23 @@ def _conflicting_field(passage, anchor, targets):
 def _qualifier_list_items(span):
     # Only the scope check walks explicit consecutive Markdown list items.
     # Source passages, model indices, and candidate quotes are unchanged.
-    fence = _QUALIFIER_FENCE.search(span)
+    fence, _ = _first_qualification_fence(span)
     if fence:
         span = span[:fence.start()]
     cuts = [0, *(m.start() for m in _QUALIFIER_LIST_SIBLING.finditer(span) if m.start()), len(span)]
     return [span[left:right].strip() for left, right in zip(cuts, cuts[1:])], fence is not None
 
 
-def _qualifier_tail_needs_review(spans, start, anchor, *, after_other_field=True, skip_initial=True):
+def _qualifier_tail_needs_review(spans, start, anchor, *, after_other_field=True, skip_initial=True, states=None):
     # If the initial qualifier was already resolved, inspect the rest of
     # that paragraph. After a fenced example all following items are new.
+    states = states or {}
     for i, span in enumerate(spans[start:]):
+        state = states.get(start + i)
+        if state == "example":
+            continue
+        if state == "blocked":
+            return True
         items, has_fence = _qualifier_list_items(span)
         if i == 0 and skip_initial:
             items = items[1:]
@@ -374,15 +444,19 @@ def _qualifier_tail_needs_review(spans, start, anchor, *, after_other_field=True
             field = named.group("english") or named.group("chinese")
             if field.casefold() == anchor.casefold():
                 return True
-        if has_fence:
+        if has_fence and state != "leading":
             return False
     return False
 
 
 def _prose_before_fence(span):
-    fence = _QUALIFIER_FENCE.search(span)
+    fence, quoted = _first_qualification_fence(span)
     if not fence:
         return span
+    if quoted:
+        # Don't infer how much of a quotation's example belongs to the
+        # surrounding decision. Keep it pending rather than clipping it.
+        return None
     prefix = span[:fence.start()].rstrip()
     # Only cut a terminal, closed example after a complete sentence.
     # An open fence, a body introduced by a colon, or prose beyond the
@@ -409,16 +483,22 @@ def _linked_quote(spans, original, pos, end, last):
     return original[left:cursor]
 
 
-def _bound_field_qualification(spans, original, pos, anchor, targets):
+def _bound_field_qualification(spans, original, pos, anchor, targets, states=None):
     """An explicitly named adjacent qualifier can constrain a bound decision, not form a new one."""
+    states = states or {}
     first = _prose_before_fence(spans[pos])
     if first is None or _same_rule_reference(first) or _named_qualifier(first):
         return None  # owner must bind this to an actual decision; do not manufacture one
     if first != spans[pos]:
-        return None if _qualifier_tail_needs_review(spans, pos+1, anchor, skip_initial=False) else first
+        return None if _qualifier_tail_needs_review(spans, pos+1, anchor, skip_initial=False, states=states) else first
     anchor_token = re.compile(_field_token(anchor))
     end, last = pos, first
     while end + 1 < len(spans):
+        state = states.get(end+1)
+        if state in ("example", "blocked"):
+            if _qualifier_tail_needs_review(spans, end+1, anchor, skip_initial=False, states=states):
+                return None
+            break
         following = spans[end+1]
         named = _named_qualifier(following)
         if not named:
@@ -427,7 +507,7 @@ def _bound_field_qualification(spans, original, pos, anchor, targets):
                          or re.search(
                                  r"\b(?:this same|that same|the same)\b|同一", weak.group(), re.IGNORECASE)
                          or _qualifier_tail_needs_review(
-                                 spans, end+1, anchor, after_other_field=False)):
+                                 spans, end+1, anchor, after_other_field=False, states=states)):
                 return None  # same-field continuation cannot be assigned without guessing
             # Keep the pre-existing multi-target behavior for weak references
             # not followed by an explicitly named condition for this field.
@@ -436,7 +516,7 @@ def _bound_field_qualification(spans, original, pos, anchor, targets):
         if other not in targets:
             return None  # a selected scope cannot resolve an unbound qualification
         if other != anchor:
-            if _qualifier_tail_needs_review(spans, end+1, anchor):
+            if _qualifier_tail_needs_review(spans, end+1, anchor, states=states):
                 return None  # the candidate's remaining conditions cannot be assigned safely
             break  # explicitly belongs to a different field, so not attached here
         last = _prose_before_fence(following)
@@ -446,7 +526,7 @@ def _bound_field_qualification(spans, original, pos, anchor, targets):
         if end - pos > 2:
             return None
         if last != following:
-            if _qualifier_tail_needs_review(spans, end+1, anchor, skip_initial=False):
+            if _qualifier_tail_needs_review(spans, end+1, anchor, skip_initial=False, states=states):
                 return None
             break
     if end == pos:
@@ -455,17 +535,23 @@ def _bound_field_qualification(spans, original, pos, anchor, targets):
     return quote if quote is not None and len(quote) <= 4096 else None
 
 
-def _same_decision_passage(spans, original, pos, anchor, targets):
+def _same_decision_passage(spans, original, pos, anchor, targets, states=None):
     """Copy adjacent qualification for one selected or independently named field."""
+    states = states or {}
     first = _prose_before_fence(spans[pos])
     if first is None:
         return None
     if targets:
         require(not _same_rule_reference(first), "a qualification is not a standalone decision")
     if first != spans[pos]:
-        return None if _qualifier_tail_needs_review(spans, pos+1, anchor, skip_initial=False) else first
+        return None if _qualifier_tail_needs_review(spans, pos+1, anchor, skip_initial=False, states=states) else first
     end, last = pos, first
     while end + 1 < len(spans):
+        state = states.get(end+1)
+        if state in ("example", "blocked"):
+            if _qualifier_tail_needs_review(spans, end+1, anchor, skip_initial=False, states=states):
+                return None
+            break
         following = spans[end+1]
         named = _named_qualifier(following)
         if named:
@@ -473,7 +559,7 @@ def _same_decision_passage(spans, original, pos, anchor, targets):
             if not name(bound):
                 return None  # not an exact canonical field spelling
             if bound != anchor:
-                if _qualifier_tail_needs_review(spans, end+1, anchor):
+                if _qualifier_tail_needs_review(spans, end+1, anchor, states=states):
                     return None  # interleaved scopes cannot be quoted as a complete decision
                 break
             if not re.search(_field_token(anchor), first):
@@ -483,7 +569,7 @@ def _same_decision_passage(spans, original, pos, anchor, targets):
                 # Keep the legacy handling of a weak reference alone, but it
                 # cannot hide a later explicit condition in the same block.
                 if end != pos or _qualifier_tail_needs_review(
-                        spans, end+1, anchor, after_other_field=False):
+                        spans, end+1, anchor, after_other_field=False, states=states):
                     return None
                 return first
         else:
@@ -493,7 +579,7 @@ def _same_decision_passage(spans, original, pos, anchor, targets):
             return None
         end += 1
         if last != following:
-            if _qualifier_tail_needs_review(spans, end+1, anchor, skip_initial=False):
+            if _qualifier_tail_needs_review(spans, end+1, anchor, skip_initial=False, states=states):
                 return None
             break
     require(end - pos <= 2, "select a smaller complete original")
@@ -519,11 +605,12 @@ def _standing_assessment(result, spans, targets, *, original=None, accepted_rows
             and len(result["claims"]) <= 16, "invalid standing decisions")
     require(result["outcome"] == "ok" or not result["claims"], "unclear report cannot contain proposals")
     rows, held_fields = [], set()
+    states = _fenced_span_states(spans, original)
     for index, row in enumerate(result["claims"]):
         exact(row, "anchor when passage")
         anchor, when, pos = row["anchor"], row["when"], row["passage"]
         require(type(pos) is int and 0 <= pos < len(spans), "invalid evidence passage")
-        quote = _prose_before_fence(spans[pos])
+        quote = None if pos in states else _prose_before_fence(spans[pos])
         if targets:
             require(name(anchor) and anchor in targets, "standing decision outside selected field")
         else:
@@ -543,11 +630,11 @@ def _standing_assessment(result, spans, targets, *, original=None, accepted_rows
             held_fields.add(anchor)
             continue
         if original is not None and len(targets) <= 1:
-            quote = _same_decision_passage(spans, original, pos, anchor, targets)
+            quote = _same_decision_passage(spans, original, pos, anchor, targets, states)
             if quote is not None and _conflicting_field(quote, anchor, targets):
                 quote = None
         elif original is not None and len(targets) > 1:
-            quote = _bound_field_qualification(spans, original, pos, anchor, targets)
+            quote = _bound_field_qualification(spans, original, pos, anchor, targets, states)
         if quote is None:
             held_fields.add(anchor)
             continue
