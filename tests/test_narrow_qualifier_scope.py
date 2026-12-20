@@ -1,0 +1,290 @@
+"""Synthetic checks for explicitly bound conditions under single/absent field selection."""
+from itertools import product
+import unittest
+
+from memorystrata import worker
+from memorystrata.client import Client
+from memorystrata.console import Console
+from memorystrata.intake import intake
+from memorystrata.tasks import status
+from memorystrata.wire import Invalid
+from memorystrata.workspace import Workspace
+
+import test_partial_review
+
+
+ANCHOR = "room.access"
+OTHER = "room.rollout"
+APPROVED = "Field room.access is approved: the clerk may copy the register locally."
+ENGLISH = "Condition for field \x60room.access\x60: only if a steward has checked the seal."
+CHINESE = "\u5b57\u6bb5\u3000\x60room.access\x60\u3000\u7684\u4f8b\u5916\uff1a\u4ec5\u5728\u5ba1\u6838\u5458\u6838\u5bf9\u65f6\u9002\u7528\u3002"
+OTHER_RULE = "Condition for field room.rollout: keep preview copies separate."
+GENERIC_RULE = "Condition for this same rule: return the register before noon."
+LATER_EXCEPTION = "Exception for field room.access: never copy during an audit."
+INTERLEAVED = "\n\n".join((APPROVED, OTHER_RULE, GENERIC_RULE, LATER_EXCEPTION))
+GENERIC_PREFIX = "\n\n".join((APPROVED, GENERIC_RULE, LATER_EXCEPTION))
+LONGER_FIELD = "The steward may use room.accessV2 to copy the register."
+UNNAMED_RULE = "Approved rule: the clerk may copy the register locally."
+WEAK_MULTI = "Condition for this rule: return the register before noon."
+WEAK_MULTI_SOURCE = "\n\n".join((UNNAMED_RULE, WEAK_MULTI, LATER_EXCEPTION))
+
+
+def assess(text, targets, *positions):
+    data = {"outcome": "ok", "claims": [
+        {"anchor": ANCHOR, "when": "unknown", "passage": i} for i in positions]}
+    accepted = []
+    result = worker._standing_assessment(data, worker._passages(text), targets,
+                                         original=text, accepted_rows=accepted)
+    return result, accepted
+
+
+class NarrowQualifierReview(unittest.TestCase):
+    def test_exact_bound_condition_preserved_in_english_and_chinese_scopes(self):
+        for condition in (ENGLISH, CHINESE):
+            source = APPROVED + "\r\n\r\n" + condition
+            for targets in ([ANCHOR], [], [ANCHOR, OTHER]):
+                with self.subTest(source=source, targets=targets):
+                    got, kept = assess(source, targets, 0)
+                    self.assertEqual(kept, [0])
+                    self.assertEqual(got["claims"], [{"anchor": ANCHOR, "when": "unknown",
+                        "fragment": source, "value": source, "grade": "reported"}])
+
+    def test_selected_named_qualifier_never_creates_a_decision_or_closes_its_field(self):
+        for condition in (ENGLISH, CHINESE):
+            source = APPROVED + "\n\n" + condition
+            for targets in ([ANCHOR], [], [ANCHOR, OTHER]):
+                for selected in ((1,), (0, 1), (1, 0)):
+                    with self.subTest(source=source, targets=targets, selected=selected):
+                        got, kept = assess(source, targets, *selected)
+                        self.assertEqual((got, kept), ({"outcome": "degraded", "claims": []}, []))
+
+    def test_preserves_legacy_generic_scope_and_excludes_explicit_other_field(self):
+        generic = "Exception to this same rule: auditors may verify the seal."
+        quote = APPROVED + "\n\n" + generic
+        self.assertEqual(assess(quote, [ANCHOR], 0)[0]["claims"][0]["fragment"], quote)
+        self.assertEqual(assess(quote, [], 0)[0]["claims"][0]["fragment"], APPROVED)
+        with self.assertRaisesRegex(Invalid, "not a standalone decision"):
+            assess(quote, [ANCHOR], 1)
+        for targets in ([ANCHOR], []):
+            got, _ = assess(APPROVED + "\n\n" + OTHER_RULE, targets, 0)
+            self.assertEqual(got["claims"][0]["fragment"], APPROVED)
+
+    def test_keeps_named_extension_pending_if_binding_or_further_scope_is_unclear(self):
+        vague = "A clerk may make local copies."
+        source = vague + "\n\n" + ENGLISH
+        self.assertEqual(assess(source, [ANCHOR], 0)[0], {"outcome": "degraded", "claims": []})
+        wrong = APPROVED + "\n\n" + ENGLISH.replace(ANCHOR, ANCHOR.upper())
+        self.assertEqual(assess(wrong, [ANCHOR], 0)[0], {"outcome": "degraded", "claims": []})
+        tail = "Condition for this same decision: confirm the format."
+        extended = APPROVED + "\n\n" + ENGLISH + "\n\n" + tail
+        self.assertEqual(assess(extended, [ANCHOR], 0)[0]["claims"][0]["fragment"], extended)
+        self.assertEqual(assess(extended, [], 0)[0], {"outcome": "degraded", "claims": []})
+
+    def test_interleaved_explicit_fields_never_truncate_same_field_qualifiers(self):
+        for targets in ([ANCHOR], [], [ANCHOR, OTHER]):
+            for rows in ((ENGLISH, OTHER_RULE, LATER_EXCEPTION), (OTHER_RULE, LATER_EXCEPTION),
+                         (OTHER_RULE, GENERIC_RULE, LATER_EXCEPTION), (OTHER_RULE, GENERIC_RULE)):
+                with self.subTest(targets=targets, rows=rows):
+                    source = "\n\n".join((APPROVED, *rows))
+                    got, kept = assess(source, targets, 0)
+                    self.assertEqual((got, kept), ({"outcome": "degraded", "claims": []}, []))
+            control = "\n\n".join((APPROVED, ENGLISH, OTHER_RULE, "Another deliberation.",
+                                  GENERIC_RULE, LATER_EXCEPTION))
+            got, _ = assess(control, targets, 0)
+            self.assertEqual(got["claims"][0]["fragment"], APPROVED + "\n\n" + ENGLISH)
+
+    def test_unbound_generic_prefix_cannot_hide_a_named_same_field_qualifier(self):
+        for tail in ((LATER_EXCEPTION,), (OTHER_RULE, LATER_EXCEPTION),
+                     (GENERIC_RULE, LATER_EXCEPTION)):
+            text = "\n\n".join((APPROVED, GENERIC_RULE, *tail))
+            self.assertEqual(assess(text, [], 0), ({"outcome": "degraded", "claims": []}, []))
+        got, _ = assess(GENERIC_PREFIX, [ANCHOR], 0)
+        self.assertEqual(got["claims"][0]["fragment"], GENERIC_PREFIX)
+        for tail in ((), (OTHER_RULE,), ("Independent operations.", LATER_EXCEPTION)):
+            text = "\n\n".join((APPROVED, GENERIC_RULE, *tail))
+            got, _ = assess(text, [], 0)
+            self.assertEqual(got["claims"][0]["fragment"], APPROVED)
+
+    def test_multi_binding_weak_prefix_cannot_hide_a_named_same_field_qualifier(self):
+        targets = [ANCHOR, OTHER]
+        for tail in ((LATER_EXCEPTION,), (OTHER_RULE, LATER_EXCEPTION),
+                     (WEAK_MULTI, LATER_EXCEPTION)):
+            text = "\n\n".join((UNNAMED_RULE, WEAK_MULTI, *tail))
+            self.assertEqual(assess(text, targets, 0), ({"outcome": "degraded", "claims": []}, []))
+        for tail in ((), (OTHER_RULE,), ("Independent operations.", LATER_EXCEPTION)):
+            text = "\n\n".join((UNNAMED_RULE, WEAK_MULTI, *tail))
+            got, _ = assess(text, targets, 0)
+            self.assertEqual(got["claims"][0]["fragment"], UNNAMED_RULE)
+
+    def test_no_accepted_prefix_omits_a_named_condition_in_the_contiguous_block(self):
+        # Check combinations rather than just one weak/named ordering. Each
+        # paragraph has unique text so a repeated heading cannot hide omission.
+        forms = {
+            "same": "Exception for field room.access: review sample {}.",
+            "other": "Condition for field room.rollout: archive sample {}.",
+            "weak": "Condition for this rule: return sample {}.",
+            "strong": "Condition for this same rule: return sample {}.",
+            "prose": "A separate deliberation concerns sample {}.",
+        }
+        for targets in ([], [ANCHOR], [ANCHOR, OTHER]):
+            for head in (APPROVED, UNNAMED_RULE):
+                for length in range(5):
+                    for labels in product(forms, repeat=length):
+                        rows = [forms[label].format(i) for i, label in enumerate(labels)]
+                        try:
+                            evidence, _ = assess("\n\n".join((head, *rows)), targets, 0)
+                        except Invalid:
+                            continue  # rejecting ambiguous evidence is allowed
+                        if not evidence["claims"]:
+                            continue
+                        quote = evidence["claims"][0]["fragment"]
+                        end = labels.index("prose") if "prose" in labels else len(labels)
+                        description = (targets, head, labels)
+                        for i, label in enumerate(labels):
+                            if label == "same" and i < end:
+                                self.assertIn(rows[i], quote, description)
+                            if label == "other":
+                                self.assertNotIn(rows[i], quote, description)
+
+    def test_unbound_field_is_not_a_substring_of_a_longer_source_identifier(self):
+        for field in ("room.accessV2", "Newroom.access", "room.access.V2",
+                      "room.access-v2", "space.room.access", "Room.access"):
+            with self.subTest(field=field), self.assertRaises(worker._OwnerFieldNeeded):
+                assess(LONGER_FIELD.replace("room.accessV2", field), [], 0)
+        exact_field = LONGER_FIELD.replace("room.accessV2", "room.access")
+        got, kept = assess(exact_field, [], 0)
+        self.assertEqual((got["claims"][0]["fragment"], kept), (exact_field, [0]))
+
+    def test_unbound_generic_condition_with_field_token_is_not_a_decision(self):
+        condition = "Condition for this same decision: field room.access is restricted to audit days."
+        got, kept = assess(APPROVED + "\n\n" + condition, [], 1)
+        self.assertEqual((got, kept), ({"outcome": "degraded", "claims": []}, []))
+
+    def test_named_extension_does_not_create_a_start_date_or_truncate_later_conditions(self):
+        day = "2030-07-12"
+        qualifier = ENGLISH + f" The condition takes effect on {day}."
+        text = APPROVED + "\r\n\r\n" + qualifier
+        model = object.__new__(worker.LocalModel)
+        model.review_undated = True
+        answers = iter([{"outcome":"ok","claims":[{"anchor":ANCHOR,"passage":0,"when":"unknown"}]},
+                        {"verdict":"confirmed"}])
+        model._exchange = lambda *_args, **_kwargs: next(answers)
+        got = model({"operation":"extract","targets":[ANCHOR],"current":text})["claims"][0]
+        self.assertEqual((got["when"], got["fragment"]), ("unknown", text))
+        third = "\n\nLimit of this same policy: only for audit."
+        too_long = APPROVED + ("\n\n" + ENGLISH) * 2 + third
+        with self.assertRaisesRegex(Invalid,"smaller complete original"):
+            assess(too_long, [ANCHOR], 0)
+
+
+class GitNarrowQualifier(test_partial_review.PartialReview):
+    earliest = "2020-06-01"
+
+    def synthetic_ingress(self, name, targets, selected, source=APPROVED + "\r\n\r\n" + CHINESE):
+        port = 12347
+        ans = iter(["9", "fixture", str(port), "YES", ""])
+        Console(self.w, self.scope, ask=lambda _: next(ans), say=lambda _: None).loop()
+        self.w = Workspace(self.w.root)
+        p = self.root / (name + ".md")
+        p.write_bytes(source.encode("utf-8"))
+        options = {"path": p, "external": name}
+        if targets:
+            options["targets"] = targets
+        prev = intake(self.w, self.scope, **options)
+        rid = intake(self.w, self.scope, approve=prev["approve"], **options)["receipt"]
+        digest = Client(self.w, self.scope, "digest")
+        self.addCleanup(digest.close)
+        processor = worker.LocalModel(digest, port, 5, review_undated=True)
+        stages = []
+        def reply(_p, _body, shape, **_):
+            k = shape["json_schema"]["name"]
+            stages.append(k)
+            if k == "standing_decisions":
+                return {"outcome": "ok", "claims": [{"anchor": ANCHOR, "passage": selected, "when": "unknown"}]}
+            return {"verdict": "confirmed"}
+        processor._exchange = reply
+        return rid, source, worker.Worker(digest, processor).step(1), stages
+
+    def test_single_binding_keeps_verbatim_full_candidate_in_git(self):
+        rid, source, result, stages = self.synthetic_ingress("narrow-bound", [ANCHOR], 0)
+        self.assertEqual(result, {"ok": 1})
+        book = Workspace(self.w.root).broker.stores["private"].read()
+        row, = [c for c in book.claims.values() if c["receipt"] == rid]
+        self.assertEqual((row["fragment"], row["value"], row["when"]), (source, source, "unknown"))
+        self.assertEqual(stages, ["standing_decisions", "confirm_standing"])
+
+    def test_no_binding_selected_condition_keeps_original_pending_and_old_pin_unusable(self):
+        rid, _, result, stages = self.synthetic_ingress("narrow-unbound", [], 1)
+        fresh_w = Workspace(self.w.root)
+        book = fresh_w.broker.stores["private"].read()
+        self.assertEqual((result, rid in book.queue), ({"degraded": 1}, True))
+        self.assertFalse(any(c["receipt"] == rid for c in book.claims.values()))
+        self.assertEqual(stages, ["standing_decisions"])
+        fresh = Client(fresh_w, self.scope)
+        self.addCleanup(fresh.close)
+        live = self.state(fresh, ANCHOR)
+        self.assertEqual(live["status"], "pending")
+        self.assertNotIn("value", live)
+        self.assertNotIn("pin", live)
+        result = fresh.call({"action": "check", "day": self.day, "pin": self.pins[ANCHOR]})
+        self.assertNotEqual(result["status"], "ready")
+
+    def check_interleaved_conditions_block_task(self, targets, source=INTERLEAVED):
+        task = "register-check"
+        self.owner("submit", expected=self.owner("status")["version"], events=[
+            {"id": "begin-register", "op": "task", "data": {
+                "task": task, "phase": "awaiting_evidence", "previous": None,
+                "reason": "Start synthetic task", "goal": "Use the known register rule",
+                "requirements": {ANCHOR: self.old[ANCHOR]}}}])
+        before = self.w.broker.stores["private"].read()
+        self.assertTrue(status(before, self.scope, task, self.day)["can_confirm"])
+        rid, _, result, stages = self.synthetic_ingress("interleaved", targets, 0, source)
+        self.assertEqual((result, stages), ({"degraded": 1}, ["standing_decisions"]))
+        self.w = Workspace(self.w.root)
+        book = self.w.broker.stores["private"].read()
+        self.assertIn(rid, book.queue)
+        self.assertFalse(any(c["receipt"] == rid for c in book.claims.values()))
+        fresh = Client(self.w, self.scope)
+        self.addCleanup(fresh.close)
+        live = self.state(fresh, ANCHOR)
+        self.assertEqual(live["status"], "pending")
+        self.assertNotIn("value", live)
+        self.assertNotIn("pin", live)
+        self.assertNotEqual(fresh.call({
+            "action": "check", "day": self.day, "pin": self.pins[ANCHOR]})["status"], "ready")
+        self.assertEqual(status(book, self.scope, task, self.day)["missing"], [ANCHOR])
+        with self.assertRaisesRegex(Invalid, "acceptance criteria not met"):
+            self.owner("submit", expected=self.owner("status")["version"], events=[
+                {"id": "finish-register", "op": "task", "data": {
+                    "task": task, "phase": "completed", "previous": "begin-register",
+                    "confirm": True, "reason": "Try to finish with unresolved conditions"}}])
+
+    def test_bound_interleaved_conditions_block_task(self):
+        self.check_interleaved_conditions_block_task([ANCHOR])
+
+    def test_unbound_interleaved_conditions_block_task(self):
+        self.check_interleaved_conditions_block_task([])
+
+    def test_unbound_generic_prefix_holds_later_explicit_condition_and_blocks_task(self):
+        self.check_interleaved_conditions_block_task([], GENERIC_PREFIX)
+
+    def test_multi_binding_weak_prefix_holds_later_explicit_condition_and_blocks_task(self):
+        self.check_interleaved_conditions_block_task([ANCHOR, OTHER], WEAK_MULTI_SOURCE)
+
+    def test_unbound_longer_identifier_requires_owner_field_binding(self):
+        rid, _, result, stages = self.synthetic_ingress("identifier-prefix", [], 0, LONGER_FIELD)
+        self.assertEqual((result, stages), ({"degraded": 1}, ["standing_decisions"]))
+        book = Workspace(self.w.root).broker.stores["private"].read()
+        self.assertIn(rid, book.queue)
+        self.assertFalse(any(c["receipt"] == rid for c in book.claims.values()))
+
+
+def load_tests(loader, _tests, _pattern):
+    return unittest.TestSuite((loader.loadTestsFromTestCase(NarrowQualifierReview),
+        GitNarrowQualifier("test_single_binding_keeps_verbatim_full_candidate_in_git"),
+        GitNarrowQualifier("test_no_binding_selected_condition_keeps_original_pending_and_old_pin_unusable"),
+        GitNarrowQualifier("test_bound_interleaved_conditions_block_task"),
+        GitNarrowQualifier("test_unbound_interleaved_conditions_block_task"),
+        GitNarrowQualifier("test_unbound_generic_prefix_holds_later_explicit_condition_and_blocks_task"),
+        GitNarrowQualifier("test_multi_binding_weak_prefix_holds_later_explicit_condition_and_blocks_task"),
+        GitNarrowQualifier("test_unbound_longer_identifier_requires_owner_field_binding")))

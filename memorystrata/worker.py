@@ -305,6 +305,25 @@ def _conflicting_field(passage, anchor, targets):
                for m in re.finditer(_field_token(k), passage, re.IGNORECASE | re.ASCII))
 
 
+def _qualifier_tail_needs_review(spans, start, anchor, *, after_other_field=True):
+    # Inspect only this continuous qualifier block. Do not extend the quote
+    # across another field or guess what a generic reference qualifies.
+    # Without a crossing, look for an explicit same-field qualifier even if
+    # the opening generic reference alone would not be attached.
+    for span in spans[start:]:
+        named = _BOUND_QUALIFIER.match(span)
+        if not named:
+            if not _CONTINUATION.match(span):
+                break
+            if after_other_field:
+                return True
+            continue
+        field = named.group("english") or named.group("chinese")
+        if field.casefold() == anchor.casefold():
+            return True
+    return False
+
+
 def _bound_field_qualification(spans, original, pos, anchor, targets):
     """An explicitly named adjacent qualifier can constrain a bound decision, not form a new one."""
     first = spans[pos]
@@ -317,16 +336,21 @@ def _bound_field_qualification(spans, original, pos, anchor, targets):
         named = _BOUND_QUALIFIER.match(following)
         if not named:
             weak = _CONTINUATION.match(following)
-            if weak and (anchor_token.search(first) or re.search(
-                    r"\b(?:this same|that same|the same)\b|同一", weak.group(), re.IGNORECASE)):
-                return None  # likely same decision, but not directly assigned to an exact field
-            # Keep the pre-existing multi-target behavior for weaker, unbound cross-references.
-            # The original remains available for owner review; do not attach text to a guessed field.
+            if weak and (anchor_token.search(first)
+                         or re.search(
+                                 r"\b(?:this same|that same|the same)\b|同一", weak.group(), re.IGNORECASE)
+                         or _qualifier_tail_needs_review(
+                                 spans, end+2, anchor, after_other_field=False)):
+                return None  # same-field continuation cannot be assigned without guessing
+            # Keep the pre-existing multi-target behavior for weak references
+            # not followed by an explicitly named condition for this field.
             break
         other = named.group("english") or named.group("chinese")
         if other not in targets:
             return None  # a selected scope cannot resolve an unbound qualification
         if other != anchor:
+            if _qualifier_tail_needs_review(spans, end+2, anchor):
+                return None  # the candidate's remaining conditions cannot be assigned safely
             break  # explicitly belongs to a different field, so not attached here
         if not anchor_token.search(first) or _conflicting_field(following, anchor, targets):
             return None
@@ -346,11 +370,36 @@ def _bound_field_qualification(spans, original, pos, anchor, targets):
     return quote if len(quote)<=4096 else None
 
 
-def _same_decision_passage(spans, original, pos):
-    """Copy bounded adjacent qualification verbatim; never recognize approval."""
-    require(not _CONTINUATION.match(spans[pos]), "a qualification is not a standalone decision")
+def _same_decision_passage(spans, original, pos, anchor, targets):
+    """Copy adjacent qualification for one selected or independently named field."""
+    first = spans[pos]
+    if targets:
+        require(not _CONTINUATION.match(first), "a qualification is not a standalone decision")
     end = pos
-    while end + 1 < len(spans) and _CONTINUATION.match(spans[end+1]):
+    while end + 1 < len(spans):
+        following = spans[end+1]
+        named = _BOUND_QUALIFIER.match(following)
+        if named:
+            bound = named.group("english") or named.group("chinese")
+            if not name(bound):
+                return None  # not an exact canonical field spelling
+            if bound != anchor:
+                if _qualifier_tail_needs_review(spans, end+2, anchor):
+                    return None  # interleaved scopes cannot be quoted as a complete decision
+                break
+            if (not re.search(_field_token(anchor), first)
+                    or _conflicting_field(following, anchor, targets)):
+                return None
+        elif _CONTINUATION.match(following):
+            if not targets:
+                # Keep the legacy handling of a weak reference alone, but it
+                # cannot hide a later explicit condition in the same block.
+                if end != pos or _qualifier_tail_needs_review(
+                        spans, end+2, anchor, after_other_field=False):
+                    return None
+                return first
+        else:
+            break
         end += 1
     require(end - pos <= 2, "select a smaller complete original")
     if end == pos:
@@ -390,16 +439,19 @@ def _standing_assessment(result, spans, targets, *, original=None, accepted_rows
             require(name(anchor) and anchor in targets, "standing decision outside selected field")
         else:
             require(name(anchor), "ungrounded standing decision")
+            # The proposal is canonical, but surrounding source characters
+            # can still be part of a longer identifier in either ASCII case.
             if "." not in anchor or not re.search(
-                    r"(?<![a-z0-9._-])"+re.escape(anchor)+r"(?![a-z0-9._-])", quote):
+                    r"(?<![A-Za-z0-9._-])"+re.escape(anchor)+r"(?![A-Za-z0-9._-])", quote):
                 raise _OwnerFieldNeeded("ungrounded standing decision")
         require(when == "unknown" or _whole_source_day(when, quote), "date is not in selected passage")
-        if _conflicting_field(quote, anchor, targets):
+        if (_BOUND_QUALIFIER.match(quote) or (not targets and _CONTINUATION.match(quote))
+                or _conflicting_field(quote, anchor, targets)):
             held_fields.add(anchor)
             continue
-        if original is not None and len(targets) == 1:
-            quote = _same_decision_passage(spans, original, pos)
-            if _conflicting_field(quote, anchor, targets):
+        if original is not None and len(targets) <= 1:
+            quote = _same_decision_passage(spans, original, pos, anchor, targets)
+            if quote is not None and _conflicting_field(quote, anchor, targets):
                 quote = None
         elif original is not None and len(targets) > 1:
             quote = _bound_field_qualification(spans, original, pos, anchor, targets)
