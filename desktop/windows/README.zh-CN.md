@@ -4,6 +4,36 @@
 
 `desktop/windows` 是为仓库新写的本地预览源码，不是从此前的私人桌面外层移植；采用仓库根目录的 MIT 许可证，构建产物包含同一份 `LICENSE`。
 
+## 从 GitHub 固定源码新装
+
+这是给开发者的本机预览路径，不是 GitHub Release。需要 Windows、PowerShell 7.2+、Python 3.11+、Git 2.28+。从已复审的 GitHub 提交页面取得完整提交与 Git tree 的 40 位标识；入口本身也应来自已审查的固定提交，按下列命令核对后再执行。示例中的两个占位符须替换成已审查的真实值，不能用可变的 main 或把网上内容直接管道给 PowerShell 执行（例如 irm | iex）。
+
+```powershell
+# 下载入口本身也必须从普通 PowerShell 会话开始，不能继承其他 Git 工作树。
+if (Get-ChildItem Env: | Where-Object Name -match '^GIT_') {
+    throw '请从没有继承 GIT_* 变量的 PowerShell 会话开始，再执行下面的下载命令'
+}
+$commit = '<经复审的完整提交 SHA>'
+$tree = '<同一提交的完整 Git tree SHA>'
+$source = Join-Path $env:LOCALAPPDATA ('MemoryStrata-source-' + [guid]::NewGuid().ToString('N'))
+git -c core.autocrlf=false init $source
+if ($LASTEXITCODE) { throw '无法初始化空下载目录' }
+git -C $source -c core.autocrlf=false fetch --depth=1 https://github.com/liudaomanbu/MemoryStrata.git $commit
+if ($LASTEXITCODE) { throw '无法取得固定提交' }
+$actualCommit = git -C $source rev-parse FETCH_HEAD
+if ($LASTEXITCODE -or $actualCommit -cne $commit) { throw '提交与预期不一致' }
+$actualTree = git -C $source rev-parse 'FETCH_HEAD^{tree}'
+if ($LASTEXITCODE -or $actualTree -cne $tree) { throw 'Git tree 与预期不一致' }
+git -C $source -c core.autocrlf=false checkout --detach $commit
+if ($LASTEXITCODE -or (git -C $source status --porcelain)) { throw '工作副本未通过检查' }
+$entry = Join-Path $source 'tools/install_desktop_windows.ps1'
+$preview = & $entry -Commit $commit -Tree $tree | ConvertFrom-Json
+$preview
+```
+
+入口会重新验证下载的提交与 tree、构建 ZIP 并核对清单与各成员摘要，使用全新且彼此独立的下载、程序与账本路径，最后执行状态检查。它不覆盖已有程序或账本，也不会自动启用本机操作。通过时 local_active 与 outbound_enabled 均为 false；输出的 sha256 是本机构建产物摘要，不是正式发布校验值。需要启用本机功能、停用或卸载时，使用下文原生命令中相同的参数，将程序和账本路径替换为输出的 program、ledger，并使用输出的 setup 路径。此入口不支持升级、回退、备份恢复或云端连接。
+
+
 ## 开发验证入口
 
 在经过复审且已固定提交的 GitHub 源码检出中，需要 Windows、Python 3.11+ 和 PATH 中的 Git。建议用 `git -c core.autocrlf=false clone …` 以保持源文件字节。对同一源检出、Git 属性和核心构建器，构建使用明确文件清单、固定 ZIP 元数据和已入仓 MIT 许可证：
