@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from . import git_bridge
-from .book import challenges, exact, name, text
+from .book import challenges, date_review_material, exact, name, owner_date_claim_id, text
 from .ledger import effective_time, exact_effective
 from .journal import read_snapshot, same_submission, stable
 from .recall import Lexicon, Navigator, historical_urgent, review_queue, urgent_metadata, urgent_update
@@ -52,18 +52,24 @@ def _date_candidate(w, book, level, scope, data):
     require(not raw.get("authority") and "attachment" not in raw, "owner text proposal required")
     base = "date-"+sha(stable([w.identity, w.policy, level, scope, ticket]))[:44]
     sourced = base+"-source"
+    if "owner_review" in raw:
+        payload = {k: data[k] for k in ("claim", "when", "reason")}
+        event = _stamp(book, scope, sourced, "owner-intake-date", payload)
+        result = {"receipt": sourced, "claim": owner_date_claim_id(sourced), "anchor": anchor, "when": when}
+        if sourced in book.events:
+            return {**result, "status": "already_dated"}
+        draft = _draft(w, book, level, scope, anchor, "unknown")
+        require(ticket == draft["ticket"] and cid in draft["card"]["active"], "stale date review ticket")
+        w.owner_reserved(level, event, expected=book.version)
+        return {**result, "status": "dated_candidate"}
     proposal = base+"-claim"
     # Retain the source and cited wording. The newly checked date is the
     # operator's evidence, not something retroactively attributed to the
     # original source. The two receipts share one lineage, never two votes.
-    material = (f"Operator-verified effective date: {when}\n"
-                f"Source receipt: {pending['receipt']}\n"
-                f"Date evidence: {reason}\n\n{pending['fragment']}")
+    material = date_review_material(pending, when, reason)
     require(len(material) <= 65536, "select a smaller complete quoted passage")
     capture = {"origin": "owner-date-review", "edition": "v1", "text": material, "targets": [anchor],
                "trace": raw.get("trace", pending["receipt"]), "timezone": book.zones[scope, anchor]}
-    if book.owner_only_source(pending["receipt"]):
-        capture["owner_source"] = pending["receipt"]
     cited = {"id": proposal, "anchor": anchor, "when": when, "grade": "reported",
              "kind": pending["kind"], "value": pending["value"],
              "fragment": material if exact_effective(when) else pending["fragment"]}
@@ -211,6 +217,14 @@ def _owner_intake(w, b, level, scope, op, data):
         raw = {"origin": "owner-reserved", "edition": "owner-intake-1", "text": data["source"],
                "targets": [data["anchor"]],
                "owner_review": {"value": data["value"], "rationale": data["rationale"]}}
+        if uid in b.raw and "owner_review" in b.raw[uid]:
+            # Read the original optional zone on retries. A field may have
+            # established its zone after this undated receipt was recorded.
+            zone = b.raw[uid].get("timezone")
+        else:
+            zone = b.zones.get((scope, data["anchor"]))
+        if zone is not None:
+            raw["timezone"] = zone
         event = _stamp(b, scope, uid, "capture", raw)
         if uid in b.events:
             queued = uid in b.queue

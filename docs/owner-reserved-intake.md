@@ -39,8 +39,13 @@ workspace. Substitute the value returned by view for the review ticket.
   nor acceptance of the edited value. Determine an effective date and
   accept facts separately. `dismiss` records the reason and introduces no
   candidate. Neither grants model access. Later date verification retains
-  the raw source's owner-only visibility even on its derived receipt; this
-  does not create a second reserved item. Authorized current facts remain
+  the raw source's owner-only visibility, and atomically derives a checked
+  date from an active nomination while retiring the undated candidate.
+  A dangling derived receipt cannot be submitted independently. Keep any
+  established field timezone through restart, nomination and date review.
+  A new field with no established timezone uses the existing default at
+  first nomination; verify the timezone separately instead of guessing one.
+  This operation does not create a second reserved item. Authorized current facts remain
   distinct from the raw review material. Other pending sources still keep
   their existing block regardless of either decision.
 

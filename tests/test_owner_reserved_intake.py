@@ -13,6 +13,7 @@ from memorystrata.client import Client
 from memorystrata.journal import read_snapshot
 from memorystrata.operator import operate
 from memorystrata.recovery import Kit
+from memorystrata.security import utc
 from memorystrata.wire import FORMAT, OWNER_REVIEW_FORMAT, Invalid, Reuse, Stale
 from memorystrata.worker import Worker
 from memorystrata.workspace import Workspace, default_config
@@ -222,6 +223,134 @@ class OwnerReserved(unittest.TestCase):
         self.assertNotIn("owner_source", self.book().raw[dated_normal["receipt"]])
         self.assertEqual(self.c.call({"action":"source","level":"private",
                                      "receipt":dated_normal["receipt"]})["status"],"ready")
+
+    def nominate(self, rid):
+        view = self.op("owner-intake-view", receipt=rid)
+        self.op("owner-intake-review", receipt=rid, choice="nominate",
+                ticket=view["ticket"], reason=CHECK)
+        return next(r for r in self.book().claims.values() if r["receipt"] == rid)
+
+    def make_zoned_reference(self, field):
+        raw = {"origin":"owner", "edition":"test", "text":"Zoned fictional source",
+               "targets":[field], "timezone":"Asia/Shanghai"}
+        proposal = {"id":"reference-"+field,"anchor":field,"when":"2040-05-01",
+                    "value":raw["text"],"fragment":raw["text"],"grade":"reported"}
+        self.op("submit", expected=self.book().version, events=[
+            {"id":"raw-"+field,"op":"capture","data":raw},
+            {"id":"check-"+field,"op":"assess","data":{"receipt":"raw-"+field,
+                                                       "outcome":"ok","claims":[proposal]}}])
+
+    def test_reserved_timezone_survives_restart_nomination_date_and_restore(self):
+        for field, known_at_intake in (("zoned-early",True),("zoned-late",False)):
+            rid = "edit-"+field
+            if known_at_intake:
+                self.make_zoned_reference(field)
+            self.reserve(rid,field)
+            if not known_at_intake:
+                self.assertNotIn("timezone", self.book().raw[rid])
+                self.make_zoned_reference(field)
+            self.w = Workspace(self.vault)
+            raw_before = deepcopy(self.book().raw[rid])
+            if known_at_intake:
+                self.assertEqual(raw_before["timezone"],"Asia/Shanghai")
+            self.assertEqual(self.reserve(rid,field)["status"],"owner_review_pending")
+            nominated = self.nominate(rid)
+            self.w = Workspace(self.vault)
+            view = self.op("review", anchor=field, when="unknown")
+            args={"anchor":field,"claim":nominated["id"],"ticket":view["ticket"],"reason":CHECK}
+            tip = self.current()
+            with self.assertRaises(Invalid):
+                self.op("date-candidate", when=DAY+"T19:00:00Z", **args)
+            self.assertEqual(self.current(),tip)
+            date = self.op("date-candidate", when=DAY, **args)
+            b = self.book()
+            self.assertEqual(b.raw[rid],raw_before)
+            self.assertEqual(b.raw[date["receipt"]]["timezone"],"Asia/Shanghai")
+            self.assertEqual(b.zones[(SCOPE,field)],"Asia/Shanghai")
+            self.assertEqual(b.events[date["receipt"]]["op"],"owner-intake-date")
+            self.assertEqual(b.claims[date["claim"]]["when"],DAY)
+            self.assertEqual(b.raw["raw-"+field]["timezone"],"Asia/Shanghai")
+            self.assertEqual(b.claims["reference-"+field]["when"],"2040-05-01")
+
+        kitpath,archive=self.root/"tz-kit",self.root/"tz-protected.ms"
+        Kit.create(kitpath,self.w)
+        kit=Kit(kitpath)
+        kit.backup(self.w,archive)
+        restored=self.root/"tz-restore"
+        kit.restore(archive,restored)
+        w=Workspace(restored)
+        self.assertTrue(w.state["paused"])
+        self.assertEqual(w.broker.stores["private"].read().zones,self.book().zones)
+        self.assertEqual(w.broker.stores["private"].read().raw,self.book().raw)
+
+    def test_ordinary_or_standalone_date_submission_cannot_invent_owner_lineage(self):
+        a,b="draft-source","dismissed-source"
+        self.reserve(a,"channel")
+        self.reserve(b,"training-room")
+        v=self.op("owner-intake-view",receipt=b)
+        self.op("owner-intake-review",receipt=b,ticket=v["ticket"],choice="dismiss",reason=CHECK)
+        store=self.w.broker.stores["private"]
+        for source,field in ((a,"channel"),(b,"training-room")):
+            req={"id":"invented-"+source,"op":"capture","data":{"origin":"owner-date-review","edition":"v1",
+                 "text":"Fictional invalid standalone derived excerpt","targets":[field],"owner_source":source}}
+            cut=self.current()
+            with self.assertRaisesRegex(Invalid,"atomic date review"):
+                self.op("submit",expected=self.book().version,events=[req])
+            with self.assertRaisesRegex(Invalid,"atomic date review"):
+                store.commit([{**req,"scope":SCOPE,"at":utc()}],expected=self.book().version)
+            self.assertEqual(self.current(),cut)
+        nominated=self.nominate(a)
+        bad={"id":"ordinary-date","op":"owner-intake-date",
+             "data":{"claim":nominated["id"],"when":DAY,"reason":CHECK}}
+        version=self.book().version
+        cut=self.current()
+        with self.assertRaisesRegex(Invalid,"dedicated"):
+            self.op("submit",expected=version,events=[bad])
+        self.assertEqual(self.current(),cut)
+
+    def test_owner_date_operation_rejects_non_nomination_at_core_boundary(self):
+        ordinary = self.c.call({"action":"suggest","id":"ordinary-undated-fixture","anchor":"zone",
+                                "text":"Fictional excerpt","value":"Fictional claim","day":"unknown"})
+        self.assertEqual(ordinary["status"],"assessed")
+        tip=self.current()
+        with self.assertRaisesRegex(Invalid,"active undated nomination"):
+            self.w.owner_reserved("private",{"id":"unrelated-local-date","scope":SCOPE,
+                                 "at":utc(),"op":"owner-intake-date",
+                                 "data":{"claim":ordinary["claim"],"when":DAY,"reason":CHECK}},
+                                 expected=self.book().version)
+        self.assertEqual(self.current(),tip)
+
+    def test_owner_date_one_replay_event_and_lost_ack_idempotent(self):
+        self.reserve()
+        row=self.nominate("edited-note")
+        card=self.op("review",anchor="channel",when="unknown")
+        args={"anchor":"channel","claim":row["id"],"when":DAY,"reason":CHECK,"ticket":card["ticket"]}
+        cut=self.current()
+        original=git_bridge._publish_git
+        v=self.book().version
+        with patch.object(git_bridge,"_publish_git",side_effect=Invalid("interrupted before the atomic date publication")):
+            with self.assertRaisesRegex(Invalid,"interrupted"):
+                self.op("date-candidate",**args)
+        self.assertEqual(self.current(),cut)
+        self.assertNotIn(row["id"],self.book().removed)
+        self.assertTrue(all("owner_source" not in raw for raw in self.book().raw.values()))
+
+        def committed(*a,**k):
+            original(*a,**k)
+            raise Invalid("lost response after atomic date publication")
+        with patch.object(git_bridge,"_publish_git",side_effect=committed):
+            result=self.op("date-candidate",**args)
+        tip=self.current()
+        self.assertEqual(self.op("date-candidate",**args)["status"],"already_dated")
+        with self.assertRaises(Reuse):
+            self.op("date-candidate",**{**args,"reason":"Changed the retried reason."})
+        b=self.book()
+        self.assertEqual(b.version,v+1)
+        self.assertIn(row["id"],b.removed)
+        self.assertNotIn(result["receipt"],b.queue)
+        self.assertEqual(b.claims[result["claim"]]["receipt"],result["receipt"])
+        self.assertEqual(self.current(),tip)
+        self.assertEqual(self.read("channel")["status"],"absent") # a dated candidate is still not accepted
 
     def test_core_restore_and_existing_client_no_resurrection(self):
         self.seed("channel","wood")

@@ -223,7 +223,9 @@ class Workspace:
             books, stamp = self.broker._snapshot()
             for event in events:
                 scope, data = event["scope"], event["data"]
-                distinct = (event["op"] == "owner-intake-review"
+                require(not (event["op"] == "capture" and type(data) is dict and "owner_source" in data),
+                        "owner-only dated sources require the atomic date review")
+                distinct = (event["op"] in ("owner-intake-review", "owner-intake-date")
                             or event["op"] == "capture" and type(data) is dict and "owner_review" in data)
                 require(distinct == reserved and (not reserved or level == "private"),
                         "owner-reserved intake needs the dedicated private operator entry")

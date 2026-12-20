@@ -167,7 +167,7 @@ def _append(snapshot, head, book, event, *, publish=False, expected_entry=None):
     inspected = event
     data = event.get("data")
     if type(data) is dict and ((event.get("op") == "capture" and {"owner_review", "owner_source"} & data.keys())
-                               or event.get("op") == "owner-intake-review"):
+                               or event.get("op") in ("owner-intake-review", "owner-intake-date")):
         require(head.level == "private", "owner-reserved intake is private-only")
         if event["op"] == "owner-intake-review":
             # The replay layer verifies the digest from the exact raw record.
@@ -189,6 +189,9 @@ def _append(snapshot, head, book, event, *, publish=False, expected_entry=None):
         require(protected(head.level) and event["data"].get("authority") is True,
                 "opaque media requires operator inspection in a restricted partition")
     changed = book.accept(event, publish=publish)
+    if event.get("op") == "owner-intake-date":
+        require(rank(screen(book.raw[event["id"]])) <= rank(head.level),
+                "verified date source requires a higher partition")
     if event.get("op") == "capture" and type(data) is dict and "owner_review" in data:
         # Changed in the same Git ref publication as the first reserved event.
         # Keep it even after a review settles; history still has the new rule.
