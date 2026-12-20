@@ -305,16 +305,19 @@ def _conflicting_field(passage, anchor, targets):
                for m in re.finditer(_field_token(k), passage, re.IGNORECASE | re.ASCII))
 
 
-def _qualifier_tail_needs_review(spans, start, anchor):
-    # Inspect only the continuous qualifier block after a different named
-    # field. Do not extend across it or guess which field a generic reference
-    # modifies. A real prose break ends this block.
+def _qualifier_tail_needs_review(spans, start, anchor, *, after_other_field=True):
+    # Inspect only this continuous qualifier block. Do not extend the quote
+    # across another field or guess what a generic reference qualifies.
+    # Without a crossing, look for an explicit same-field qualifier even if
+    # the opening generic reference alone would not be attached.
     for span in spans[start:]:
         named = _BOUND_QUALIFIER.match(span)
         if not named:
-            if _CONTINUATION.match(span):
+            if not _CONTINUATION.match(span):
+                break
+            if after_other_field:
                 return True
-            break
+            continue
         field = named.group("english") or named.group("chinese")
         if field.casefold() == anchor.casefold():
             return True
@@ -386,9 +389,12 @@ def _same_decision_passage(spans, original, pos, anchor, targets):
                 return None
         elif _CONTINUATION.match(following):
             if not targets:
-                # An unbound source keeps its old behavior for weak references.
-                # Do not end a new explicit expansion with ambiguous scope.
-                return None if end != pos else first
+                # Keep the legacy handling of a weak reference alone, but it
+                # cannot hide a later explicit condition in the same block.
+                if end != pos or _qualifier_tail_needs_review(
+                        spans, end+2, anchor, after_other_field=False):
+                    return None
+                return first
         else:
             break
         end += 1
