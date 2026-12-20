@@ -162,6 +162,10 @@ class ReviewFollowups(unittest.TestCase):
                       {"verdict":"confirmed"})
         claim, = out["claims"]
         self.assertEqual((claim["when"],claim["fragment"]),("unknown",source))
+        wrapped=first+"\n\n"+qualifier.replace("field ","field\r\n    ")
+        out, _=replay(wrapped,[EGRESS,ROLLOUT],[{"anchor":EGRESS,"passage":0,"when":DAY}],
+                      {"verdict":"confirmed"})
+        self.assertEqual((out["claims"][0]["when"],out["claims"][0]["fragment"]),("unknown",wrapped))
         cn=f"\u5b57\u6bb5\u3000\x60{EGRESS}\x60\u3000\u7684\u6761\u4ef6\uff1a\u751f\u6548\u65e5\u671f\u5f85\u5b9a\u3002"
         cn_source=first+"\n\n"+cn
         out, _=replay(cn_source,[EGRESS,ROLLOUT],[{"anchor":EGRESS,"passage":0,"when":DAY}],
@@ -305,6 +309,14 @@ class HeldFieldGitReview(test_partial_review.PartialReview):
                  "previous":"begin-proof","confirm":True,"reason":"Cannot use the unresolved rule"}}])
 
     def test_unscoped_conflict_keeps_entire_receipt_pending(self):
+        self.check_unscoped_conflict("The field {} is approved, but the nearby field {} is still unresolved.")
+
+    def test_unscoped_markdown_with_full_width_field_spacing_stays_pending(self):
+        self.check_unscoped_conflict(
+            "\u5b57\u6bb5\u3000\x60{}\x60 \u5df2\u6838\u51c6\uff0c\u4f46"
+            "\u5b57\u6bb5\u3000\x60{}\x60 \u4ecd\u5f85\u5b9a\u3002")
+
+    def check_unscoped_conflict(self, template):
         from memorystrata.client import Client
         from memorystrata.console import Console
         from memorystrata.tasks import status
@@ -320,7 +332,7 @@ class HeldFieldGitReview(test_partial_review.PartialReview):
         Console(self.w,self.scope,ask=lambda _:next(binding),say=lambda _:None).loop()
         self.w=Workspace(self.w.root)
         source=self.root/"unscoped-mixed.txt"
-        text=f"The field {field} is approved, but the nearby field {independent} is still unresolved."
+        text=template.format(field,independent)
         source.write_text(text+"\n\n"+self.independent,encoding="utf-8")
         opts={"path":source,"external":"unscoped-mixed"}
         preview=test_partial_review.intake(self.w,self.scope,**opts)
@@ -356,6 +368,7 @@ def load_tests(loader, tests, pattern):
         loader.loadTestsFromTestCase(ReviewFollowups),
         HeldFieldGitReview("test_unassignable_change_cannot_be_covered_by_older_row_for_same_field"),
         HeldFieldGitReview("test_unscoped_conflict_keeps_entire_receipt_pending"),
+        HeldFieldGitReview("test_unscoped_markdown_with_full_width_field_spacing_stays_pending"),
     ))
 
 if __name__ == "__main__":

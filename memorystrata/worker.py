@@ -250,23 +250,31 @@ _CONTINUATION = re.compile(
 
 
 _FIELD_SPELLING = r"(?a:[A-Za-z0-9][A-Za-z0-9._-]{0,63})"
+# Whitespace between the label and ID can include full-width spacing
+# and one soft line wrap, but never a blank paragraph or part of the ID.
+_FIELD_SPACE = r"[ \t\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]"
+_FIELD_WRAP = _FIELD_SPACE+r"*\r?\n"+_FIELD_SPACE+r"*"
+_FIELD_GAP = r"(?:"+_FIELD_WRAP+r"|"+_FIELD_SPACE+r"*)"
+_EN_FIELD = r"\bfield(?:"+_FIELD_WRAP+r"|"+_FIELD_SPACE+r"+)"
+_ZH_FIELD = r"\u5b57\u6bb5"+_FIELD_GAP
 _BOUND_QUALIFIER = re.compile(
-    r"^(?:(?:condition|exception|prerequisite|limit) for (?:the )?field\s+"
-    r"(?P<en_tick>\x60?)(?P<english>"+_FIELD_SPELLING+r")(?P=en_tick)\s*[:\uff1a]"
-    r"|\u5b57\u6bb5\s*(?P<cn_tick>\x60?)(?P<chinese>"+_FIELD_SPELLING+r")(?P=cn_tick)"
-    r"\s*\u7684(?:\u6761\u4ef6|\u4f8b\u5916|\u524d\u63d0|\u9650\u5236)\s*[:\uff1a])",
+    r"^(?:(?:condition|exception|prerequisite|limit) for (?:the )?"+_EN_FIELD
+    +r"(?P<en_tick>\x60?)(?P<english>"+_FIELD_SPELLING+r")(?P=en_tick)"+_FIELD_GAP+r"[:\uff1a]"
+    +r"|"+_ZH_FIELD+r"(?P<cn_tick>\x60?)(?P<chinese>"+_FIELD_SPELLING+r")(?P=cn_tick)"
+    +_FIELD_GAP+r"\u7684(?:\u6761\u4ef6|\u4f8b\u5916|\u524d\u63d0|\u9650\u5236)"
+    +_FIELD_GAP+r"[:\uff1a])",
     re.IGNORECASE,
 )
 
 
 _FIELD_LABEL = re.compile(
-    r"(?:\bfield[ \t]+|\u5b57\u6bb5[ \t]*)"
+    r"(?:"+_EN_FIELD+r"|"+_ZH_FIELD+r")"
     r"(?P<tick>\x60?)(?P<id>"+_FIELD_SPELLING+r")(?P=tick)"
     r"(?=$|[^A-Za-z0-9._-])",
     re.IGNORECASE | re.ASCII,
 )
 _BARE_FIELD_LABEL = re.compile(
-    r"^[ \t]*(?:[:=\uff1a]|\b(?:is|was|has|takes?|means)\b|\u662f|\u5df2|\u4e3a)",
+    r"^"+_FIELD_GAP+r"(?:[:=\uff1a]|\b(?:is|was|has|takes?|means)\b|\u662f|\u5df2|\u4e3a)",
     re.IGNORECASE | re.ASCII,
 )
 
