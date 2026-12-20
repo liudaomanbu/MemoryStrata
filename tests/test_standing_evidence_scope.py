@@ -1,5 +1,6 @@
 """Standing extraction regressions: replay fixed synthetic output, never call a model."""
 import unittest
+import test_partial_review
 
 from memorystrata import worker
 
@@ -125,6 +126,174 @@ class BoundQualificationRegression(unittest.TestCase):
                 self.assertEqual(row["when"],expected)
                 self.assertEqual(row["fragment"],ROLLOUT_TEXT+" "+marker)
 
+
+
+class ReviewFollowups(unittest.TestCase):
+    def test_bound_complete_quote_controls_day_but_cannot_supply_a_new_day(self):
+        pre = EGRESS_TEXT + f" The rule takes effect on {DAY}."
+        e = f"Condition for field {EGRESS}: "
+        cases = (
+            (pre, e + f"The rule is no longer effective on {DAY}.", DAY, "unknown"),
+            (pre, e + f"The rule takes effect on {DAY},\r\n only if a review approves.", DAY, "unknown"),
+            (pre, e + "The effective date is contingent on board approval.", DAY, "unknown"),
+            (pre, e + "The rule does not take effect until the owner signs.", DAY, "unknown"),
+            (pre, e + "The authorization was withdrawn.", DAY, "unknown"),
+            (pre, e + "The rule takes effect on 2030-05-06.", DAY, "unknown"),
+            (EGRESS_TEXT, e + f"The rule takes effect on {DAY}.", "unknown", "unknown"),
+            (EGRESS_TEXT + f" The note records {DAY}.", e + f"The rule takes effect on {DAY}.", DAY, "unknown"),
+            (pre, e + "Use this rule only if the source is disposable.", DAY, DAY),
+            (pre, e + "Published on 2030-05-06. Use synthetic evidence only.", DAY, DAY),
+        )
+        for first, extra, reported, expected in cases:
+            with self.subTest(extra=extra, reported=reported, expected=expected):
+                quote=first+"\r\n\r\n"+extra
+                out, seen = replay(quote,[EGRESS,ROLLOUT],[{"anchor":EGRESS,"passage":0,"when":reported}],
+                                   {"verdict":"confirmed"},{"verdict":"explicit"})
+                claim, = out["claims"]
+                self.assertEqual(claim["when"],expected)
+                self.assertEqual((claim["fragment"],claim["value"]),(quote,quote))
+                self.assertEqual(len(seen),2)
+
+    def test_bound_date_remains_selected_first_and_review_receives_whole_quote(self):
+        first=EGRESS_TEXT+f" The rule takes effect on {DAY}."
+        source=first+"\n\n"+f"CoNdItIoN FoR FiElD {EGRESS}: use synthetic inputs."
+        out, seen=replay(source,[EGRESS,ROLLOUT],[{"anchor":EGRESS,"when":"unknown","passage":0}],
+                        {"verdict":"confirmed"},{"verdict":"explicit"})
+        self.assertEqual(out["claims"][0]["when"],DAY)
+        self.assertEqual(seen[-1]["quotation"],source)
+
+    def test_local_line_wrap_cannot_hide_date_negation_or_contingency(self):
+        for first in (
+            f"The rule is not yet\r\neffective on {DAY}.",
+            f"The rule takes effect on {DAY},\n only if the reviewer approves.",
+        ):
+            with self.subTest(first=first):
+                out, seen=replay(first,[EGRESS],[{"anchor":EGRESS,"when":DAY,"passage":0}],
+                                 {"verdict":"confirmed"},{"verdict":"explicit"})
+                self.assertEqual(out["claims"][0]["when"],"unknown")
+                self.assertEqual(len(seen),2)
+
+    def test_explicit_other_or_noncanonical_id_is_not_current_field(self):
+        prefix = "Condition for field "
+        cases = (
+            (ROLLOUT_TEXT, EGRESS),
+            (f"The field {ROLLOUT.upper()} is approved.", EGRESS),
+            (f"The field {EGRESS.upper()} is approved.", EGRESS),
+            (f"The field {EGRESS}.other is approved.", EGRESS),
+            (EGRESS_TEXT+f" This also changes {ROLLOUT}.", EGRESS),
+            (EGRESS_TEXT+"\n\n"+prefix+f"{EGRESS}: This also affects {ROLLOUT.upper()}.", EGRESS),
+            ("The field annual-limit is approved.", EGRESS),
+        )
+        for source, anchor in cases:
+            with self.subTest(source=source):
+                out, _=replay(source,[EGRESS,ROLLOUT],[{"anchor":anchor,"when":"unknown","passage":0}],
+                             {"verdict":"confirmed"})
+                self.assertEqual(out,{"outcome":"degraded","claims":[]})
+        out, _=replay(f"FIELD {EGRESS} is approved.",[EGRESS],[{"anchor":EGRESS,"when":"unknown","passage":0}],
+                     {"verdict":"confirmed"})
+        self.assertEqual(out["claims"][0]["anchor"],EGRESS)
+
+    def test_directly_named_other_field_and_unresolved_same_field_remain_held(self):
+        preserved = "A generic reference to the field must not be treated as a named identifier."
+        out, _=replay(preserved,[EGRESS],[{"anchor":EGRESS,"when":"unknown","passage":0}],
+                      {"verdict":"confirmed"})
+        self.assertEqual(out["claims"][0]["fragment"],preserved)
+        wrong = "The field outside is approved."
+        out, _=replay(wrong,[EGRESS],[{"anchor":EGRESS,"when":"unknown","passage":0}],
+                      {"verdict":"confirmed"})
+        self.assertEqual(out,{"outcome":"degraded","claims":[]})
+        source=EGRESS_TEXT+"\n\n"+ROLLOUT_TEXT+"\n\n"+GENERIC
+        # Explicitly selecting somebody else's evidence blocks the chosen
+        # field even if the same response also includes a plausible row.
+        rows=[{"anchor":EGRESS,"when":"unknown","passage":i} for i in (0,1)]
+        for order in (rows, list(reversed(rows))):
+            out, seen=replay(source,[EGRESS,ROLLOUT],order)
+            self.assertEqual(out,{"outcome":"degraded","claims":[]})
+            self.assertEqual(len(seen),1)
+
+
+class HeldFieldGitReview(test_partial_review.PartialReview):
+    earliest = "2020-06-01"
+    stale_claim = "The field room.access keeps its old rule for routine staff."
+    actual_change = "The field room.access changes its active restriction for tests."
+    adjacent = "Condition for this same decision: verify the separate restriction first."
+    independent = "The field room.rollout is approved for independent inspection."
+
+    def test_unassignable_change_cannot_be_covered_by_older_row_for_same_field(self):
+        from memorystrata.client import Client
+        from memorystrata.console import Console
+        from memorystrata.tasks import status
+        from memorystrata.wire import Invalid
+        from memorystrata.workspace import Workspace
+
+        field, independent = self.old
+        before = {"task":"proof","phase":"awaiting_evidence","previous":None,
+                  "reason":"Start synthetic completion check","goal":"Use current access rule",
+                  "requirements":{field:self.old[field]}}
+        self.owner("submit", expected=self.owner("status")["version"], events=[
+            {"id":"begin-proof","op":"task","data":before}])
+        original=self.w.broker.stores["private"].read()
+        self.assertTrue(status(original,self.scope,"proof",self.day)["can_confirm"])
+        port=12347
+        cli=iter(["9","fixture",str(port),"YES",""])
+        Console(self.w,self.scope,ask=lambda _:next(cli),say=lambda _:None).loop()
+        self.w=Workspace(self.w.root)
+        source=self.root/"duplicate.txt"
+        source.write_text("\n\n".join((self.stale_claim,self.actual_change,self.adjacent,self.independent)),
+                          encoding="utf-8")
+        opts={"path":source,"external":"duplicate","targets":list(self.old)}
+        preview=test_partial_review.intake(self.w,self.scope,**opts)
+        rid=test_partial_review.intake(self.w,self.scope,approve=preview["approve"],**opts)["receipt"]
+        digest=Client(self.w,self.scope,"digest")
+        processor=worker.LocalModel(digest,port,5,review_undated=True)
+        proposals=[{"anchor":k,"when":"unknown","passage":i}
+                   for k,i in ((field,0),(field,1),(independent,3))]
+        calls=[]
+        def exchange(_prompt,payload,shape,**_kw):
+            stage=shape["json_schema"]["name"]
+            calls.append((stage,payload))
+            return ({"outcome":"ok","claims":proposals} if stage=="standing_decisions"
+                    else {"verdict":"confirmed"})
+        processor._exchange=exchange
+        result=worker.Worker(digest,processor).step(1)
+        if result != {"partial":1}:
+            # On the previous PR head this failure shows the real persisted result and
+            # the fresh read, rather than merely failing on the proposal array.
+            fresh=Client(Workspace(self.w.root),self.scope)
+            self.fail(f"worker={result}; queue_has_receipt={rid in self.w.broker.stores['private'].read().queue}; "
+                      f"fresh={self.state(fresh,field)['status']}")
+        self.assertEqual(calls[1][1]["proposed"],proposals[2:])
+        pending=self.w.broker.stores["private"].read().queue[rid]
+        self.assertEqual([c["anchor"] for c in pending["partial_candidates"]],[independent])
+        with self.assertRaises(Invalid):
+            self.owner("partial-review",receipt=rid,anchor=field)
+        review=self.owner("partial-review",receipt=rid,anchor=independent)
+        self.owner("partial-decide",receipt=rid,anchor=independent,ticket=review["ticket"],
+                   choose=review["candidates"][0]["id"],when=self.day,reason="Independent synthetic decision")
+        self.w=Workspace(self.w.root)
+        fresh=Client(self.w,self.scope)
+        row=self.state(fresh,field)
+        self.assertEqual(row["status"],"pending")
+        self.assertNotIn("value",row)
+        self.assertNotIn("pin",row)
+        self.assertNotEqual(fresh.call({"action":"check","day":self.day,"pin":self.pins[field]})["status"],"ready")
+        self.assertEqual(self.state(fresh,independent)["value"],self.independent)
+        b=self.w.broker.stores["private"].read()
+        self.assertIn(rid,b.queue)
+        self.assertEqual(status(b,self.scope,"proof",self.day)["missing"],[field])
+        with self.assertRaisesRegex(Invalid,"acceptance criteria not met"):
+            self.owner("submit",expected=self.owner("status")["version"],events=[
+                {"id":"finish-proof","op":"task","data":{"task":"proof","phase":"completed",
+                 "previous":"begin-proof","confirm":True,"reason":"Cannot use the unresolved rule"}}])
+
+
+def load_tests(loader, tests, pattern):
+    return unittest.TestSuite((
+        loader.loadTestsFromTestCase(StandingDateRoleRegression),
+        loader.loadTestsFromTestCase(BoundQualificationRegression),
+        loader.loadTestsFromTestCase(ReviewFollowups),
+        HeldFieldGitReview("test_unassignable_change_cannot_be_covered_by_older_row_for_same_field"),
+    ))
 
 if __name__ == "__main__":
     unittest.main()
