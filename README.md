@@ -118,3 +118,5 @@ python3 dist/memorystrata.pyz demo
 ## 开发者合成验收
 
 [本机合成边界验收](docs/synthetic-acceptance.md)：用实际本机进程或受控合成输入检查中断恢复、授权失效和向量候选隔离。
+
+**[Windows Desktop 本机源码预览](desktop/windows/README.zh-CN.md)**：仅供开发核验，独立新装并本机人工待审；不提供正式安装发布、外发或旧账本升级。

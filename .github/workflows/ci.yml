@@ -19,17 +19,12 @@ jobs:
             python: '3.11'
           - os: ubuntu-latest
             python: '3.14'
-          - os: windows-latest
-            python: '3.11'
-          - os: windows-latest
-            python: '3.14'
           - os: macos-26
             python: '3.11'
           - os: macos-15-intel
             python: '3.14'
     runs-on: ${{ matrix.os }}
-    # Hosted Windows Git and ZIP tests sometimes need the full prior 12 minutes.
-    timeout-minutes: ${{ matrix.os == 'windows-latest' && 18 || 12 }}
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -43,3 +38,107 @@ jobs:
       - run: python -m memorystrata demo --git
       - run: python tools/build_zipapp.py dist/memorystrata.pyz
       - run: python dist/memorystrata.pyz demo
+
+  win311a:
+    name: "Windows / Python 3.11 / shard 1"
+    runs-on: windows-latest
+    timeout-minutes: 18
+    env:
+      PYTHON_VERSION: '3.11'
+      TEST_SHARD: '1'
+    outputs: &windows_outputs
+      completed: ${{ steps.receipt.outputs.completed }}
+    steps: &windows_steps
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: git --version
+      - run: python -m memorystrata doctor
+      - id: tests
+        run: python -m tools.windows_ci_shard ${{ env.TEST_SHARD }}
+      - id: git-demo
+        if: env.TEST_SHARD == '1'
+        run: python -m memorystrata demo --git
+      - id: zip-build
+        if: env.TEST_SHARD == '1'
+        run: python tools/build_zipapp.py dist/memorystrata.pyz
+      - id: zip-demo
+        if: env.TEST_SHARD == '1'
+        run: python dist/memorystrata.pyz demo
+      - name: Record completed Windows shard
+        id: receipt
+        if: >-
+          success() && steps.tests.outcome == 'success' &&
+          (env.TEST_SHARD == '2' || (env.TEST_SHARD == '1' &&
+          steps.git-demo.outcome == 'success' && steps.zip-build.outcome == 'success' &&
+          steps.zip-demo.outcome == 'success'))
+        run: '"completed=${env:PYTHON_VERSION}/${env:TEST_SHARD}" >> $env:GITHUB_OUTPUT'
+
+  win311b:
+    name: "Windows / Python 3.11 / shard 2"
+    runs-on: windows-latest
+    timeout-minutes: 18
+    env:
+      PYTHON_VERSION: '3.11'
+      TEST_SHARD: '2'
+    outputs: *windows_outputs
+    steps: *windows_steps
+
+  win314a:
+    name: "Windows / Python 3.14 / shard 1"
+    runs-on: windows-latest
+    timeout-minutes: 18
+    env:
+      PYTHON_VERSION: '3.14'
+      TEST_SHARD: '1'
+    outputs: *windows_outputs
+    steps: *windows_steps
+
+  win314b:
+    name: "Windows / Python 3.14 / shard 2"
+    runs-on: windows-latest
+    timeout-minutes: 18
+    env:
+      PYTHON_VERSION: '3.14'
+      TEST_SHARD: '2'
+    outputs: *windows_outputs
+    steps: *windows_steps
+
+  windows-gate-311:
+    name: "windows-latest / Python 3.11"
+    if: ${{ always() }}
+    needs: [win311a, win311b, win314a, win314b]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    env: &windows_gate_inputs
+      WIN311A_RESULT: ${{ needs.win311a.result }}
+      WIN311A_COMPLETED: ${{ needs.win311a.outputs.completed }}
+      WIN311B_RESULT: ${{ needs.win311b.result }}
+      WIN311B_COMPLETED: ${{ needs.win311b.outputs.completed }}
+      WIN314A_RESULT: ${{ needs.win314a.result }}
+      WIN314A_COMPLETED: ${{ needs.win314a.outputs.completed }}
+      WIN314B_RESULT: ${{ needs.win314b.result }}
+      WIN314B_COMPLETED: ${{ needs.win314b.outputs.completed }}
+    steps: &windows_gate_steps
+      - name: Require all four Windows shards to complete
+        run: |
+          test "$WIN311A_RESULT" = success &&
+          test "$WIN311A_COMPLETED" = "3.11/1" &&
+          test "$WIN311B_RESULT" = success &&
+          test "$WIN311B_COMPLETED" = "3.11/2" &&
+          test "$WIN314A_RESULT" = success &&
+          test "$WIN314A_COMPLETED" = "3.14/1" &&
+          test "$WIN314B_RESULT" = success &&
+          test "$WIN314B_COMPLETED" = "3.14/2"
+
+  windows-gate-314:
+    name: "windows-latest / Python 3.14"
+    if: ${{ always() }}
+    needs: [win311a, win311b, win314a, win314b]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    env: *windows_gate_inputs
+    steps: *windows_gate_steps
