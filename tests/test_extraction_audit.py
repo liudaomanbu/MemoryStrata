@@ -93,6 +93,9 @@ class ExtractionAudit(unittest.TestCase):
         raw = self.one("known-model-miss", quote, [REF], settled=False)
         self.one("verified-model-output", "第二份明示规则：" + quote, [REF], settled=False)
         self.one("not-observed-by-model", "另一份便笺只问会议什么时候开始，尚无决定", [], settled=False)
+        operate(self.w, "sample", {"action":"owner-intake-capture", "anchor":"other-field",
+                "id":"manual-input", "source":"A separate fictional note.", "value":"A draft.",
+                "rationale":"Kept the fictional scope."})
         staff = iter(("9", "synthetic-model", "1234", "YES", ""))
         Console(self.w, "sample", ask=lambda _: next(staff), say=lambda _: None).loop()
         w = Workspace(self.w.root)
@@ -115,6 +118,14 @@ class ExtractionAudit(unittest.TestCase):
                                               "complete_slots","missing_slots","unattributed_receipts")],
                          [3,2,1,1,1,1])
         self.assertEqual(first, evaluate(Workspace(w.root), "sample", pinned, model_run=proof))
+        # A real but owner-only input differs from an eligible unobserved input:
+        # it invalidates the mixed plan instead of being counted as unattributed.
+        manual = w.broker.stores["private"].read().raw["manual-input"]
+        mixed = deepcopy(pinned)
+        mixed["cases"].append({"receipt":"manual-input", "channel":"random", "expect":None,
+                               "sha256":sha256(manual["text"].encode()).hexdigest()})
+        with self.assertRaisesRegex(Invalid, "ordinary extraction samples required"):
+            evaluate(Workspace(w.root), "sample", mixed, model_run=proof)
         duplicate = {**proof, "assessments": proof["assessments"] * 2}
         with self.assertRaisesRegex(Invalid, "repeated model assessment"):
             evaluate(w, "sample", pinned, model_run=duplicate)

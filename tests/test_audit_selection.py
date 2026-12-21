@@ -114,3 +114,142 @@ class Selection(unittest.TestCase):
         self.assertNotEqual(call("plan_extraction_audit.py","--manifest",plan,"--out",out).returncode,0)
         self.assertNotEqual(call("plan_extraction_audit.py","--manifest",plan,"--out",self.w.root/"output").returncode,0)
         self.assertEqual(stamp,self.w.broker._snapshot()[1])
+
+
+class ReservedAuditPopulation(unittest.TestCase):
+    """The owner-only path and ordinary extraction have disjoint populations."""
+
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.w = Workspace.create(self.root / "trial", default_config("unit"))
+        self.c = Client(self.w, "unit")
+        self.addCleanup(self.c.close)
+
+    def op(self, action, **args):
+        from memorystrata.operator import operate
+        return operate(self.w, "unit", {"action": action, **args})
+
+    def reserve(self, rid):
+        self.op("owner-intake-capture", id=rid, anchor=rid,
+                source="Fictional original for " + rid, value="Draft for " + rid,
+                rationale="Restated the fictional note.")
+
+    def review(self, rid, choice):
+        card = self.op("owner-intake-view", receipt=rid)
+        self.op("owner-intake-review", receipt=rid, choice=choice, ticket=card["ticket"],
+                reason="Compared this synthetic draft with the note again.")
+
+    def test_population_at_each_review_stage(self):
+        from tools.plan_extraction_audit import inventory
+        uid = self.c.call({"action":"capture", "id":"original", "text":"Ordinary trial."})["receipt"]
+        self.assertEqual(self.c.call({"action":"assess", "level":"private", "id":"ordinary-assessment",
+                                     "receipt":uid, "outcome":"ok", "claims":[]})["status"], "ok")
+        self.reserve("first")
+        self.reserve("second")
+
+        def check():
+            # Reopen from the persisted ledger rather than reusing a cached Book.
+            w = Workspace(self.w.root)
+            spec = inventory(w, "unit")
+            self.assertEqual([r["receipt"] for r in spec["population"]], [uid])
+            spec["population"][0].update(event="case", processor="ordinary", evidence_type="note")
+            spec["policy"].update(random_budget=1, targeted_budget=0, min_judged=1, increase_pp=1)
+            selection, sheet = select(w, "unit", spec)
+            self.assertEqual(selection["population"], 1)
+            self.assertEqual([r["receipt"] for r in sheet["cases"]], [uid])
+            sheet["cases"][0]["expect"] = []
+            self.assertEqual(evaluate(w, "unit", bind_selection(sheet, selection))["groups"]["random"]
+                             ["settled_empty_negatives"], 1)
+            return spec
+
+        check()
+        self.review("second", "dismiss")
+        check()
+        self.review("first", "nominate")
+        check()
+        book = self.w.broker.stores["private"].read()
+        proposal = next(c["id"] for c in book.claims.values() if c["receipt"] == "first")
+        ticket = self.op("review", anchor="first", when="unknown")["ticket"]
+        dated = self.op("date-candidate", anchor="first", when="2040-05-03", claim=proposal,
+                        ticket=ticket, reason="Checked the fictional effective date.")
+        check()
+        ticket = self.op("review", anchor="first", when="2040-05-03")["ticket"]
+        self.op("decide", anchor="first", when="2040-05-03", choose=dated["claim"],
+                ticket=ticket, reason="Made a separate fictional decision.")
+        spec = check()
+        saved = Workspace(self.w.root)
+        book = saved.broker.stores["private"].read()
+        for rid in ("first", "second", dated["receipt"]):
+            with self.subTest(rid=rid):
+                digest = sha256(book.raw[rid]["text"].encode()).hexdigest()
+                old = deepcopy(spec)
+                old["population"].append(dict(old["population"][0], event="old", receipt=rid, sha256=digest))
+                with self.assertRaises(Invalid):
+                    select(saved, "unit", old)
+                hidden = {"receipt":rid,"sha256":digest,"expect":[]}
+                sel, sheet = select(saved, "unit", spec)
+                sel["selected"].append(dict(sel["selected"][0], receipt=rid, sha256=digest))
+                sheet["cases"].append(hidden)
+                with self.assertRaisesRegex(Invalid, "ordinary extraction samples required"):
+                    evaluate(saved, "unit", bind_selection(sheet, sel))
+                raw_plan = {"format":"extraction-audit-v1","cases":[dict(hidden,channel="correction")]}
+                with self.assertRaisesRegex(Invalid, "ordinary extraction samples required"):
+                    evaluate(saved, "unit", raw_plan)
+
+    def test_installed_reserved_only_refuses_without_outputs(self):
+        self.reserve("example")
+        stamp = self.w.broker._snapshot()[1]
+        package = self.root / "bundle.zip"
+        build(package, bundle=True)
+        with ZipFile(package) as archive:
+            archive.extractall(self.root / "installation")
+        kit = self.root / "installation" / "MemoryStrata"
+        def cli(tool, *opts):
+            return sp.run([sys.executable, "-I", str(kit / "tools" / tool), "--program",
+                           str(kit / "memorystrata.pyz"), "--home", str(self.w.root), "--scope", "unit",
+                           *map(str, opts)], cwd=self.root, capture_output=True, timeout=60)
+        out = self.root / "selection"
+        inv = cli("plan_extraction_audit.py", "--inventory", "--out", out)
+        labels = self.root / "labels.json"
+        book = self.w.broker.stores["private"].read()
+        digest = sha256(book.raw["example"]["text"].encode()).hexdigest()
+        labels.write_text(json.dumps({"format":"extraction-audit-v1",
+                          "cases":[{"receipt":"example","sha256":digest,"channel":"random","expect":[]}]}))
+        score = cli("evaluate_extraction.py", "--labels", labels)
+        for result in (inv, score):
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, b"")
+            for marker in ("example", digest, book.raw["example"]["text"]):
+                self.assertNotIn(marker.encode(), result.stderr)
+        self.assertFalse(out.exists())
+        self.assertEqual(Workspace(self.w.root).broker._snapshot()[1], stamp)
+
+        # Add an ordinary control to the *synthetic* trial, then use only the
+        # installed read-only tools, reopening the ledger in every invocation.
+        rid = self.c.call({"action":"capture","id":"normal","text":"Ordinary fictional case."})["receipt"]
+        stamp = Workspace(self.w.root).broker._snapshot()[1]
+        cfg = Workspace(self.w.root).config
+        inv = cli("plan_extraction_audit.py", "--inventory", "--out", out)
+        self.assertEqual(inv.returncode, 0, inv.stderr)
+        spec = json.loads((out / "manifest.json").read_text())
+        self.assertEqual([row["receipt"] for row in spec["population"]], [rid])
+        spec["population"][0].update(event="event-a", processor="ordinary", evidence_type="note")
+        spec["policy"].update(random_budget=1, targeted_budget=0, min_judged=1, increase_pp=1)
+        manifest = self.root / "filled.json"
+        manifest.write_text(json.dumps(spec))
+        chosen = self.root / "chosen"
+        selected = cli("plan_extraction_audit.py", "--manifest", manifest, "--out", chosen)
+        self.assertEqual(selected.returncode, 0, selected.stderr)
+        sheet = json.loads((chosen / "labels.json").read_text())
+        self.assertEqual([row["receipt"] for row in sheet["cases"]], [rid])
+        for f in (out / "manifest.json", chosen / "labels.json", chosen / "selection.json"):
+            payload = f.read_text()
+            for marker in ('"example"', digest, book.raw["example"]["text"]):
+                self.assertNotIn(marker, payload)
+        score = cli("evaluate_extraction.py", "--labels", chosen / "labels.json",
+                    "--selection", chosen / "selection.json")
+        self.assertEqual(score.returncode, 0, score.stderr)
+        self.assertEqual(json.loads(score.stdout)["groups"]["random"]["sampled"], 1)
+        resumed = Workspace(self.w.root)
+        self.assertEqual(resumed.broker._snapshot()[1], stamp)
+        self.assertEqual(resumed.config, cfg)

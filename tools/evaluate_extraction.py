@@ -48,6 +48,10 @@ def evaluate(workspace, scope, plan, *, model_run=None):
                     and digest not in digests and all(ch in "0123456789abcdef" for ch in digest)
                     and channel in CHANNELS,
                     "invalid or duplicate sample")
+            # Known operator-only intake is not an extraction sample, even when a
+            # frozen model run has no assessment for it. Absent ordinary IDs retain
+            # the existing not-received / unattributed semantics.
+            require(not b.owner_only_source(rid), "ordinary extraction samples required")
             receipts.add(rid)
             digests.add(digest)
             totals = groups[channel]
