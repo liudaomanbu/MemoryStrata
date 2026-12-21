@@ -213,12 +213,23 @@ class Workspace:
         """Versioned ordinary control-plane mutation. Never expose to a model."""
         return self._owner_commit(level, events, expected=expected)
 
-    def owner_reserved(self, level, event, *, expected):
-        """Separate one-event operator commit for the human-only intake path."""
-        return self._owner_commit(level, [event], expected=expected, reserved=True)
+    def owner_authority(self, scope):
+        """Trusted owner view lineage, not a credential for client sessions."""
+        return self.identity, self.policy, self.context_epochs.get(scope)
 
-    def _owner_commit(self, level, events, *, expected, reserved=False):
+    def owner_reserved(self, level, event, *, expected, expected_authority=None):
+        """Separate one-event operator commit for the human-only intake path."""
+        return self._owner_commit(level, [event], expected=expected, reserved=True,
+                                  expected_authority=expected_authority)
+
+    def _owner_commit(self, level, events, *, expected, reserved=False, expected_authority=None):
         with locked(self.lockfile):
+            if expected_authority is not None:
+                fresh = Workspace(self.root)
+                scope = events[0]["scope"]
+                if (not fresh.scope_active(scope)
+                        or fresh.owner_authority(scope) != expected_authority):
+                    raise Stale("owner intake authority changed; review again")
             require(self.active() and level in self.paths and type(expected) is int, "inactive or missing level")
             books, stamp = self.broker._snapshot()
             for event in events:

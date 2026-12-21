@@ -49,6 +49,45 @@ workspace. Substitute the value returned by view for the review ticket.
   distinct from the raw review material. Other pending sources still keep
   their existing block regardless of either decision.
 
+## Saving after interactive review
+
+Interactive editors prepare the field with the same private owner admin
+entry point, for example:
+
+```json
+{"action":"owner-intake-prepare","anchor":"trial-room","when":"2030-04-20"}
+```
+
+Display the returned field state from this response, not a previous client
+read combined with a separate status request. The field and its version
+come from one published snapshot. The query time is for this lookup only;
+it is not the effective date of the edited draft. A fact can take effect or expire
+without a new publication. A field shown as absent, pending or withdrawn
+is not a usable fact. A save only records the proposal for owner review;
+before relying on a fact, independently read and verify it at the actual
+use time. A saved basis does not attest current validity.
+
+After the operator reviews the field, excerpt and draft, pass the entire
+returned `basis` unchanged to `owner-intake-capture` for that same field.
+The basis ties the version to the vault identity, policy, scope context
+and target field. It is a local consistency check, not a credential or
+proof of human judgment. Never expose this admin action to model tools.
+
+A publication in the same private partition, even for an unrelated field,
+can stale the preview. A revoked policy or scope context, another vault, or
+a restored copy with a new policy also stales it. If the save is refused,
+present a newly prepared field and ask the operator to review again. Do
+not automatically refresh the version and retry, drop the basis, or use
+the older capture action if the installed core does not support preparation.
+Identical retries in the same still-authorized lineage may report the
+existing receipt without publishing; a changed receipt is refused.
+
+Legacy trusted automation can omit the precondition, or explicitly provide
+only `expected_version` for numeric same-ledger compare-and-swap. A number
+cannot identify a ledger, policy or scope context. Interactive callers
+requiring the stronger guarantee must use the full basis, not this legacy
+path.
+
 ## Compatibility and recovery
 
 The first reserved capture atomically enables the
