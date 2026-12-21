@@ -12,6 +12,9 @@ from .tasks import status
 from .wire import require, sha
 
 
+_DEFAULT_TASK_MODE = object()
+
+
 def _extra_lines(obj):
     if type(obj) is str:
         return max(0, len((obj+"x").splitlines())-1)
@@ -52,10 +55,12 @@ def refresh(client, snapshot, day):
     return {"status": "ready"} if g._live(s, scope) else DENIED.copy()
 
 
-def startup(client, day, *, required=(), lines=8, budget=4096, task=None):
+def startup(client, day, *, required=(), lines=8, budget=4096, task=None, task_mode=_DEFAULT_TASK_MODE):
+    exact_task = task_mode is not _DEFAULT_TASK_MODE
     require(effective_time(day) and type(required) in (list, tuple) and names(list(required)) and
             type(lines) is int and 1 <= lines <= 1000 and type(budget) is int and 1 <= budget <= 1048576
             and (task is None or name(task)), "invalid startup budget")
+    require(not exact_task or (task_mode == "exact" and name(task)), "invalid startup task selection")
     s, scope, g, w = client.session, client.scope, client.gate, client.w
     # Protected workspaces do not keep verified books across requests. Hold
     # this fully verified view only until this startup response is assembled.
@@ -71,20 +76,28 @@ def startup(client, day, *, required=(), lines=8, budget=4096, task=None):
         return guidance
     # Consider only visible partitions. Never disclose their names or an
     # inaccessible task count as part of a general startup scan.
+    runnable = ("planned", "active", "awaiting_evidence")
     task_rows, open_levels = [], []
+    task_matches = 0
     for level, b in books.items():
         if g._access(s, scope, level):
             continue
         if any(b.events[rid]["scope"] == scope for rid in b.queue):
             open_levels.append(level)
         for (domain, uid), t in b.tasks.items():
-            if domain != scope:
+            if domain != scope or (exact_task and uid != task):
                 continue
             if any(g._route(books, scope, key) != [level] for key in t["requirements"]):
                 continue
+            if exact_task:
+                # Count name collisions among visible, routable tasks, even if
+                # one is paused. Unavailable partitions never affect selection.
+                task_matches += 1
+                if t["phase"] not in runnable:
+                    continue
             current = status(b, scope, uid, day)
             phase = current["effective_phase"]
-            if phase not in ("planned", "active", "awaiting_evidence"):
+            if phase not in runnable:
                 continue
             row = {"task": uid, "level": level, "goal": t["goal"], "phase": phase,
                    "missing": current["missing"]}
@@ -100,6 +113,8 @@ def startup(client, day, *, required=(), lines=8, budget=4096, task=None):
         s.taint = baseline
     if found["status"] != "selected":
         return found
+    if exact_task and (task_matches != 1 or not task_rows):
+        return PENDING.copy()
     required_rows = [r for r in found["items"] if r["anchor"] in required or r["status"] == "disputed"]
     optional = [r for r in found["items"] if r["anchor"] not in required and r["status"] != "disputed"]
     # A keyword miss or a capacity cut is not proof a warning is absent.
@@ -111,7 +126,8 @@ def startup(client, day, *, required=(), lines=8, budget=4096, task=None):
             return {"status": "budget_exceeded"}
     key = token_hex(20)
     result = {"status": "selected", "snapshot": key, "guidance": guidance,
-              "items": required_rows, "tasks": [], "pending": bool(open_levels), "truncated": False}
+              "items": required_rows, "tasks": task_rows if exact_task else [],
+              "pending": bool(open_levels), "truncated": False}
 
     def fits():
         units, used = size(result)
@@ -119,7 +135,7 @@ def startup(client, day, *, required=(), lines=8, budget=4096, task=None):
 
     if not fits():
         return {"status": "budget_exceeded"}
-    for field, rows in (("tasks", task_rows[:3]), ("items", optional)):
+    for field, rows in (("tasks", [] if exact_task else task_rows[:3]), ("items", optional)):
         for entry in rows:
             result[field].append(entry)
             if not fits():

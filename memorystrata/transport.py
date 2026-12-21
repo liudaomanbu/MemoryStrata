@@ -25,6 +25,9 @@ HANDOFF = "goal next ruled_out constraints pointers".split()
 def _schema(key):
     if key == "qualifiers":
         return QUALIFIERS
+    if key == "task_mode":
+        return {"type": "string", "enum": ["exact"], "description":
+                "Requires task. Return only the named task; do not substitute another."}
     if key == "mode":
         return {"type": "string", "enum": ["literal", "question"]}
     if key == "terms":
