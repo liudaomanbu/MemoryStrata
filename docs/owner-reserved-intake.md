@@ -49,6 +49,33 @@ workspace. Substitute the value returned by view for the review ticket.
   distinct from the raw review material. Other pending sources still keep
   their existing block regardless of either decision.
 
+### Opt-in local nomination follow-through
+
+Trusted private operator clients can select the guarded review contract
+instead of the ordinary `review` view. Ask for `review` with `anchor`,
+`when` and `owner_nomination: true`. With `when: "unknown"`, select an
+explicit ID from `eligible` in the `date` stage. Present the review and
+its original source locally. Submit `date-candidate` with the chosen
+`claim`, verified effective time, reason, view `ticket`, and
+`guard_version` set to the view's `version`. This only creates a dated
+candidate. Check unknown dates or unclear timezones outside the mutation;
+do not infer them from a capture time.
+
+For a decision, first obtain a new guarded review at the verified effective
+time. Show all evidence (`claims`, including the choices outside
+`eligible`); explicit acceptance must name an eligible dated claim.
+Submit the usual `decide` fields plus `guard_version`. An unrelated
+pending source remains independently pending.
+
+The opt-in view and commit bind the same workspace and private scope,
+including its current authorization generation, field, time, visible
+evidence and publication. Pause, policy changes, scope renewal, or stale
+evidence require the operator to reopen and review again. Never substitute
+an ordinary ticket, fill in a newer version, or silently retry after a
+refusal. For an ambiguous result, reopen to inspect the current state first.
+The guarded interface is separate from legacy callers; older Core versions
+reject the new fields. There is no new ledger format, client or MCP action.
+
 ## Saving after interactive review
 
 Interactive editors prepare the field with the same private owner admin
