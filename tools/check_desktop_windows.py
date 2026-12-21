@@ -84,6 +84,21 @@ field = "building.access"
 decision = "Field: building.access: The test room closes during drills.  "
 exception = "Exception: the assigned staff may remain."
 form = [field, decision, exception, "END SOURCE", "Close access.", "Synthetic fixture."]
+wide = chr(0x3000)
+for invalid in (
+    decision + chr(10) + "Field" + wide + "building.rollout: a different decision.",
+    chr(10)*2 + "Condition: exception only.",
+    chr(10) + wide + "\u4f8b\u5916\uff1a\u4ec5\u6f14\u7ec3\u3002",
+    decision + chr(10) + "\u5b57\u6bb5" + wide + "building.rollout\uff1a\u4ec5\u6f14\u7ec3\u3002",
+):
+    try:
+        desktop.original_draft(invalid, field)
+    except ValueError:
+        pass
+    else:
+        raise RuntimeError("mixed field or leading qualifier accepted")
+literal = chr(10)*2 + "Field" + wide + field + ": original decision." + wide + "  "
+require(desktop.original_draft(literal, field) == literal)
 client = Client(workspace, desktop.SCOPE)
 try:
     future = "2099-05-01"
@@ -163,6 +178,30 @@ result, screen = compose([*form, "SAVE COMPLETE DRAFT", "RETRY SAME DRAFT"], los
 require(result["status"] == "owner_review_pending" and len(attempts) == 2 and attempts[0] == attempts[1])
 require(committed == [published()])
 require(len(request("owner-intake-list")["receipts"]) == 4)
+
+# Hide both receipts after handing each request to the real operator. Send
+# the same frozen ID and basis twice, then inspect the actual console text.
+attempts.clear()
+committed.clear()
+def lose_both(action, **values):
+    result = request(action, **values)
+    if action == "owner-intake-capture":
+        attempts.append(values.copy())
+        committed.append(published())
+        raise OSError("synthetic response lost")
+    return result
+
+screen = StringIO()
+with (redirect_stdout(screen), patch.object(desktop, "owner_commands", return_value=lose_both),
+      patch.object(sys.stdin, "isatty", return_value=True), patch.object(screen, "isatty", return_value=True),
+      patch("builtins.input", side_effect=["7", *form, "SAVE COMPLETE DRAFT", "RETRY SAME DRAFT", ""])):
+    desktop.console(program, ledger)
+require(len(attempts) == 2 and attempts[0] == attempts[1])
+require(len(committed) == 2 and committed[0] == committed[1] == published())
+seen = screen.getvalue()
+require(attempts[0]["id"] in seen and "menu 2" in seen and "not saved" not in seen)
+listed = [row["receipt"] for row in request("owner-intake-list")["receipts"]]
+require(len(listed) == 5 and listed.count(attempts[0]["id"]) == 1)
 
 feed = iter(form)
 actions = []

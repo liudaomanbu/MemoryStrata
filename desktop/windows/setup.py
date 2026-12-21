@@ -172,6 +172,10 @@ class DraftStale(ValueError):
     """Prepared owner intake no longer represents the reviewed state."""
 
 
+class ReceiptUnconfirmed(ValueError):
+    """A save was attempted, but its outcome could not be determined."""
+
+
 def owner_commands(program, home):
     """Return a closure pinned to this installation, vault and native policy."""
     separate(program, home)
@@ -231,12 +235,14 @@ def original_draft(source, field):
     # backtick/tilde fence also refuses same-line code with trailing prose.
     if re.search(r'\x60|~~~|(?m:^[ \t]*(?:>|(?:[-+*]|\d+[.)])[ \t]+)|^(?:    |\t))', source):
         raise ValueError("paste a standalone plain-text decision, not a code or list fragment")
-    if re.search(r"(?im)^[ \t]*(?:condition\b|exception\b|unless\b|provided that\b|条件|例外|除非)",
-                 source.split("\n", 1)[0]):
+    # Normalize only for recognition. Store and display the original source.
+    recognized = source.replace("\u3000", " ")
+    first = next((line for line in recognized.splitlines() if line.strip()), "")
+    if re.match(r"(?i)^[ \t]*(?:condition\b|exception\b|unless\b|provided that\b|条件|例外|除非)", first):
         raise ValueError("paste the decision together with its conditions")
-    references = list(re.finditer(r"(?i)\bfield(?:[ \t]+|(?=[：:]))|字段", source))
+    references = list(re.finditer(r"(?i)\bfield(?:[ \t]+|(?=[：:]))|字段", recognized))
     for mention in references:
-        tail = source[mention.end():]
+        tail = recognized[mention.end():]
         bound = re.match(r"[ \t\u3000]*[:：]?[ \t\u3000]*([A-Za-z0-9][A-Za-z0-9._-]*)[ \t\u3000]*(?=[:：]|的条件|的例外)", tail)
         if not bound or bound[1] != field:
             raise ValueError("ambiguous or different field; manually select one complete standalone decision")
@@ -292,13 +298,13 @@ def compose_original(request):
         except DraftStale:
             refreshed = True
         except OSError:
-            print("The receipt could not be confirmed. It may already have been recorded.")
+            print(f"Receipt {receipt} was not confirmed and may already exist.")
             if input("Type RETRY SAME DRAFT to check the same receipt once: ") != "RETRY SAME DRAFT":
-                return None
+                raise ReceiptUnconfirmed(receipt) from None
             try:
                 return request("owner-intake-capture", **frozen)
-            except (DraftStale, OSError, ValueError):
-                raise ValueError("receipt remains unconfirmed; check pending drafts before starting again") from None
+            except (OSError, ValueError):
+                raise ReceiptUnconfirmed(receipt) from None
 
 
 def console(program, home):
@@ -320,6 +326,8 @@ def console(program, home):
         elif command == "7":
             try:
                 result = compose_original(request)
+            except ReceiptUnconfirmed as exc:
+                print(f"Receipt {exc} remains unconfirmed; use menu 2 to check first. Do not resubmit blindly.")
             except ValueError as exc:
                 print("Owner draft not saved:", exc)
             else:
