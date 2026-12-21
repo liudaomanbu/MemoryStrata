@@ -167,6 +167,26 @@ def manage(program, home, command):
         return {"local_active": workspace.active(), "outbound_enabled": False}
 
 
+def read_local_field(workspace, authority, *, anchor, when):
+    """Read through the configured local client, with no persistent session."""
+    if (authority is None or workspace.owner_authority(SCOPE) != authority
+            or not workspace.scope_active(SCOPE)):
+        raise ValueError("field lookup session is stale or unsupported")
+    from memorystrata.client import Client
+
+    client = Client(workspace, SCOPE, profile="local")
+    try:
+        result = client.call({"action": "read", "anchor": anchor, "day": when})
+    finally:
+        client.close()
+    if not workspace.scope_active(SCOPE):
+        raise ValueError("field lookup session changed during read")
+    # Do not pass pins, evidence, sources or other authority to the terminal.
+    return {k: result[k] for k in (
+        "status", "reason", "action_status", "value", "kind", "from", "until", "timezone",
+    ) if k in result}
+
+
 def owner_commands(program, home):
     """Return a closure pinned to this installation, vault and native policy."""
     separate(program, home)
@@ -183,6 +203,8 @@ def owner_commands(program, home):
         if not first.active():
             raise ValueError("local workspace is paused")
         policy, identity = first.policy, first.identity
+        lineage = getattr(first, "owner_authority", None)
+        lookup_authority = lineage(SCOPE) if lineage is not None else None
 
     def request(action, **kwargs):
         with locked(control):
@@ -191,6 +213,8 @@ def owner_commands(program, home):
             check_binding(program, home, current, configuration, installation)
             if current.identity != identity or current.policy != policy or not current.active():
                 raise ValueError("desktop session is stale; reopen the console")
+            if action == "lookup-local-field":
+                return read_local_field(current, lookup_authority, **kwargs)
             return operate(current, SCOPE, {"action": action, **kwargs})
 
     return request
@@ -205,7 +229,7 @@ def field_lookup_text(row):
 
 
 def lookup_local_field(request, *, ask=input, show=print):
-    """Inspect one local point in time; never display or use the save basis."""
+    """Inspect one local point in the formal restricted read view."""
     try:
         from memorystrata.book import name
         from memorystrata.ledger import ZONE, effective_time
@@ -223,17 +247,14 @@ def lookup_local_field(request, *, ask=input, show=print):
             show("Invalid time. Use YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ.")
             return
 
-        result = request("owner-intake-prepare", anchor=anchor, when=when)
-        if result["status"] != "owner_capture_prepared":
-            raise ValueError("no current field view")
-        field, basis = result["field"], result["basis"]
-        if (type(field) is not dict or type(basis) is not dict or basis["when"] != when
-                or type(field["version"]) is not int or field["version"] < 0
-                or type(basis["version"]) is not int or field["version"] != basis["version"]):
-            raise ValueError("inconsistent field view")
+        field = request("lookup-local-field", anchor=anchor, when=when)
+        if type(field) is not dict:
+            raise ValueError("no current authorized field view")
         status = field["status"]
         if status not in ("ready", "absent", "pending", "disputed", "withdrawn"):
-            raise ValueError("unsupported field status")
+            raise ValueError("unavailable field status")
+        if status == "ready" and field.get("action_status"):
+            raise ValueError("unavailable field with unresolved action status")
         shown = {"field": anchor, "query_time": when, "status": status}
         if status == "ready":
             start, end, zone, value = (field[k] for k in ("from", "until", "timezone", "value"))
@@ -244,8 +265,8 @@ def lookup_local_field(request, *, ask=input, show=print):
                     or field["kind"] not in ("state", "event", "pattern")):
                 raise ValueError("incomplete or inapplicable ready field")
             shown.update(value=value, valid_from=start, valid_until=end, timezone=zone)
-        elif status == "pending" and field.get("reason") == "time_precision_required":
-            shown["reason"] = "time_precision_required"
+        elif status == "pending" and field.get("reason") in ("time_precision_required", "verify_change"):
+            shown["reason"] = field["reason"]
         show(field_lookup_text(shown))
         show("Local view using current knowledge at the requested time; not authorization to act.")
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, ImportError):

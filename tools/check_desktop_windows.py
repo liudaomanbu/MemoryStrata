@@ -69,6 +69,7 @@ desktop.manage(root, home, "enable-local")
 request = desktop.owner_commands(root, home)
 refused(lambda: desktop.owner_commands(other, home))
 from memorystrata.git_bridge import pinned_snapshot
+from memorystrata.workspace import Workspace
 
 ledger = home / "private"
 at = "2040-06-02T05:30:02Z"
@@ -102,7 +103,8 @@ def snapshot():
     return (pinned_snapshot(ledger / "private.git"), (ledger / "current.json").read_bytes(),
             request("owner-intake-list"))
 
-def menu(field, when=None, *, use=request):
+def menu(field, when=None, *, use=None):
+    use = request if use is None else use
     out, operations = [], []
     answers = iter((field,) if when is None else (field, when))
     def guarded(action, **data):
@@ -116,7 +118,9 @@ unchanged = snapshot()
 row, out, operations = menu("trial.channel",at)
 require(row == {"field":"trial.channel","query_time":at,"status":"ready","value":chosen,
                 "valid_from":at,"valid_until":later,"timezone":"UTC"})
-require(operations == [("owner-intake-prepare", {"anchor":"trial.channel","when":at})])
+require(operations == [("lookup-local-field", {"anchor":"trial.channel","when":at})])
+filtered = request("lookup-local-field", anchor="trial.channel", when=at)
+require(not {"pin", "evidence", "review", "basis", "proof"} & filtered.keys())
 require(chosen in out[0] and "not authorization to act" in out[1])
 require(not any(marker in out[0] for marker in ("basis","proof","sources","review","version",
                "PRIVATE_ORIGINAL_MARKER","FUTURE_VALUE_MARKER","INDEPENDENT_VALUE_MARKER")))
@@ -143,21 +147,67 @@ require("PENDING_VALUE_MARKER" not in " ".join(pending[1]))
 require(menu("trial.independent",at)[0]["value"]=="INDEPENDENT_VALUE_MARKER")
 require(snapshot()==pending_state)
 
+# Only exercise the corrected menu. Capture, nominate, date and accept are
+# legitimate setup actions on this fictional fixture, not part of the lookup.
+reviewed = request("owner-intake-view", receipt="unresolved")
+request("owner-intake-review", receipt="unresolved", choice="nominate",
+        reason="Checked the original fictional wording.", ticket=reviewed["ticket"])
+undated = request("review", anchor="trial.channel", when="unknown")
+nomination = next(row["id"] for row in undated["claims"] if row["receipt"]=="unresolved")
+
+def require_guarded():
+    before_lookup = snapshot()
+    blocked, lines, observed = menu("trial.channel", at)
+    require(blocked == {"field":"trial.channel","query_time":at,"status":"pending",
+                        "reason":"verify_change"})
+    require(len(observed)==1 and "PENDING_VALUE_MARKER" not in " ".join(lines)
+            and chosen not in " ".join(lines))
+    require(menu("trial.independent",at)[0]["value"]=="INDEPENDENT_VALUE_MARKER")
+    require(snapshot()==before_lookup)
+
+require_guarded()
+dated = request("date-candidate", anchor="trial.channel", claim=nomination, when=at,
+                ticket=undated["ticket"], reason="Compared the time to the fictional schedule.")
+require_guarded()
+decision = request("review", anchor="trial.channel", when=at)
+request("decide", anchor="trial.channel", when=at, choose=dated["claim"], ticket=decision["ticket"],
+        reason="Confirmed the changed fictional decision after separate review.")
+approved_state = snapshot()
+require(menu("trial.channel",at)[0]["value"]=="PENDING_VALUE_MARKER")
+require(snapshot()==approved_state)
+
 def old_core(action, **kw):
     raise ValueError("unsupported owner action")
 require(menu("trial.channel",at,use=old_core)[0] is None)
 def unusable(action, **kw):
-    return {"status":"owner_capture_prepared","basis":{"version":1,"when":at,"proof":"NEVER_SHOW"},
-            "field":{"status":"ready","version":1,"value":"NEVER_SHOW",
-                     "kind":"state","timezone":"UTC","from":later,"until":None}}
+    return {"status":"ready","value":"NEVER_SHOW","pin":"NEVER_SHOW",
+            "kind":"state","timezone":"UTC","from":later,"until":None}
 row, out, calls = menu("trial.channel",at,use=unusable)
 require(row is None and len(calls)==1 and "NEVER_SHOW" not in " ".join(out))
-require(snapshot()==pending_state)
+def no_authority(action, **kw):
+    return {"status":"denied","value":"NEVER_SHOW"}
+require(menu("trial.channel",at,use=no_authority)[0] is None)
+require(snapshot()==approved_state)
 
 invis = [chr(27),chr(0x85),chr(0x202e),chr(0x2028),chr(0x2067)]
 visible = desktop.field_lookup_text({"value":"安全中文"+"".join(invis)})
 require("安全中文" in visible and not any(ch in visible for ch in invis))
 require(all((chr(92)+f"u{ord(ch):04x}") in visible for ch in invis))
+
+# An ordinary authorized test-fixture context change does not alter the
+# policy ID or publication. The old corrected menu still refuses the query.
+old = Workspace(ledger)
+require(old.rotate_context(desktop.SCOPE))
+now = Workspace(ledger)
+require(old.policy == now.policy and old.owner_authority(desktop.SCOPE) != now.owner_authority(desktop.SCOPE))
+rotated_state = snapshot()
+require(rotated_state[0] == approved_state[0] and rotated_state[2] == approved_state[2])
+require(menu("trial.independent",at)[0] is None and snapshot()==rotated_state)
+if "INDEPENDENT_VALUE_MARKER" in " ".join(menu("trial.independent",at)[1]):
+    raise RuntimeError("old lookup returned a value")
+request = desktop.owner_commands(root, home)
+require(menu("trial.independent",at)[0]["value"]=="INDEPENDENT_VALUE_MARKER")
+require(snapshot()==rotated_state)
 
 desktop.manage(root, home, "pause-local")
 paused_tip = pinned_snapshot(ledger / "private.git")
