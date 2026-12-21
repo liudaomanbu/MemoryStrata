@@ -78,23 +78,22 @@ def startup(client, day, *, required=(), lines=8, budget=4096, task=None, task_m
     # inaccessible task count as part of a general startup scan.
     runnable = ("planned", "active", "awaiting_evidence")
     task_rows, open_levels = [], []
-    task_matches = 0
-    for level, b in books.items():
-        if g._access(s, scope, level):
-            continue
+    visible_books = [(level, b) for level, b in books.items() if not g._access(s, scope, level)]
+    # A task that cannot currently resume is still part of a visible name
+    # collision. Check uniqueness before inspecting routes or phases.
+    unique = not exact_task or sum((scope, task) in b.tasks for _, b in visible_books) == 1
+    for level, b in visible_books:
         if any(b.events[rid]["scope"] == scope for rid in b.queue):
             open_levels.append(level)
+        if not unique:
+            continue
         for (domain, uid), t in b.tasks.items():
             if domain != scope or (exact_task and uid != task):
                 continue
             if any(g._route(books, scope, key) != [level] for key in t["requirements"]):
                 continue
-            if exact_task:
-                # Count name collisions among visible, routable tasks, even if
-                # one is paused. Unavailable partitions never affect selection.
-                task_matches += 1
-                if t["phase"] not in runnable:
-                    continue
+            if exact_task and t["phase"] not in runnable:
+                continue
             current = status(b, scope, uid, day)
             phase = current["effective_phase"]
             if phase not in runnable:
@@ -113,7 +112,7 @@ def startup(client, day, *, required=(), lines=8, budget=4096, task=None, task_m
         s.taint = baseline
     if found["status"] != "selected":
         return found
-    if exact_task and (task_matches != 1 or not task_rows):
+    if exact_task and not task_rows:
         return PENDING.copy()
     required_rows = [r for r in found["items"] if r["anchor"] in required or r["status"] == "disputed"]
     optional = [r for r in found["items"] if r["anchor"] not in required and r["status"] != "disputed"]

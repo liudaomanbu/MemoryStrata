@@ -101,6 +101,45 @@ class ExactStartup(unittest.TestCase):
         self.assertEqual(high.session.snapshots, {})
         self.assertEqual(list(c.session.snapshots), [low["snapshot"]])
 
+    def test_exact_collision_is_not_resolved_by_dependency_routing(self):
+        cfg = default_config("unit")
+        cfg["levels"].append("sensitive")
+        cfg["admitted"] = True
+        cfg["profiles"]["high"] = {**cfg["profiles"]["local"], "clearance":"sensitive",
+                                   "model_limit":"sensitive", "environment_limit":"sensitive",
+                                   "automatic":"sensitive"}
+        w, low = self.init(cfg)
+        high = Client(w, "unit", "high")
+        self.addCleanup(high.close)
+        w.owner("private", [task("ordinary-alpha", "alpha", goal="First independent task")], expected=0)
+
+        def exact(client, name="alpha"):
+            return client.call({"action":"start", **EXACT, "task":name})
+
+        before = exact(low)
+        self.assertEqual([r["goal"] for r in before["tasks"]], ["First independent task"])
+        for name in ("alpha", "standalone"):
+            new = task("upper-" + name, name, goal="Second independent task " + name)
+            new["data"]["requirements"] = {"ordinary-dependency": None}
+            level_version = w.broker.stores["sensitive"].read().version
+            w.owner("sensitive", [new], expected=level_version)
+        self.assertIsNone(w.broker._access(high.session, "unit", "private"))
+        self.assertIsNone(w.broker._access(high.session, "unit", "sensitive"))
+        books, _ = w.broker._snapshot()
+        self.assertEqual([books[x].tasks["unit", "alpha"]["phase"] for x in ("private", "sensitive")],
+                         ["active", "active"])
+        self.assertEqual(books["private"].tasks["unit", "alpha"]["requirements"], {})
+        self.assertEqual(w.broker._route(books, "unit", "ordinary-dependency"), ["private"])
+        after = exact(low)
+        self.assertEqual({k:v for k,v in after.items() if k != "snapshot"},
+                         {k:v for k,v in before.items() if k != "snapshot"})
+        self.assertEqual(exact(high), {"status":"pending"})
+        self.assertEqual(exact(high, "standalone"), {"status":"pending"})
+        self.assertEqual(high.session.snapshots, {})
+
+        default = high.call({"action":"start", "day":DAY, "task":"alpha"})
+        self.assertEqual([r["goal"] for r in default["tasks"]], ["First independent task"])
+
     def test_refresh_invalidated_by_handoff_update_new_arrival_and_revocation(self):
         w, c = self.init()
         w.owner("private", [task("one", "alpha", goal="Verify the fixture only")], expected=0)
