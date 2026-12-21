@@ -5,6 +5,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from memorystrata.client import Client
 from memorystrata.git_bridge import pinned_snapshot
 from memorystrata.operator import operate
 from memorystrata.wire import Invalid, Reuse, Stale
@@ -44,12 +45,12 @@ class OwnerReviewGuard(unittest.TestCase):
             self.op(action, **args)
         self.assertEqual(self.checkpoint(), before)
 
-    def reserve(self, ident, field=FIELD, scope=SCOPE):
+    def reserve(self, ident, field=FIELD, scope=SCOPE, value=VALUE):
         self.op("owner-intake-capture", scope=scope, id=ident, anchor=field, source=ORIGINAL,
-                value=VALUE, rationale="Draft of an explicitly limited fictional instruction.")
+                value=value, rationale="Draft of an explicitly limited fictional instruction.")
 
-    def nominate(self, ident="first", *, field=FIELD, scope=SCOPE):
-        self.reserve(ident, field, scope)
+    def nominate(self, ident="first", *, field=FIELD, scope=SCOPE, value=VALUE):
+        self.reserve(ident, field, scope, value)
         view = self.op("owner-intake-view", scope=scope, receipt=ident)
         self.op("owner-intake-review", scope=scope, receipt=ident, choice="nominate",
                 ticket=view["ticket"], reason="Compared the draft to the original notice.")
@@ -121,7 +122,7 @@ class OwnerReviewGuard(unittest.TestCase):
                 self.assertEqual((self.book().version, self.w.policy), (version, policy))
                 self.reject(Invalid, action, **args)
 
-    def test_both_commands_forward_the_reviewed_authority_to_commit(self):
+    def test_both_guarded_commands_reject_a_generation_changed_before_commit(self):
         for stage in ("date", "decide"):
             with self.subTest(stage=stage):
                 self.w = Workspace.create(self.lab / stage, self.cfg)
@@ -129,29 +130,68 @@ class OwnerReviewGuard(unittest.TestCase):
                 entry = "owner_reserved" if stage == "date" else "owner"
                 commit = getattr(self.w, entry)
                 reviewed_authority = self.w.owner_authority(SCOPE)
-                version = self.book().version
+                version, policy = self.book().version, self.w.policy
 
                 def verify_forwarding(*pos, **kw):
                     self.assertEqual(kw["expected_authority"], reviewed_authority)
                     self.assertEqual(kw["expected"], version)
+                    separate_owner = Workspace(self.w.root)
+                    self.assertTrue(separate_owner.rotate_context(SCOPE))
                     return commit(*pos, **kw)
 
                 with patch.object(self.w, entry, side_effect=verify_forwarding) as boundary:
-                    self.op(action, **args)
+                    self.reject(Stale, action, **args)
                     self.assertEqual(boundary.call_count, 1)
+                self.w = Workspace(self.w.root)
+                self.assertEqual((self.book().version, self.w.policy), (version, policy))
+                view = self.view("unknown" if stage == "date" else DAY)
+                args.update(ticket=view["ticket"], guard_version=view["version"])
+                result = self.op(action, **args)
+                self.assertEqual(result["status"], "dated_candidate" if stage == "date" else "recorded")
+                self.assertEqual(self.book().version, version + 1)
 
-    def test_core_commit_rejects_an_invalidated_guard_without_publishing(self):
-        # Check the new commit contract directly, using only an empty mutation
-        # fixture; no attempt to exercise an older unguarded implementation.
-        original = self.w.owner_authority(SCOPE)
-        self.assertTrue(self.w.rotate_context(SCOPE))
+    def test_same_date_acceptance_selects_only_the_new_owner_correction(self):
+        original = self.op("date-candidate", **self.date_args(self.nominate()))
+        accepted = self.op("decide", **self.decision_args(original["claim"]))
+        self.reject(Invalid, "review", anchor=FIELD, when=DAY, owner_nomination=True)
+
+        def add(ident, value):
+            return self.op("date-candidate", **self.date_args(self.nominate(ident, value=value)))
+
+        same = add("equivalent", VALUE)
+        self.assertEqual(self.op("queue")["new_evidence"], [])
+        self.reject(Invalid, "review", anchor=FIELD, when=DAY, owner_nomination=True)
+
+        c = Client(self.w, SCOPE)
+        self.addCleanup(c.close)
+        ordinary = c.call({"action":"suggest", "anchor": FIELD, "id":"ordinary",
+                           "value":"Use elm in the mock room.", "text":"Use elm in the mock room.", "day": DAY})
+        self.assertEqual(ordinary["status"], "assessed")
+        self.assertEqual(self.op("queue")["new_evidence"], [{"anchor": FIELD, "when": DAY}])
+        self.reject(Invalid, "review", anchor=FIELD, when=DAY, owner_nomination=True)
+
+        maple = "Use maple in the mock room only."
+        withdrawn = add("will-be-withdrawn", maple)
+        self.assertEqual(self.view(DAY)["eligible"], [withdrawn["claim"]])
+        self.op("withdraw", id="withdrawn", claims=[withdrawn["claim"]],
+                reason="The preliminary fictional notice was withdrawn.", expected=self.book().version)
+        self.reject(Invalid, "review", anchor=FIELD, when=DAY, owner_nomination=True)
+
+        correction = add("actual-correction", maple)
         self.w = Workspace(self.w.root)
-        before = self.checkpoint()
-        for reserved in (True, False):
-            with self.subTest(reserved=reserved), self.assertRaises(Stale):
-                self.w._owner_commit("private", [{"scope": SCOPE}], expected=0, reserved=reserved,
-                                     expected_authority=original)
-        self.assertEqual(self.checkpoint(), before)
+        prior = self.view(DAY)
+        self.assertEqual(prior["eligible"], [correction["claim"]])
+        self.assertEqual(prior["prior_decision"]["id"], accepted["decision"])
+        self.assertCountEqual([row["id"] for row in prior["claims"]],
+                              [original["claim"], same["claim"], ordinary["claim"],
+                               withdrawn["claim"], correction["claim"]])
+        self.assertEqual(self.book().query(SCOPE, FIELD, DAY)["value"], VALUE)
+        self.reject(Invalid, "decide", **self.decision_args(ordinary["claim"], prior))
+        self.assertEqual(self.op("decide", **self.decision_args(correction["claim"], prior))
+                         ["status"], "recorded")
+        self.assertEqual(self.book().query(SCOPE, FIELD, DAY)["value"], maple)
+        self.assertEqual(self.op("queue")["new_evidence"], [])
+        self.reject(Invalid, "review", anchor=FIELD, when=DAY, owner_nomination=True)
 
     def test_no_cross_field_scope_or_ledger_review(self):
         selected = self.nominate()

@@ -40,21 +40,30 @@ def _owner_nomination_draft(w, book, level, scope, anchor, when):
     draft = _draft(w, book, level, scope, anchor, when)
     key = (scope, anchor, when)
     stage = "date" if when == "unknown" else "decide"
+    active = set(draft["card"]["active"])
+    selectable = active if book.needs_review(key) else set()
+    if stage == "decide" and draft["card"]["status"] == "ready":
+        # A current decision stays in force until a new explicit review.
+        # Use the same challenges as queue.new_evidence, but never reopen
+        # old choices or enable ordinary evidence in this owner-only entry.
+        prior = draft.get("prior_decision")
+        choice = book.claims.get(prior["choose"]) if prior else None
+        if choice is not None:
+            selectable = {row["id"] for row in book.unreviewed(key) if challenges(row, choice)} & active
     eligible = []
-    if book.needs_review(key):
-        for claim in draft["claims"]:
-            cid, rid = claim["id"], claim["receipt"]
-            if cid not in draft["card"]["active"] or claim["direction"] != "for":
-                continue
-            raw = book.raw[rid]
-            if stage == "date":
-                event = book.events[claim["assessment"]]
-                if ("owner_review" in raw and event["op"] == "owner-intake-review"
-                        and event["data"]["choice"] == "nominate" and event["data"]["receipt"] == rid):
-                    eligible.append(cid)
-            elif ("owner_source" in raw and book.events[rid]["op"] == "owner-intake-date"
-                  and owner_date_claim_id(rid) == cid):
+    for claim in draft["claims"]:
+        cid, rid = claim["id"], claim["receipt"]
+        if cid not in selectable or claim["direction"] != "for":
+            continue
+        raw = book.raw[rid]
+        if stage == "date":
+            event = book.events[claim["assessment"]]
+            if ("owner_review" in raw and event["op"] == "owner-intake-review"
+                    and event["data"]["choice"] == "nominate" and event["data"]["receipt"] == rid):
                 eligible.append(cid)
+        elif ("owner_source" in raw and book.events[rid]["op"] == "owner-intake-date"
+              and owner_date_claim_id(rid) == cid):
+            eligible.append(cid)
     require(eligible, "no active owner nomination for this review stage")
     require(w.scope_active(scope), "owner nomination scope changed; review again")
     body = {**draft, "stage": stage, "eligible": eligible}

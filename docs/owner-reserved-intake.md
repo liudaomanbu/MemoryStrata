@@ -66,6 +66,10 @@ time. Show all evidence (`claims`, including the choices outside
 `eligible`); explicit acceptance must name an eligible dated claim.
 Submit the usual `decide` fields plus `guard_version`. An unrelated
 pending source remains independently pending.
+At an already decided effective time, a newly dated owner nomination that
+challenges the previous decision can be selected. The earlier decision and
+all evidence stay visible; a restatement, withdrawn claim or ordinary
+corroborating or opposing evidence is not a selectable nomination.
 
 The opt-in view and commit bind the same workspace and private scope,
 including its current authorization generation, field, time, visible
