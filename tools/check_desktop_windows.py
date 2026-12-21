@@ -42,6 +42,134 @@ else:
 """
 
 
+FIELD_LOOKUP_PROBE = """
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+root, home, other = map(Path, sys.argv[1:])
+spec = importlib.util.spec_from_file_location("lookup_desktop", root / "setup.py")
+desktop = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(desktop)
+
+def require(condition):
+    if not condition:
+        raise RuntimeError("local field lookup acceptance failed")
+
+def refused(call):
+    try:
+        call()
+    except ValueError:
+        return
+    raise RuntimeError("bound or paused workspace unexpectedly opened")
+
+refused(lambda: desktop.owner_commands(root, home))
+desktop.manage(root, home, "enable-local")
+request = desktop.owner_commands(root, home)
+refused(lambda: desktop.owner_commands(other, home))
+from memorystrata.git_bridge import pinned_snapshot
+
+ledger = home / "private"
+at = "2040-06-02T05:30:02Z"
+before = "2040-06-02T05:30:01Z"
+later = "2040-06-10T05:30:02Z"
+chosen = "仅虚构房间用绿灯，储物间例外。"
+
+def seed(ident, field, when, value, source):
+    request("owner-intake-capture", id=ident, anchor=field, source=source,
+            value=value, rationale="Propose the verified fictional scope.")
+    view = request("owner-intake-view", receipt=ident)
+    request("owner-intake-review", receipt=ident, choice="nominate",
+            reason="Reviewed the complete original and scope.", ticket=view["ticket"])
+    view = request("review", anchor=field, when="unknown")
+    claim = next(row["id"] for row in view["claims"] if row["receipt"] == ident)
+    dated = request("date-candidate", anchor=field, claim=claim, when=when, ticket=view["ticket"],
+                    reason="Checked the fictional effective instant separately.")
+    view = request("review", anchor=field, when=when)
+    request("decide", anchor=field, when=when, choose=dated["claim"], ticket=view["ticket"],
+            reason="Confirmed the exact source wording and limited scope.")
+    return dated["claim"]
+
+seed("current", "trial.channel",at,chosen,"PRIVATE_ORIGINAL_MARKER never echoed.")
+seed("future", "trial.channel",later,"FUTURE_VALUE_MARKER","Separate later fictional state.")
+seed("other", "trial.independent",at,"INDEPENDENT_VALUE_MARKER","Separate fictional field.")
+contested = seed("conflicted", "trial.conflict",at,"CONFLICT_OLD_VALUE","Fictional disputed decision.")
+request("withdraw", id="withdrawn", claims=[contested], reason="The support was withdrawn in the fixture.",
+        expected=request("status")["version"])
+
+def snapshot():
+    return (pinned_snapshot(ledger / "private.git"), (ledger / "current.json").read_bytes(),
+            request("owner-intake-list"))
+
+def menu(field, when=None, *, use=request):
+    out, operations = [], []
+    answers = iter((field,) if when is None else (field, when))
+    def guarded(action, **data):
+        operations.append((action,data))
+        return use(action, **data)
+    desktop.lookup_local_field(guarded, ask=lambda _: next(answers), show=out.append)
+    row = json.loads(out[0]) if out and out[0].startswith("{") else None
+    return row, out, operations
+
+unchanged = snapshot()
+row, out, operations = menu("trial.channel",at)
+require(row == {"field":"trial.channel","query_time":at,"status":"ready","value":chosen,
+                "valid_from":at,"valid_until":later,"timezone":"UTC"})
+require(operations == [("owner-intake-prepare", {"anchor":"trial.channel","when":at})])
+require(chosen in out[0] and "not authorization to act" in out[1])
+require(not any(marker in out[0] for marker in ("basis","proof","sources","review","version",
+               "PRIVATE_ORIGINAL_MARKER","FUTURE_VALUE_MARKER","INDEPENDENT_VALUE_MARKER")))
+require(menu("trial.channel",before)[0]["status"] == "absent")
+require(menu("unknown.field",at)[0]["status"] == "absent")
+require(menu("trial.independent",at)[0]["value"] == "INDEPENDENT_VALUE_MARKER")
+require(menu("trial.conflict",at)[0]["status"] == "disputed")
+require("value" not in menu("trial.conflict",at)[0])
+precision = menu("trial.channel","2040-06-02")[0]
+require(precision["status"] == "pending" and precision["reason"]=="time_precision_required"
+        and "value" not in precision)
+for field, when in [("",None),("trial.channel",""),("bad field",None),
+                    ("trial.channel","2040-02-30"),("trial.channel","2040-06-02T05:30:02.001Z")]:
+    require(not menu(field,when)[2])
+require(snapshot()==unchanged)
+
+request("owner-intake-capture", id="unresolved", anchor="trial.channel",
+        source="Do not disclose this fictional pending original.", value="PENDING_VALUE_MARKER",
+        rationale="The following change is not yet decided.")
+pending_state = snapshot()
+pending = menu("trial.channel",at)
+require(pending[0]=={"field":"trial.channel","query_time":at,"status":"pending"})
+require("PENDING_VALUE_MARKER" not in " ".join(pending[1]))
+require(menu("trial.independent",at)[0]["value"]=="INDEPENDENT_VALUE_MARKER")
+require(snapshot()==pending_state)
+
+def old_core(action, **kw):
+    raise ValueError("unsupported owner action")
+require(menu("trial.channel",at,use=old_core)[0] is None)
+def unusable(action, **kw):
+    return {"status":"owner_capture_prepared","basis":{"version":1,"when":at,"proof":"NEVER_SHOW"},
+            "field":{"status":"ready","version":1,"value":"NEVER_SHOW",
+                     "kind":"state","timezone":"UTC","from":later,"until":None}}
+row, out, calls = menu("trial.channel",at,use=unusable)
+require(row is None and len(calls)==1 and "NEVER_SHOW" not in " ".join(out))
+require(snapshot()==pending_state)
+
+invis = [chr(27),chr(0x85),chr(0x202e),chr(0x2028),chr(0x2067)]
+visible = desktop.field_lookup_text({"value":"安全中文"+"".join(invis)})
+require("安全中文" in visible and not any(ch in visible for ch in invis))
+require(all((chr(92)+f"u{ord(ch):04x}") in visible for ch in invis))
+
+desktop.manage(root, home, "pause-local")
+paused_tip = pinned_snapshot(ledger / "private.git")
+require(menu("trial.independent",at)[0] is None)
+require(pinned_snapshot(ledger / "private.git") == paused_tip)
+desktop.manage(root, home,"enable-local")
+require(menu("trial.independent",at)[0] is None)
+require(pinned_snapshot(ledger / "private.git") == paused_tip)
+print(json.dumps({"fixture":"field-lookup-read-only"}))
+"""
+
+
 def execute(*args, refused=False):
     result = subprocess.run([*PYTHON, *map(str, args)], capture_output=True, text=True, timeout=75)
     if (result.returncode != 0) != refused:
@@ -165,6 +293,12 @@ def main():
         execute(setup, "init-local", *base, refused=True)
         execute(setup, "status", *base, refused=True)
         require(snapshot(ledger) == keep)
+        lookup_program, lookup_home = lab / "lookup-program", lab / "lookup-data"
+        execute(setup,"install","--program",lookup_program)
+        execute(setup,"init-local","--program",lookup_program,"--home",lookup_home)
+        probe = json.loads(execute("-c",FIELD_LOOKUP_PROBE,lookup_program,lookup_home,other))
+        require(probe == {"fixture":"field-lookup-read-only"})
+        print("Windows Desktop field lookup: read-only, guarded statuses and exact time passed")
         print("Windows Desktop: build, install, owner draft, stale session, and data-preserving uninstall passed")
 
 

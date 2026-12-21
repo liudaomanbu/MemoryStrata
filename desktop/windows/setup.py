@@ -7,6 +7,7 @@ from pathlib import Path
 from shutil import copyfile
 import sys
 from tempfile import TemporaryDirectory
+from unicodedata import category
 from uuid import uuid4
 
 SOURCE = Path(__file__).resolve().parent
@@ -195,12 +196,68 @@ def owner_commands(program, home):
     return request
 
 
+def field_lookup_text(row):
+    """Keep terminal display readable without emitting invisible controls."""
+    visible = json.dumps(row, ensure_ascii=False)
+    return "".join(json.dumps(ch)[1:-1] if category(ch) in {
+        "Cc", "Cf", "Cs", "Zl", "Zp",
+    } else ch for ch in visible)
+
+
+def lookup_local_field(request, *, ask=input, show=print):
+    """Inspect one local point in time; never display or use the save basis."""
+    try:
+        from memorystrata.book import name
+        from memorystrata.ledger import ZONE, effective_time
+
+        anchor = ask("Field ID (blank to leave): ").strip()
+        if not anchor:
+            return
+        if not name(anchor):
+            show("Invalid field ID. Nothing was looked up.")
+            return
+        when = ask("Lookup date or UTC second (blank to leave): ").strip()
+        if not when:
+            return
+        if not effective_time(when):
+            show("Invalid time. Use YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ.")
+            return
+
+        result = request("owner-intake-prepare", anchor=anchor, when=when)
+        if result["status"] != "owner_capture_prepared":
+            raise ValueError("no current field view")
+        field, basis = result["field"], result["basis"]
+        if (type(field) is not dict or type(basis) is not dict or basis["when"] != when
+                or type(field["version"]) is not int or field["version"] < 0
+                or type(basis["version"]) is not int or field["version"] != basis["version"]):
+            raise ValueError("inconsistent field view")
+        status = field["status"]
+        if status not in ("ready", "absent", "pending", "disputed", "withdrawn"):
+            raise ValueError("unsupported field status")
+        shown = {"field": anchor, "query_time": when, "status": status}
+        if status == "ready":
+            start, end, zone, value = (field[k] for k in ("from", "until", "timezone", "value"))
+            if (not effective_time(start) or start > when
+                    or (end is not None and (not effective_time(end) or end <= when))
+                    or type(zone) is not str or not ZONE.fullmatch(zone)
+                    or type(value) is not str or not value.strip()
+                    or field["kind"] not in ("state", "event", "pattern")):
+                raise ValueError("incomplete or inapplicable ready field")
+            shown.update(value=value, valid_from=start, valid_until=end, timezone=zone)
+        elif status == "pending" and field.get("reason") == "time_precision_required":
+            shown["reason"] = "time_precision_required"
+        show(field_lookup_text(shown))
+        show("Local view using current knowledge at the requested time; not authorization to act.")
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, ImportError):
+        show("Field lookup unavailable. No value shown; reopen and check the local session.")
+
+
 def console(program, home):
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         raise ValueError("an interactive local terminal is required")
     request = owner_commands(program, home)
     while True:
-        command = input("1 Save owner draft | 2 List pending | 3 Review | Enter Exit: ").strip()
+        command = input("1 Save owner draft | 2 List pending | 3 Review | 5 Look up field | Enter Exit: ").strip()
         if not command:
             break
         if command == "1":
@@ -224,6 +281,9 @@ def console(program, home):
                     result = request("owner-intake-review", receipt=receipt, choice=choice,
                                      reason=reason, ticket=review["ticket"])
                     print(json.dumps(result))
+
+        elif command == "5":
+            lookup_local_field(request)
 
 
 def main():
