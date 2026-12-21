@@ -7,6 +7,7 @@ from pathlib import Path
 from shutil import copyfile
 import sys
 from tempfile import TemporaryDirectory
+from unicodedata import category
 from uuid import uuid4
 
 SOURCE = Path(__file__).resolve().parent
@@ -213,45 +214,83 @@ def nomination_choice(options, prompt, ask):
     return options[int(raw) - 1]
 
 
+def nomination_json(fields):
+    """Readable text, with no terminal-control or invisible reorder characters."""
+    visible = json.dumps(fields, ensure_ascii=False)
+    return "".join(json.dumps(ch)[1:-1] if category(ch) in {
+        "Cc", "Cf", "Cs", "Zl", "Zp",
+    } else ch for ch in visible)
+
+
+def nomination_receipt(request, view, rid):
+    event = request("receipt", id=rid)
+    if event["id"] != rid or event["scope"] != view["scope"]:
+        raise ValueError("receipt identity mismatch")
+    return event
+
+
+def nomination_original(request, view, claim):
+    source = nomination_receipt(request, view, claim["receipt"])
+    nominated = nomination_receipt(request, view, claim["assessment"])
+    if (source["op"] != "capture" or source["data"]["targets"] != [view["anchor"]]
+            or nominated["op"] != "owner-intake-review"
+            or nominated["data"]["receipt"] != source["id"]
+            or nominated["data"]["choice"] != "nominate"
+            or claim["anchor"] != view["anchor"] or claim["when"] != "unknown"
+            or source["data"]["owner_review"]["value"] != claim["value"]
+            or source["data"]["text"] != claim["fragment"]):
+        raise ValueError("owner nomination does not match its original")
+    return source
+
+
 def nomination_evidence(request, view, show):
     """Show all evidence locally; use only the guarded view's eligible choices."""
+    from memorystrata.book import date_review_material, owner_date_claim_id
+    from memorystrata.ledger import exact_effective
+
     unknown = None
     choices = []
+    eligible = set(view["eligible"])
     for row in view["claims"]:
-        event = request("receipt", id=row["receipt"])
+        event = nomination_receipt(request, view, row["receipt"])
         details = {k: row[k] for k in ("kind", "direction", "value", "until", "fragment") if k in row}
         source = event
         if event["op"] == "owner-intake-date":
-            # Derived events store the nomination ID, not copied raw text.
-            # Resolve only its immutable source; the ordinary view's ticket
-            # is never read or used for a mutation.
+            # The historical unknown view is provenance only. Its ticket
+            # is never used; the reply must match the guarded snapshot.
             if unknown is None:
                 unknown = request("review", anchor=view["anchor"], when="unknown")
-                if unknown["version"] != view["version"]:
+                if ((unknown["scope"], unknown["anchor"], unknown["when"], unknown["version"])
+                        != (view["scope"], view["anchor"], "unknown", view["version"])):
                     raise ValueError("review changed during source lookup")
-            claims = {claim["id"]: claim for claim in unknown["claims"]}
-            parent = claims.get(event["data"]["claim"])
-            if parent is None:
+            parent = next((claim for claim in unknown["claims"] if claim["id"] == event["data"]["claim"]), None)
+            if parent is None or (row["assessment"], row["id"], row["anchor"], row["when"]) != (
+                    event["id"], owner_date_claim_id(event["id"]), view["anchor"], view["when"]):
                 raise ValueError("dated source cannot be verified")
-            source = request("receipt", id=parent["receipt"])
-            if (source["op"] != "capture" or "owner_review" not in source["data"]
-                    or source["data"]["targets"] != [view["anchor"]]):
-                raise ValueError("not the original owner nomination")
-            details["date_evidence"] = event["data"]["reason"]
+            when, reason = event["data"]["when"], event["data"]["reason"]
+            if when != view["when"] or row["value"] != parent["value"]:
+                raise ValueError("dated source differs from reviewed choice")
+            fragment = date_review_material(parent, when, reason) if exact_effective(when) else parent["fragment"]
+            if row["fragment"] != fragment:
+                raise ValueError("dated quotation differs from the original")
+            source = nomination_original(request, view, parent)
+            details["date_evidence"] = reason
+        elif row["id"] in eligible:
+            if view["stage"] != "date":
+                raise ValueError("no verifiable dated evidence")
+            source = nomination_original(request, view, row)
         details["original"] = source["data"].get("text")
-        if row["id"] in view["eligible"] and (
-                not isinstance(details["original"], str)
-                or source["op"] != "capture" or "owner_review" not in source["data"]
-                or source["data"]["targets"] != [view["anchor"]]):
-            raise ValueError("no verifiable owner original")
         if "timezone" in source["data"]:
             details["original_timezone"] = source["data"]["timezone"]
-        if row["id"] in view["eligible"]:
-            choices.append(row["id"])
+        if row["id"] in eligible:
+            if not isinstance(details["original"], str):
+                raise ValueError("no verifiable owner original")
+            details["original_receipt"] = source["id"]
+            choices.append(row)
             label = str(len(choices))
         else:
             label = "Evidence only"
-        show(label + ". " + json.dumps(details))
+        show(label + ". " + nomination_json(details))
     return choices
 
 
@@ -264,32 +303,37 @@ def review_owner_nomination(request, *, ask=input, show=print):
             return
         for i, (anchor, when) in enumerate(slots, 1):
             mode = "verify date" if when == "unknown" else "review decision"
-            show(f"{i}. {mode}: " + json.dumps([anchor, when]))
+            show(f"{i}. {mode}: " + nomination_json([anchor, when]))
         slot = nomination_choice(slots, "Choose review slot by number, or Enter to leave: ", ask)
         if slot is None:
             return
         anchor, when = slot
         stage = "date" if when == "unknown" else "decide"
         view = request("review", anchor=anchor, when=when, owner_nomination=True)
-        if (view.get("stage"), view.get("anchor"), view.get("when")) != (stage, anchor, when):
+        if (view.get("stage"), view.get("anchor"), view.get("when"), view.get("scope")) != (
+                stage, anchor, when, SCOPE):
             raise ValueError("guarded review unavailable")
-        show("Review slot: " + json.dumps([anchor, when]))
+        show("Review slot: " + nomination_json([anchor, when]))
         if prior := view.get("prior_decision"):
             chosen = next((row for row in view["claims"] if row["id"] == prior["choose"]), {})
-            show("Previous decision: " + json.dumps({"value": chosen.get("value"),
+            show("Previous decision: " + nomination_json({"value": chosen.get("value"),
                                                       "reason": prior["reason"]}))
         choices = nomination_evidence(request, view, show)
-        selected = nomination_choice(choices, "Choose eligible evidence by number, or Enter to leave: ", ask)
-        if selected is None:
+        pick = nomination_choice(list(enumerate(choices, 1)),
+                                 "Choose eligible evidence by number, or Enter to leave: ", ask)
+        if pick is None:
             return
+        number, selected = pick
+        review_choice = {"number": number, "anchor": anchor, "value": selected["value"]}
         if stage == "date":
             date = ask("Verified effective date (YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ; blank if unknown): ").strip()
             if not date or not (reason := ask("Date evidence (blank to leave): ").strip()):
                 return
-            show("Record this date only, without confirming a fact: " + json.dumps(date))
+            show("Record this date only, without confirming a fact: "
+                 + nomination_json({**review_choice, "when": date}))
             if ask("Type RECORD DATE: ") != "RECORD DATE":
                 return
-            result = request("date-candidate", anchor=anchor, claim=selected, when=date,
+            result = request("date-candidate", anchor=anchor, claim=selected["id"], when=date,
                              reason=reason, ticket=view["ticket"], guard_version=view["version"])
             if result.get("status") not in {"dated_candidate", "already_dated"}:
                 raise ValueError("date result not confirmed")
@@ -297,11 +341,11 @@ def review_owner_nomination(request, *, ask=input, show=print):
             return
         if not (reason := ask("Independent decision reason (blank to leave): ").strip()):
             return
-        selected_row = next(row for row in view["claims"] if row["id"] == selected)
-        show("Confirm this value at the reviewed time: " + json.dumps([selected_row["value"], when]))
+        show("Confirm this value at the reviewed time: "
+             + nomination_json({**review_choice, "when": when}))
         if ask("Type CONFIRM DECISION: ") != "CONFIRM DECISION":
             return
-        result = request("decide", anchor=anchor, when=when, choose=selected,
+        result = request("decide", anchor=anchor, when=when, choose=selected["id"],
                          reason=reason, ticket=view["ticket"], guard_version=view["version"])
         if result.get("status") not in {"recorded", "already_recorded"}:
             raise ValueError("decision result not confirmed")

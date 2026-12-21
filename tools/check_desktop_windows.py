@@ -109,8 +109,9 @@ require(head() == baseline)
 
 def reject_wrong_original(action, **data):
     if action == "receipt":
-        return {"op":"capture","data":{"text":"An unrelated fictional original.",
-                                     "owner_review":{}, "targets":["another.field"]}}
+        return {"id":data["id"], "scope":desktop.SCOPE, "op":"capture",
+                "data":{"text":"An unrelated fictional original.", "owner_review":{},
+                        "targets":["another.field"]}}
     return request(action, **data)
 require(any(line.startswith(rejected) for line in menu(["1"], action=reject_wrong_original)))
 require(head() == baseline)
@@ -184,6 +185,71 @@ book = Workspace(home / "private").broker.stores["private"].read()
 require(book.query(desktop.SCOPE, field, day)["value"] == "Use maple only in the fictional room.")
 require(book.query(desktop.SCOPE, field, before_day)["status"] != "ready")
 require(book.query(desktop.SCOPE, "another.field", day)["status"] == "pending")
+# Two legitimate receipts of the same field are never interchangeable.
+field = "fictional.two-sources"
+def chinese_nominate(rid, text):
+    request("owner-intake-capture", id=rid, anchor=field, source=text,
+            value=text, rationale="保留合成场景的例外")
+    view = request("owner-intake-view", receipt=rid)
+    request("owner-intake-review", receipt=rid, choice="nominate",
+            reason="核对合成原件与例外后提名", ticket=view["ticket"])
+
+chinese_nominate("sample-a", "仅虚构房间允许松木，储物间例外。")
+chinese_nominate("sample-b", "仅虚构房间允许枫木，休息区例外。")
+undated = request("review", anchor=field, when="unknown", owner_nomination=True)
+choices = [row for row in undated["claims"] if row["id"] in undated["eligible"]]
+require(len(choices)==2)
+pick1, pick2 = choices
+def slot(when):
+    return str(desktop.nomination_slots(request).index((field,when))+1)
+date_two = [slot("unknown"),"2",day,"核对第二项的合成生效日期","RECORD DATE"]
+before_dual = head()
+def wrong_capture(action, **data):
+    if action == "receipt" and data["id"] == pick2["receipt"]:
+        return request("receipt",id=pick1["receipt"])
+    return request(action,**data)
+
+require(any(row.startswith(rejected) for row in menu(date_two,action=wrong_capture)))
+require(head()==before_dual)
+shown = menu([*date_two[:-1], ""],action=request)
+require(any('Record this date only' in row and '"number": 2' in row
+            and pick2["value"] in row and field in row and day in row for row in shown))
+require(head()==before_dual)
+menu(date_two,action=request)
+owner_book = Workspace(home / "private").broker.stores["private"].read()
+chosen_date = next(e for e in owner_book.events.values()
+                   if e["op"]=="owner-intake-date" and e["scope"]==desktop.SCOPE
+                   and e["data"]["claim"]==pick2["id"])
+require(owner_book.raw[pick2["receipt"]]["text"].encode("utf-8")==pick2["fragment"].encode("utf-8"))
+menu([slot("unknown"),"1",day,"核对第一项另一条日期依据","RECORD DATE"],action=request)
+dated = request("review", anchor=field, when=day, owner_nomination=True)
+options = [row for row in dated["claims"] if row["id"] in dated["eligible"]]
+require(len(options)==2)
+derived1, derived2 = options
+confirmation = [slot(day),"2","逐字比较两条原件和例外","CONFIRM DECISION"]
+def wrong_date(action, **data):
+    if action == "receipt" and data["id"]==derived2["receipt"]:
+        return request("receipt",id=derived1["receipt"])
+    return request(action,**data)
+
+before_decide = head()
+for different in (wrong_date, wrong_capture):
+    require(any(row.startswith(rejected) for row in menu(confirmation,action=different)))
+    require(head()==before_decide)
+shown = menu([*confirmation[:-1],""],action=request)
+require(any('Confirm this value' in row and '"number": 2' in row
+            and derived2["value"] in row and field in row and day in row for row in shown))
+require(head()==before_decide)
+menu(confirmation,action=request)
+owner_book = Workspace(home / "private").broker.stores["private"].read()
+require(owner_book.query(desktop.SCOPE,field,day)["value"]==derived2["value"])
+require(owner_book.raw[pick2["receipt"]]["text"].encode("utf-8")==pick2["fragment"].encode("utf-8"))
+require(owner_book.events[chosen_date["id"]]["data"]["when"]==day)
+
+invisible = [chr(27),chr(0x85),chr(0x202e),chr(0x2028),chr(0x2067)]
+visible = desktop.nomination_json({"text":"中文"+ "".join(invisible)})
+require("中文" in visible and not any(ch in visible for ch in invisible))
+require(all((chr(92)+f"u{ord(ch):04x}") in visible for ch in invisible))
 print(json.dumps({"fixture":"guarded-nomination-round-trip"}))
 """
 
@@ -318,7 +384,8 @@ def main():
         execute(setup, "enable-local", *nomination_base, "--confirm-new-generation")
         nomination = json.loads(execute("-c", NOMINATION_PROBE, nomination_program, nomination_home))
         accepted = {"guarded-nomination-round-trip"}
-        if not os.environ.get("MEMORYSTRATA_TEST_NOMINATION_GUARD_REQUIRED"):
+        guard_in_baseline = (ROOT / "tests" / "test_owner_review_guard.py").is_file()
+        if not (guard_in_baseline or os.environ.get("MEMORYSTRATA_TEST_NOMINATION_GUARD_REQUIRED")):
             accepted.add("old-core-refuses-menu-4")
         require(nomination["fixture"] in accepted)
         print("Windows Desktop nomination:", nomination["fixture"])
