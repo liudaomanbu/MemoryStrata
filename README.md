@@ -4,6 +4,8 @@
 
 ## 先从这里开始
 
+**[Windows 本机源码预览：固定 GitHub 安装、自检、停用和卸载](docs/windows-local-preview.md)**（仅限合成试用）。
+
 **[项目读写试用指南：安装、接入 Agent、人工确认、更正和回滚](docs/project-trial.md)**。普通本地试用需要 Python 3.11+ 和 Git 2.28+，无须 pip 或模型密钥。当前项目正式账本是 **Markdown + Git**。SQLite 可作为可丢弃的查询索引；已存在的旧版独立 SQLite 库需单独迁移，不能当索引删除。
 
 从干净、可信的源码根目录执行，Windows 将 `python3` 换为 `py -3`。程序和工作区都必须使用新路径。
