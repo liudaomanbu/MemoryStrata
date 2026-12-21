@@ -1,8 +1,10 @@
 """Explicit standalone Windows Desktop creation and local lifecycle."""
 from argparse import ArgumentParser
+from datetime import datetime, timezone
 import importlib.util
 import json
 import os
+import re
 from pathlib import Path
 from shutil import copyfile
 import sys
@@ -166,6 +168,10 @@ def manage(program, home, command):
         return {"local_active": workspace.active(), "outbound_enabled": False}
 
 
+class DraftStale(ValueError):
+    """Prepared owner intake no longer represents the reviewed state."""
+
+
 def owner_commands(program, home):
     """Return a closure pinned to this installation, vault and native policy."""
     separate(program, home)
@@ -182,6 +188,10 @@ def owner_commands(program, home):
         if not first.active():
             raise ValueError("local workspace is paused")
         policy, identity = first.policy, first.identity
+        owner_authority = getattr(first, "owner_authority", None)
+        authority = owner_authority(SCOPE) if owner_authority is not None else None
+
+    from memorystrata.wire import Stale
 
     def request(action, **kwargs):
         with locked(control):
@@ -190,9 +200,105 @@ def owner_commands(program, home):
             check_binding(program, home, current, configuration, installation)
             if current.identity != identity or current.policy != policy or not current.active():
                 raise ValueError("desktop session is stale; reopen the console")
-            return operate(current, SCOPE, {"action": action, **kwargs})
+            guarded = action == "owner-intake-prepare" or (
+                action == "owner-intake-capture" and "basis" in kwargs)
+            if guarded:
+                if authority is None:
+                    raise ValueError("this Core does not support guarded original drafts; nothing was saved")
+                if current.owner_authority(SCOPE) != authority or not current.scope_active(SCOPE):
+                    raise ValueError("owner authorization changed; reopen the console")
+            try:
+                return operate(current, SCOPE, {"action": action, **kwargs})
+            except Stale:
+                if action in ("owner-intake-prepare", "owner-intake-capture"):
+                    raise DraftStale("owner intake state changed") from None
+                raise
+            except ValueError as exc:
+                if action == "owner-intake-prepare" and str(exc) == "unsupported owner action":
+                    raise ValueError("this Core does not support guarded original drafts; nothing was saved") from None
+                raise
 
     return request
+
+
+def original_draft(source, field):
+    """Accept a complete pasted plain-text block; never trim its evidence."""
+    if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", field):
+        raise ValueError("enter one explicit field ID")
+    if not source.strip() or len(source) > 4096:
+        raise ValueError("source must contain 1–4096 characters")
+    # First release accepts plain text only. In particular, refusing every
+    # backtick/tilde fence also refuses same-line code with trailing prose.
+    if re.search(r'\x60|~~~|(?m:^[ \t]*(?:>|(?:[-+*]|\d+[.)])[ \t]+)|^(?:    |\t))', source):
+        raise ValueError("paste a standalone plain-text decision, not a code or list fragment")
+    if re.search(r"(?im)^[ \t]*(?:condition\b|exception\b|unless\b|provided that\b|条件|例外|除非)",
+                 source.split("\n", 1)[0]):
+        raise ValueError("paste the decision together with its conditions")
+    references = list(re.finditer(r"(?i)\bfield(?:[ \t]+|(?=[：:]))|字段", source))
+    for mention in references:
+        tail = source[mention.end():]
+        bound = re.match(r"[ \t\u3000]*[:：]?[ \t\u3000]*([A-Za-z0-9][A-Za-z0-9._-]*)[ \t\u3000]*(?=[:：]|的条件|的例外)", tail)
+        if not bound or bound[1] != field:
+            raise ValueError("ambiguous or different field; manually select one complete standalone decision")
+    return source
+
+
+def compose_original(request):
+    field = input("Explicit field ID (one field only): ").strip()
+    print("Paste the complete decision with all conditions and exceptions. End with END SOURCE on its own line.")
+    lines = []
+    remaining = 4097
+    while True:
+        line = input()
+        if line == "END SOURCE":
+            break
+        remaining -= len(line) + 1
+        if remaining < 0:
+            raise ValueError("source exceeds 4096 characters")
+        lines.append(line)
+    source = original_draft("\n".join(lines), field)
+    value = input("Proposed value (not accepted as fact): ")
+    rationale = input("Why draft this?: ")
+    receipt = "desktop-"+uuid4().hex
+    refreshed = False
+    while True:
+        when = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+        try:
+            prepared = request("owner-intake-prepare", anchor=field, when=when)
+        except DraftStale:
+            raise ValueError("the ledger changed before preview; reopen this draft") from None
+        if (prepared.get("status") != "owner_capture_prepared"
+                or type(prepared.get("field")) is not dict
+                or type(prepared.get("basis")) is not dict
+                or set(prepared["basis"]) != {"when", "version", "proof"}
+                or prepared["basis"]["when"] != when
+                or prepared["field"].get("version") != prepared["basis"]["version"]):
+            raise ValueError("guarded preview unavailable; nothing was saved")
+        if refreshed:
+            print("The publication changed. Compare the new preview; no draft has been saved.")
+        view = prepared["field"]
+        print("Field:", field, "| Status at", when+":", view.get("status", "unknown"))
+        if view.get("status") == "ready":
+            print("Current field value (local preview only):", json.dumps(view.get("value"), ensure_ascii=False))
+        print("Proposed draft (not accepted as fact):", json.dumps(value, ensure_ascii=False))
+        print("Complete local evidence:\n" + source)
+        if input("Type SAVE COMPLETE DRAFT only if no condition or exception was omitted: ") != "SAVE COMPLETE DRAFT":
+            return None
+        original_draft(source, field)
+        frozen = {"id": receipt, "anchor": field, "source": source, "value": value,
+                  "rationale": rationale, "basis": prepared["basis"]}
+        try:
+            return request("owner-intake-capture", **frozen)
+        except DraftStale:
+            refreshed = True
+        except OSError:
+            print("The receipt could not be confirmed. It may already have been recorded.")
+            if input("Type RETRY SAME DRAFT to check the same receipt once: ") != "RETRY SAME DRAFT":
+                return None
+            try:
+                return request("owner-intake-capture", **frozen)
+            except (DraftStale, OSError, ValueError):
+                raise ValueError("receipt remains unconfirmed; check pending drafts before starting again") from None
 
 
 def console(program, home):
@@ -200,7 +306,7 @@ def console(program, home):
         raise ValueError("an interactive local terminal is required")
     request = owner_commands(program, home)
     while True:
-        command = input("1 Save owner draft | 2 List pending | 3 Review | Enter Exit: ").strip()
+        command = input("1 Legacy draft (no snapshot review) | 2 List pending | 3 Review | 7 Draft from complete original | Enter Exit: ").strip()
         if not command:
             break
         if command == "1":
@@ -211,6 +317,14 @@ def console(program, home):
             if input("Type SAVE DRAFT: ") == "SAVE DRAFT":
                 print(json.dumps(request("owner-intake-capture", id="desktop-"+uuid4().hex,
                                          anchor=field, source=source, value=value, rationale=rationale)))
+        elif command == "7":
+            try:
+                result = compose_original(request)
+            except ValueError as exc:
+                print("Owner draft not saved:", exc)
+            else:
+                if result is not None:
+                    print(json.dumps(result))
         elif command == "2":
             print(json.dumps(request("owner-intake-list")))
         elif command == "3":

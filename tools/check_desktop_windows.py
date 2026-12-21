@@ -54,6 +54,168 @@ def require(condition):
         raise RuntimeError("Desktop acceptance condition failed")
 
 
+
+MENU7_PROBE = """
+from contextlib import redirect_stdout
+import importlib.util
+from io import StringIO
+from pathlib import Path
+import sys
+from unittest.mock import patch
+
+program, ledger = map(Path, sys.argv[1:])
+spec = importlib.util.spec_from_file_location("fixture_desktop", program / "setup.py")
+desktop = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(desktop)
+request = desktop.owner_commands(program, ledger)
+Workspace, _, _, _, _ = desktop.load_core(program)
+workspace = desktop.workspace_at(Workspace, ledger)
+from memorystrata.client import Client
+from memorystrata.git_bridge import pinned_snapshot
+
+def published():
+    return pinned_snapshot(workspace.paths["private"])
+
+def require(value):
+    if not value:
+        raise RuntimeError("guarded Menu 7 acceptance failed")
+
+field = "building.access"
+decision = "Field: building.access: The test room closes during drills.  "
+exception = "Exception: the assigned staff may remain."
+form = [field, decision, exception, "END SOURCE", "Close access.", "Synthetic fixture."]
+client = Client(workspace, desktop.SCOPE)
+try:
+    future = "2099-05-01"
+    client.call({"action":"suggest", "id":"future-seed", "anchor":field,
+                 "day":future, "text":"Synthetic future state.", "value":"FUTURE-FIXTURE"})
+    review = request("review", anchor=field, when=future)
+    request("decide", anchor=field, when=future, ticket=review["ticket"],
+            choose=review["claims"][0]["id"], reason="Future training decision.")
+finally:
+    client.close()
+require(request("owner-intake-prepare", anchor=field, when=future)["field"]["status"] == "ready")
+
+def compose(inputs, callback=request):
+    out = StringIO()
+    with redirect_stdout(out), patch("builtins.input", side_effect=inputs):
+        result = desktop.compose_original(callback)
+    return result, out.getvalue()
+
+before = published()
+result, screen = compose([*form, ""])
+require(result is None and before == published())
+require("absent" in screen and "FUTURE-FIXTURE" not in screen)
+
+def rerun(confirm_again):
+    feed = iter(form)
+    calls, views, confirmations = [], [], []
+    def tracing(action, **values):
+        if action == "owner-intake-capture":
+            calls.append(values.copy())
+        result = request(action, **values)
+        if action == "owner-intake-prepare":
+            views.append(result)
+        return result
+    def ask(prompt=""):
+        if not prompt.startswith("Type SAVE"):
+            return next(feed)
+        confirmations.append(prompt)
+        if len(confirmations) == 1:
+            request("owner-intake-capture", id="peer-draft-"+str(confirm_again).lower(), anchor=field,
+                    source="Synthetic concurrent evidence.", value="Peer draft.",
+                    rationale="Independent test publication.")
+            return "SAVE COMPLETE DRAFT"
+        require(len(calls) == 1)
+        return "SAVE COMPLETE DRAFT" if confirm_again else ""
+    out = StringIO()
+    with redirect_stdout(out), patch("builtins.input", side_effect=ask):
+        result = desktop.compose_original(tracing)
+    require(len(confirmations) == len(views) == 2)
+    require(len(calls) == (2 if confirm_again else 1))
+    require(calls[0]["basis"] == views[0]["basis"] and views[0]["basis"] != views[1]["basis"])
+    require("Compare the new preview" in out.getvalue() and "pending" in out.getvalue())
+    require("FUTURE-FIXTURE" not in out.getvalue() and "Peer draft." not in out.getvalue())
+    receipts = {item["receipt"] for item in request("owner-intake-list")["receipts"]}
+    if confirm_again:
+        require(calls[1]["basis"] == views[1]["basis"] and calls[0]["id"] == calls[1]["id"])
+        require(result["status"] == "owner_review_pending" and result["receipt"] in receipts)
+        source = request("owner-intake-view", receipt=result["receipt"])["source"]
+        require(source == decision + chr(10) + exception)
+    else:
+        require(result is None and calls[0]["id"] not in receipts)
+    return receipts
+
+require(rerun(False) == {"peer-draft-false"})
+require(len(rerun(True)) == 3)
+
+attempts, committed = [], []
+def lost_receipt(action, **values):
+    result = request(action, **values)
+    if action == "owner-intake-capture":
+        attempts.append(values.copy())
+        if len(attempts) == 1:
+            committed.append(published())
+            raise OSError("synthetic lost response after real publication")
+    return result
+
+result, screen = compose([*form, "SAVE COMPLETE DRAFT", "RETRY SAME DRAFT"], lost_receipt)
+require(result["status"] == "owner_review_pending" and len(attempts) == 2 and attempts[0] == attempts[1])
+require(committed == [published()])
+require(len(request("owner-intake-list")["receipts"]) == 4)
+
+feed = iter(form)
+actions = []
+snapshot = published()
+policy = workspace.policy
+
+def rotate_at_confirmation(prompt=""):
+    if not prompt.startswith("Type SAVE"):
+        return next(feed)
+    require(Workspace(workspace.root).rotate_context(desktop.SCOPE))
+    require(Workspace(workspace.root).policy == policy)
+    return "SAVE COMPLETE DRAFT"
+
+def trace_rotation(action, **values):
+    actions.append(action)
+    return request(action, **values)
+
+try:
+    compose(rotate_at_confirmation, trace_rotation)
+except ValueError as exc:
+    require("owner authorization changed" in str(exc))
+else:
+    raise RuntimeError("old authority accepted a draft")
+require(actions == ["owner-intake-prepare", "owner-intake-capture"] and snapshot == published())
+request = desktop.owner_commands(program, ledger)
+
+feed = iter(form)
+snapshot = published()
+def pause_at_confirmation(prompt=""):
+    if not prompt.startswith("Type SAVE"):
+        return next(feed)
+    desktop.manage(program, ledger, "pause-local")
+    return "SAVE COMPLETE DRAFT"
+
+try:
+    compose(pause_at_confirmation, request)
+except ValueError as exc:
+    require("session is stale" in str(exc))
+else:
+    raise RuntimeError("paused console accepted a draft")
+require(snapshot == published())
+print("Menu 7: cancellation, future/pending preview, re-confirmation and pause passed")
+"""
+
+
+def check_menu7(setup, lab):
+    program, ledger = lab / "menu-program", lab / "menu-ledger"
+    execute(setup, "install", "--program", program)
+    args = ("--program", program, "--home", ledger)
+    execute(setup, "init-local", *args)
+    execute(setup, "enable-local", *args, "--confirm-new-generation")
+    print(execute("-c", MENU7_PROBE, program, ledger).strip())
+
 def main():
     if os.name != "nt":
         raise SystemExit("Windows required")
@@ -72,6 +234,9 @@ def main():
                                "memorystrata.pyz", "manifest.json")})
             archive.extractall(lab / "src")
         setup = lab / "src" / "MemoryStrataDesktop" / "setup.py"
+        check_menu7(setup, lab)
+        if sys.argv[1:] == ["--menu7-only"]:
+            return
         program, other, ledger = (lab / name for name in ("app", "other", "data"))
         run = program / "run.py"
         execute(setup, "install", "--program", program)
