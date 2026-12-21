@@ -195,12 +195,127 @@ def owner_commands(program, home):
     return request
 
 
+def nomination_slots(request):
+    """Queue entries are locators, never authorization or review choices."""
+    page = request("queue")
+    slots = {}
+    for group in ("candidates", "urgent", "new_evidence"):
+        for row in page[group]:
+            key = row["anchor"], row["when"]
+            slots[key] = None
+    return list(slots)
+
+
+def nomination_choice(options, prompt, ask):
+    raw = ask(prompt).strip()
+    if not (raw.isascii() and raw.isdecimal() and len(raw) <= 8 and 0 < int(raw) <= len(options)):
+        return None
+    return options[int(raw) - 1]
+
+
+def nomination_evidence(request, view, show):
+    """Show all evidence locally; use only the guarded view's eligible choices."""
+    unknown = None
+    choices = []
+    for row in view["claims"]:
+        event = request("receipt", id=row["receipt"])
+        details = {k: row[k] for k in ("kind", "direction", "value", "until", "fragment") if k in row}
+        source = event
+        if event["op"] == "owner-intake-date":
+            # Derived events store the nomination ID, not copied raw text.
+            # Resolve only its immutable source; the ordinary view's ticket
+            # is never read or used for a mutation.
+            if unknown is None:
+                unknown = request("review", anchor=view["anchor"], when="unknown")
+                if unknown["version"] != view["version"]:
+                    raise ValueError("review changed during source lookup")
+            claims = {claim["id"]: claim for claim in unknown["claims"]}
+            parent = claims.get(event["data"]["claim"])
+            if parent is None:
+                raise ValueError("dated source cannot be verified")
+            source = request("receipt", id=parent["receipt"])
+            if (source["op"] != "capture" or "owner_review" not in source["data"]
+                    or source["data"]["targets"] != [view["anchor"]]):
+                raise ValueError("not the original owner nomination")
+            details["date_evidence"] = event["data"]["reason"]
+        details["original"] = source["data"].get("text")
+        if row["id"] in view["eligible"] and (
+                not isinstance(details["original"], str)
+                or source["op"] != "capture" or "owner_review" not in source["data"]
+                or source["data"]["targets"] != [view["anchor"]]):
+            raise ValueError("no verifiable owner original")
+        if "timezone" in source["data"]:
+            details["original_timezone"] = source["data"]["timezone"]
+        if row["id"] in view["eligible"]:
+            choices.append(row["id"])
+            label = str(len(choices))
+        else:
+            label = "Evidence only"
+        show(label + ". " + json.dumps(details))
+    return choices
+
+
+def review_owner_nomination(request, *, ask=input, show=print):
+    """Handle at most one reviewed step; never refresh/retry a requested write."""
+    try:
+        slots = nomination_slots(request)
+        if not slots:
+            show("No review slots found.")
+            return
+        for i, (anchor, when) in enumerate(slots, 1):
+            mode = "verify date" if when == "unknown" else "review decision"
+            show(f"{i}. {mode}: " + json.dumps([anchor, when]))
+        slot = nomination_choice(slots, "Choose review slot by number, or Enter to leave: ", ask)
+        if slot is None:
+            return
+        anchor, when = slot
+        stage = "date" if when == "unknown" else "decide"
+        view = request("review", anchor=anchor, when=when, owner_nomination=True)
+        if (view.get("stage"), view.get("anchor"), view.get("when")) != (stage, anchor, when):
+            raise ValueError("guarded review unavailable")
+        show("Review slot: " + json.dumps([anchor, when]))
+        if prior := view.get("prior_decision"):
+            chosen = next((row for row in view["claims"] if row["id"] == prior["choose"]), {})
+            show("Previous decision: " + json.dumps({"value": chosen.get("value"),
+                                                      "reason": prior["reason"]}))
+        choices = nomination_evidence(request, view, show)
+        selected = nomination_choice(choices, "Choose eligible evidence by number, or Enter to leave: ", ask)
+        if selected is None:
+            return
+        if stage == "date":
+            date = ask("Verified effective date (YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ; blank if unknown): ").strip()
+            if not date or not (reason := ask("Date evidence (blank to leave): ").strip()):
+                return
+            show("Record this date only, without confirming a fact: " + json.dumps(date))
+            if ask("Type RECORD DATE: ") != "RECORD DATE":
+                return
+            result = request("date-candidate", anchor=anchor, claim=selected, when=date,
+                             reason=reason, ticket=view["ticket"], guard_version=view["version"])
+            if result.get("status") not in {"dated_candidate", "already_dated"}:
+                raise ValueError("date result not confirmed")
+            show("Date recorded as pending review. Open menu 4 again to review the candidate.")
+            return
+        if not (reason := ask("Independent decision reason (blank to leave): ").strip()):
+            return
+        selected_row = next(row for row in view["claims"] if row["id"] == selected)
+        show("Confirm this value at the reviewed time: " + json.dumps([selected_row["value"], when]))
+        if ask("Type CONFIRM DECISION: ") != "CONFIRM DECISION":
+            return
+        result = request("decide", anchor=anchor, when=when, choose=selected,
+                         reason=reason, ticket=view["ticket"], guard_version=view["version"])
+        if result.get("status") not in {"recorded", "already_recorded"}:
+            raise ValueError("decision result not confirmed")
+        show("Decision recorded. Read again at the intended time before use.")
+    except (OSError, RuntimeError, ValueError, KeyError, StopIteration):
+        show("Protected review unavailable or result unconfirmed. Reopen and check the current state; do not resubmit automatically.")
+
+
 def console(program, home):
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         raise ValueError("an interactive local terminal is required")
     request = owner_commands(program, home)
     while True:
-        command = input("1 Save owner draft | 2 List pending | 3 Review | Enter Exit: ").strip()
+        command = input("1 Save owner draft | 2 List pending | 3 Review | 4 Follow up nomination | Enter Exit: ").strip()
         if not command:
             break
         if command == "1":
@@ -224,6 +339,9 @@ def console(program, home):
                     result = request("owner-intake-review", receipt=receipt, choice=choice,
                                      reason=reason, ticket=review["ticket"])
                     print(json.dumps(result))
+
+        elif command == "4":
+            review_owner_nomination(request)
 
 
 def main():

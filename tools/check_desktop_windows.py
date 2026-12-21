@@ -42,6 +42,152 @@ else:
 """
 
 
+NOMINATION_PROBE = """
+import json
+import sys
+import importlib.util
+from pathlib import Path
+
+root, home = map(Path, sys.argv[1:])
+spec = importlib.util.spec_from_file_location("nomination_desktop", root / "setup.py")
+desktop = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(desktop)
+request = desktop.owner_commands(root, home)
+from memorystrata.git_bridge import pinned_snapshot
+from memorystrata.workspace import Workspace
+
+field = "fictional.channel"
+day = "2040-06-02"
+before_day = "2040-06-01"
+rejected = "Protected review unavailable"
+
+def require(condition):
+    if not condition:
+        raise RuntimeError("local nomination acceptance failed")
+
+def head():
+    return pinned_snapshot(home / "private" / "private.git")
+
+def nominate(name, color):
+    value = "Use "+color+" only in the fictional room."
+    request("owner-intake-capture", id=name, anchor=field, source=value,
+            value=value, rationale="Keep the stated scope.")
+    draft = request("owner-intake-view", receipt=name)
+    request("owner-intake-review", receipt=name, choice="nominate",
+            reason="Compared the wording to the original fictional notice.", ticket=draft["ticket"])
+
+def menu(answers, *, action=request, before_answer=None):
+    lines = []
+    values = iter(answers)
+    def ask(prompt):
+        if before_answer is not None:
+            before_answer(prompt)
+        return next(values)
+    desktop.review_owner_nomination(action, ask=ask, show=lines.append)
+    return lines
+
+nominate("first", "cedar")
+baseline = head()
+require(menu([""])[0].startswith("1. verify date:"))
+require(head() == baseline)
+try:
+    request("review", anchor=field, when="unknown", owner_nomination=True)
+except ValueError as exc:
+    if str(exc) != "unexpected or missing fields":
+        raise
+    require(any(line.startswith(rejected) for line in menu(["1"])))
+    require(head() == baseline)
+    print(json.dumps({"fixture":"old-core-refuses-menu-4"}))
+    raise SystemExit(0)
+
+date = ["1","1",day,"Checked the fictional date.","RECORD DATE"]
+decision = ["1","1","Compared the fictional source again.","CONFIRM DECISION"]
+require(head() == baseline)
+menu(["1","1",""])
+menu([*date[:-1], ""])
+require(head() == baseline)
+
+def reject_wrong_original(action, **data):
+    if action == "receipt":
+        return {"op":"capture","data":{"text":"An unrelated fictional original.",
+                                     "owner_review":{}, "targets":["another.field"]}}
+    return request(action, **data)
+require(any(line.startswith(rejected) for line in menu(["1"], action=reject_wrong_original)))
+require(head() == baseline)
+
+def rotate_before_confirmation(prompt):
+    if prompt == "Type RECORD DATE: ":
+        require(Workspace(home / "private").rotate_context(desktop.SCOPE))
+require(any(line.startswith(rejected) for line in menu(date, before_answer=rotate_before_confirmation)))
+require(head() == baseline)
+
+def pause_before_confirmation(prompt):
+    if prompt == "Type RECORD DATE: ":
+        desktop.manage(root, home, "pause-local")
+require(any(line.startswith(rejected) for line in menu(date, before_answer=pause_before_confirmation)))
+require(head() == baseline)
+desktop.manage(root, home, "enable-local")
+request = desktop.owner_commands(root, home)
+require(any("Date recorded as pending review" in line for line in menu(date, action=request)))
+after_date = head()
+require(after_date[0] != baseline[0])
+w = Workspace(home / "private")
+require(w.broker.stores["private"].read().query(desktop.SCOPE, field, day)["status"] != "ready")
+
+competing = []
+def different_version(prompt):
+    if prompt == "Type CONFIRM DECISION: ":
+        request("owner-intake-capture", id="another", anchor="another.field",
+                source="Unrelated fictional draft.", value="Keep separate.",
+                rationale="An independent item remains pending.")
+        competing.append(head())
+require(any(line.startswith(rejected) for line in menu(decision, action=request,before_answer=different_version)))
+require(len(competing)==1 and head() == competing[0])
+menu([*decision[:-1], ""],action=request)
+require(head() == competing[0])
+
+def submitted_response_is_unknown(action, **data):
+    if action == "decide":
+        result = request(action, **data)
+        require(result["status"]=="recorded")
+        raise RuntimeError("isolated fixture response lost")
+    return request(action, **data)
+
+require(any(line.startswith(rejected) for line in menu(decision, action=submitted_response_is_unknown)))
+after_first = head()
+require(after_first[1]["history"][:-1] == competing[0][1]["history"])
+require(any("No review slots" in line for line in menu([], action=request)))
+require(head() == after_first)
+
+from memorystrata.client import Client
+ordinary = Client(Workspace(home / "private"), desktop.SCOPE)
+try:
+    reply = ordinary.call({"action":"suggest", "anchor":field, "id":"ordinary",
+                           "value":"Use elm in the fictional room.", "text":"Use elm in the fictional room.",
+                           "day":day})
+    require(reply["status"]=="assessed")
+finally:
+    ordinary.close()
+ordinary_tip = head()
+require(any(line.startswith(rejected) for line in menu(["1"], action=request)))
+require(head() == ordinary_tip)
+
+nominate("replacement", "maple")
+menu(date, action=request)
+before_correction = head()
+cued = menu(["1",""],action=request)
+require(any("Previous decision" in line and "cedar" in line for line in cued))
+require(any("maple" in line and line.startswith("1.") for line in cued))
+require(head()==before_correction)
+menu(decision,action=request)
+book = Workspace(home / "private").broker.stores["private"].read()
+require(book.query(desktop.SCOPE, field, day)["value"] == "Use maple only in the fictional room.")
+require(book.query(desktop.SCOPE, field, before_day)["status"] != "ready")
+require(book.query(desktop.SCOPE, "another.field", day)["status"] == "pending")
+print(json.dumps({"fixture":"guarded-nomination-round-trip"}))
+"""
+
+
 def execute(*args, refused=False):
     result = subprocess.run([*PYTHON, *map(str, args)], capture_output=True, text=True, timeout=75)
     if (result.returncode != 0) != refused:
@@ -165,6 +311,17 @@ def main():
         execute(setup, "init-local", *base, refused=True)
         execute(setup, "status", *base, refused=True)
         require(snapshot(ledger) == keep)
+        nomination_program, nomination_home = lab / "new-program", lab / "new-data"
+        execute(setup, "install", "--program", nomination_program)
+        nomination_base = ("--program", nomination_program, "--home", nomination_home)
+        execute(setup, "init-local", *nomination_base)
+        execute(setup, "enable-local", *nomination_base, "--confirm-new-generation")
+        nomination = json.loads(execute("-c", NOMINATION_PROBE, nomination_program, nomination_home))
+        accepted = {"guarded-nomination-round-trip"}
+        if not os.environ.get("MEMORYSTRATA_TEST_NOMINATION_GUARD_REQUIRED"):
+            accepted.add("old-core-refuses-menu-4")
+        require(nomination["fixture"] in accepted)
+        print("Windows Desktop nomination:", nomination["fixture"])
         print("Windows Desktop: build, install, owner draft, stale session, and data-preserving uninstall passed")
 
 
