@@ -1,0 +1,44 @@
+name: Windows Desktop local baseline
+on:
+  pull_request:
+    paths:
+      - 'desktop/windows/**'
+      - 'tools/build_desktop_windows.py'
+      - 'tools/check_desktop_windows.py'
+      - 'tools/install_desktop_windows.ps1'
+      - 'tools/check_desktop_windows_installer.py'
+      - 'tools/build_zipapp.py'
+      - 'memorystrata/**'
+      - 'LICENSE'
+      - '.github/workflows/desktop-windows.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    runs-on: windows-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.11'
+      - run: git --version
+      - run: python -I -O -B tools/check_desktop_windows.py
+
+      - name: Verify pinned GitHub PowerShell install and uninstall
+        shell: pwsh
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          $actual = git rev-parse HEAD
+          if ($LASTEXITCODE -or $actual -cne $env:EXPECTED_HEAD) { throw 'Checkout is not the expected exact commit.' }
+          $tree = git rev-parse 'HEAD^{tree}'
+          if ($LASTEXITCODE) { throw 'Could not resolve the checked-out tree.' }
+          python -I -O -B tools/check_desktop_windows_installer.py $env:EXPECTED_HEAD $tree
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
