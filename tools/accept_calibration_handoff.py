@@ -27,7 +27,8 @@ NOTE = {
 }
 STEPS = (
     "a_verified_and_checkpointed", "owner_previewed_and_demoted", "a_previous_pin_not_ready",
-    "b_checkpoint_without_old_authority", "unrelated_manual_control_ready",
+    "b_checkpoint_without_old_authority", "live_control_pin_is_session_bound",
+    "unrelated_manual_control_ready",
     "completion_refused_without_writes", "confirmed_evidence_allows_completion",
     "unbound_channel_stays_unconfirmed",
 )
@@ -111,15 +112,13 @@ def published_ref(trial):
                   cwd=trial.root, capture_output=True, timeout=15, check=True).stdout.strip()
 
 
+def need_pin_status(call, pin, status, marker):
+    check(call("check", day=LATE, pin=pin) == {"status": status}, marker)
+
+
 def need_ready(call, answer, value, marker):
     check(answer["status"] == "ready" and answer["value"] == value and answer.get("pin"), marker)
-    check(call("check", day=LATE, pin=answer["pin"])["status"] == "ready", marker)
-
-
-def need_unusable(call, prior_pin, marker):
-    reply = call("check", day=LATE, pin=prior_pin)
-    check(reply["status"] in ("denied", "pending") and
-          not {"value", "pin", "action_pin"}.intersection(reply), marker)
+    need_pin_status(call, answer["pin"], "ready", marker)
 
 
 def need_unavailable(answer, marker):
@@ -129,7 +128,12 @@ def need_unavailable(answer, marker):
 
 def no_completion_write(trial, event):
     before = published_ref(trial), trial.version()
-    trial.publish(event, fails=True)
+    request = {"action": "submit", "expected": before[1], "events": [event]}
+    result = sp.run(trial.args("admin"), cwd=trial.work, timeout=60, input=line(request),
+                    capture_output=True)
+    check(result.returncode == 1 and not result.stdout and
+          result.stderr.splitlines() == [b"memorystrata: acceptance criteria not met"],
+          "fixture did not report the expected evidence rejection")
     check(before == (published_ref(trial), trial.version()), "refused completion changed publication")
 
 
@@ -176,9 +180,12 @@ def run_trial(root, program):
               "the owner did not preview the expected demotion")
         check(old_ref != published_ref(trial), "approved calibration did not publish")
         done.append(STEPS[1])
-        need_unusable(a, answer["pin"], "A's previous pin is still ready after calibration")
+        need_pin_status(a, answer["pin"], "pending", "A's previous-version pin was not pending")
         need_unavailable(a("read", **boundary), "A still received an actionable calibrated value")
         done.append(STEPS[2])
+
+        current_control = a("read", anchor=KEY, day=LATE)
+        need_ready(a, current_control, "green", "A could not verify the unaffected manual field")
 
         # A remains live; B does not exist until after the confirmed change.
         with session(trial, "measured") as b:
@@ -187,18 +194,23 @@ def run_trial(root, program):
                   "B did not reopen the same named checkpoint")
             check(not {"pin", "approval", "confirmation", "action_pin"}.intersection(resumed)
                   and answer["pin"] not in json.dumps(resumed), "checkpoint carried a use credential")
-            need_unusable(b, answer["pin"], "B accepted A's previous pin")
+            need_pin_status(b, answer["pin"], "denied", "B did not reject A's previous pin")
             need_unavailable(b("read", **boundary), "B obtained an actionable former value")
             task = b("tasks", **options)["items"]
             check(len(task) == 1 and task[0]["effective_phase"] not in ("completed", "dropped")
                   and task[0]["missing"] == [ANCHOR], "task did not expose missing current evidence")
             done.append(STEPS[3])
-            need_ready(b, b("read", anchor=KEY, day=LATE), "green", "unrelated manual control regressed")
+            need_pin_status(b, current_control["pin"], "denied", "B did not reject A's current control pin")
+            need_pin_status(a, current_control["pin"], "ready", "A's current control pin stopped working")
             done.append(STEPS[4])
+            b_control = b("read", anchor=KEY, day=LATE)
+            need_ready(b, b_control, "green", "B could not check its own manual control")
+            check(b_control["pin"] != current_control["pin"], "independent control pins were not distinct")
+            done.append(STEPS[5])
 
             no_completion_write(trial, finish)
             check(b("handoff", **TASK) == checkpoint, "refused completion changed the checkpoint")
-            done.append(STEPS[5])
+            done.append(STEPS[6])
 
             # Comparator: confirm the candidate via the normal owner workflow.
             review = trial.admin("review", anchor=ANCHOR, when=LATE)
@@ -213,7 +225,7 @@ def run_trial(root, program):
             finished = b("tasks", **options)["items"]
             check(published_ref(trial) != before_positive and len(finished) == 1 and
                   finished[0]["effective_phase"] == "completed", "satisfied task did not complete")
-            done.append(STEPS[6])
+            done.append(STEPS[7])
 
     # Same input and initial calibration; a separately initialized ordinary
     # profile is not the bound channel. Do not infer this after the demotion.
@@ -222,7 +234,7 @@ def run_trial(root, program):
         claim = witness("suggest", id="ordinary-input", **raw)
         check(claim.get("status") == "assessed", "unbound positive control did not submit")
         need_unavailable(witness("read", **boundary), "unbound channel auto-published a value")
-    done.append(STEPS[7])
+    done.append(STEPS[8])
     return tuple(done)
 
 

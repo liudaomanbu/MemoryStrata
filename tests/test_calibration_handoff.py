@@ -2,6 +2,7 @@
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
+from subprocess import CompletedProcess
 import unittest
 from unittest.mock import Mock, patch
 
@@ -25,22 +26,43 @@ class CalibrationHandoffGuard(unittest.TestCase):
                 self.assertFalse(stdout)
                 self.assertEqual(stderr, "Synthetic calibration handoff check failed.\n")
 
-    def test_unexpected_old_pin_and_unexpected_value_fail(self):
-        for reply in ({"status": "ready"}, {"status": "pending", "pin": "synthetic marker"}):
-            with self.subTest(reply=reply):
+    def test_stale_and_cross_session_denials_are_distinct(self):
+        for expected, actual in (("denied", "ready"), ("denied", "pending"),
+                                 ("pending", "ready"), ("pending", "denied")):
+            with self.subTest(expected=expected, actual=actual):
                 with self.assertRaises(RuntimeError):
-                    acceptance.need_unusable(Mock(return_value=reply), "synthetic old", "test failure")
+                    acceptance.need_pin_status(Mock(return_value={"status": actual}), "synthetic marker",
+                                               expected, "test failure")
+        with self.assertRaises(RuntimeError):
+            acceptance.need_pin_status(Mock(return_value={"status": "denied", "pin": "synthetic marker"}),
+                                       "synthetic marker", "denied", "test failure")
         with self.assertRaises(RuntimeError):
             acceptance.need_unavailable({"status": "pending", "value": "unchanged"}, "test failure")
 
-    def test_unexpected_completion_or_published_ref_change_fails(self):
+    def test_only_expected_evidence_rejection_with_unchanged_ref_passes(self):
         trial = Mock()
         trial.version.return_value = 4
-        changes = (b"before", b"after")
-        with patch.object(acceptance, "published_ref", side_effect=changes):
-            with self.assertRaises(RuntimeError):
-                acceptance.no_completion_write(trial, {"id": "fixture"})
-        trial.publish.assert_called_once_with({"id": "fixture"}, fails=True)
+        event = {"id": "fixture"}
+        evidence_rejection = CompletedProcess([], 1, b"", b"memorystrata: acceptance criteria not met\r\n")
+        unrelated_rejection = CompletedProcess([], 1, b"", b"memorystrata: unexpected or missing fields\n")
+        success = CompletedProcess([], 0, b"{}", b"")
+        for result, refs, must_fail in (
+            (evidence_rejection, [b"same", b"same"], False),
+            (evidence_rejection, [b"before", b"after"], True),
+            (unrelated_rejection, [b"same", b"same"], True),
+            (success, [b"same", b"same"], True),
+        ):
+            with self.subTest(result=result, refs=refs):
+                with patch.object(acceptance, "published_ref", side_effect=refs), \
+                        patch.object(acceptance.sp, "run", return_value=result) as execute:
+                    if must_fail:
+                        with self.assertRaises(RuntimeError):
+                            acceptance.no_completion_write(trial, event)
+                    else:
+                        acceptance.no_completion_write(trial, event)
+                self.assertEqual(json.loads(execute.call_args.kwargs["input"]),
+                                 {"action": "submit", "expected": 4, "events": [event]})
+                self.assertTrue(execute.call_args.kwargs["capture_output"])
 
     def test_failure_payload_and_external_arguments_never_echoed(self):
         with patch.object(acceptance, "run_fresh", side_effect=ValueError("fake path/pin/subprocess data")) as run:
