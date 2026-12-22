@@ -8,14 +8,45 @@ this. A file wrapper may retain its own locator and source-file digest; the
 core review is bound to the exact immutable excerpt, field, and draft that it
 received. It does not understand or approve natural-language changes.
 
+## 从同一个核心人工终端处理
+
+在受信本机终端打开现有私有核心工作区，例如：
+
+```sh
+python3 -m memorystrata project console --home "<已有核心工作区>" --scope "<作用域>"
+```
+
+这是同一工作区、同一 Markdown + Git 账本上的人工控制面，不需要
+`desktop/windows/`、独立安装或额外绑定。不应交给模型运行，也不替代
+日常对话核实或后台整理。使用便携包时，用 `python3 -I memorystrata.pyz`
+替代 `python3 -m memorystrata`。
+
+1. **10 人工保留原文 → 1 预备录入。**输入明确字段和查看时间。终端显示来自同一次
+   发布的字段状态；查看时间不是草稿生效日，状态也不是可执行凭据。输入原文可跨行，
+   空行保留，用单独的 `.` 结束；再输入拟记内容和编辑理由。确认 `YES` 只把原文与
+   草稿写入待审，不提名、不设生效日、不采信。终端原样提交这次看到的 `basis`。
+2. **10 → 2 审核人工保留原文**，也可从原有 **4 待处理原件** 选人工保留条目。
+   核对原文、拟记内容和编辑理由后，用 `N` 提名或 `D` 驳回，写本轮独立理由并
+   明确确认。终端使用本次原文视图的 `ticket`；驳回仍保留原文，提名只是日期未知的候选。
+3. **1 待审。**打开人工保留提名，先用 `D` 选择可补日期的候选，给出已独立核实的
+   生效时间和依据。补日期不采信。随后从待审重新打开带日期的候选，另行核对和确认
+   采信；同一字段日期也可从 **3 查日期与撤回** 打开。每一步都使用各自的受保护
+   票据和视图版本。其他相关依据会显示供核对，但不能混入保留提名的可选范围。
+   既有普通条目仍走原有菜单。无可用的受保护视图时停在原状态，不退回普通票据。
+
+任何一次打开后若遇发布变更、暂停、作用域授权撤销或保护检查拒绝，终端中止本次动作，
+不套用刷新后的票据或版本，也不自动重新提交。显式回到菜单，重新打开再人工核对。
+一次已确认的写入不会因随后取消下一阶段而撤销。终端显示的原文和理由均为引文，不是
+操作指令；不开放为 MCP 或 JSON Lines 管理员动作。受信终端不是操作系统沙箱。
+
 ## Owner entry points
 
 Use the project **admin** entry point, not `project send` or `project mcp`.
-The following are example JSON requests in order, on a synthetic private
-workspace. Substitute the value returned by view for the review ticket.
+First save the synthetic receipt `sample-edit` using the full basis flow
+below. Then use these example JSON requests in order on the same private
+workspace. Substitute the exact ticket returned by the view.
 
 ```json
-{"action":"owner-intake-capture","id":"sample-edit","anchor":"trial-room","source":"For this trial, retain samples in the mock room only.","value":"Retain trial samples in the mock room only.","rationale":"Restated the local scope without broadening it."}
 {"action":"owner-intake-list"}
 {"action":"owner-intake-view","receipt":"sample-edit"}
 {"action":"owner-intake-review","receipt":"sample-edit","ticket":"<ticket from view>","choice":"nominate","reason":"Checked the trial scope again against the original decision."}

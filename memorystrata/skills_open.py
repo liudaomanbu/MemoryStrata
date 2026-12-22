@@ -51,6 +51,7 @@ def validate(mappings, scopes):
 
 
 def visible(declaration, verified_model):
+    """A verified exact identity can suppress a capability, never a procedure."""
     return (declaration.get("kind") != "capability" or verified_model is None
             or verified_model not in declaration.get("satisfied_by", ()))
 
@@ -155,13 +156,20 @@ def _scalar(raw, continuation):
     return raw
 
 
-def _parse(raw, key):
-    lines = raw.splitlines(keepends=True)
-    require(bool(lines) and lines[0].rstrip("\r\n") == "---", "missing open skill frontmatter")
-    fields, body, current = {}, None, None
-    for i, line in enumerate(lines[1:], 1):
+# Iterate header lines only: no split or join of the instruction body at Level 1.
+_LINE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n|$)")
+_NONSPACE = re.compile(r"\S")
+
+
+def _parse(raw, key, *, body):
+    lines = _LINE.finditer(raw)
+    opening = next(lines)
+    require(opening.group().rstrip("\r\n") == "---", "missing open skill frontmatter")
+    fields, start, current = {}, None, None
+    for match in lines:
+        line = match.group()
         if line.rstrip("\r\n") == "---":
-            body = "".join(lines[i + 1:])
+            start = match.end()
             break
         if not line.strip() or line.lstrip().startswith("#"):
             continue
@@ -174,13 +182,13 @@ def _parse(raw, key):
                     "invalid open skill frontmatter")
             current = field
             fields[field] = value.strip(), []
-    require(body is not None and bool(body.strip()) and {"name", "description"} <= fields.keys(),
+    require(start is not None and _NONSPACE.search(raw, start) and {"name", "description"} <= fields.keys(),
             "invalid open skill frontmatter")
     desc = _scalar(*fields["description"])
     require(_scalar(*fields["name"]) == key and 0 < len(desc.strip()) <= 1024
             and not any(ord(c) < 32 or c == "\x7f" for c in desc) and screen(desc) == "public",
             "invalid open skill descriptor")
-    return {"name": key, "trigger": desc}, body
+    return {"name": key, "trigger": desc}, raw[start:] if body else None
 
 
 class OpenGuidance:
@@ -196,11 +204,11 @@ class OpenGuidance:
         except (OSError, Invalid, ValueError):
             return None
 
-    def _load(self, key, verified_model):
+    def _load(self, key, verified_model, *, body):
         if not _skill(key) or not visible(self.modes.get(key, {}), verified_model):
             return None
         try:
-            return _parse(_text(self.root.joinpath(*SKILLS, key, "SKILL.md")), key)
+            return _parse(_text(self.root.joinpath(*SKILLS, key, "SKILL.md")), key, body=body)
         except (OSError, Invalid, ValueError):
             return None
 
@@ -214,25 +222,28 @@ class OpenGuidance:
             return []
         result = []
         for key in sorted(keys):
-            if key not in reserved and (item := self._load(key, verified_model)) is not None:
+            if key not in reserved and (item := self._load(key, verified_model, body=False)) is not None:
                 result.append(item[0])
         return result
 
     def load(self, key, verified_model, resource):
-        item = self._load(key, verified_model)
+        # A resource request never expands the filesystem permission surface.
+        # Reject malformed selectors before opening even the parent instructions.
+        if resource is not None:
+            if type(resource) is not str or not 0 < len(resource) <= 160:
+                return None
+            folder, _, file = resource.partition("/")
+            if folder not in ("references", "assets") or not _part(file) or Path(file).suffix not in (".md", ".txt"):
+                return None
+        item = self._load(key, verified_model, body=True)
         if item is None:
             return None
         body = item[1]
         if resource is None:
             return body
-        # Trusted host explicit point-read only. No arbitrary paths, scripts,
-        # network locations, Markdown expansion or path sent back as metadata.
-        if type(resource) is not str or not 0 < len(resource) <= 160:
-            return None
-        folder, _, file = resource.partition("/")
-        if (folder not in ("references", "assets") or not _part(file)
-                or Path(file).suffix not in (".md", ".txt") or
-                (f"]({resource})" not in body and f"{chr(96)}{resource}{chr(96)}" not in body)):
+        # The *current* screened instructions, not a stale catalog entry, must
+        # explicitly name this one resource. Never expand links in the result.
+        if f"]({resource})" not in body and f"`{resource}`" not in body:
             return None
         try:
             return _text(self.root.joinpath(*SKILLS, key, folder, file))

@@ -127,6 +127,16 @@ class Access(unittest.TestCase):
         with self.assertRaises(Invalid):
             screen("pass\u200bword："+"dummy")
         self.assertEqual(screen("身份证: 示例"), "sensitive")
+        # Algorithmically constructed synthetic GB 11643 CN IDs (not real personal data).
+        valid_id = "110101200001010010"
+        self.assertEqual(screen(valid_id), "sensitive")
+        self.assertEqual(screen(f"证件{valid_id}已登记"), "sensitive")
+        # Hex digests and alphanumeric tokens containing the same 18 digits must not false-positive.
+        self.assertEqual(screen(f"a{valid_id}f" + "0" * 44), "public")
+        self.assertEqual(screen(f"d-{valid_id}" + "b" * 34), "public")
+        # Invalid check digit or impossible calendar date must not match bare CN ID rule.
+        self.assertEqual(screen("110101200001010011"), "public")
+        self.assertEqual(screen("110101199902290016"), "public")
 
     def test_no_silent_collection_to_less_restricted_level(self):
         s = self.gate.issue(self.capable)

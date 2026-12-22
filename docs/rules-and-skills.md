@@ -33,6 +33,21 @@
 2. **按需读正文**：现有 `memory_skill` 按明确名称返回 Markdown 正文，不返管理头、不跟随链接、不授予新权限。`procedure` 不因模型能力被拦；`capability` 只在独立验证的模型唯一标识命中 `satisfied_by` 时过滤。可信本机适配器可向 `Workspace.guidance` 传入 `verified_model`；映射未知时不屏蔽。配置的模型名不是证据，MCP／JSONL 客户端不能自己提供可信标识，点名也不授予跨域权限。
 3. **按需点读资源**：可信本机适配器对同一已授权技能显式传入 `resource="references/name.md"` 或 `assets/name.txt`。资源须以 Markdown 链接或行内代码在该技能正文里标明，只读单层目录的 UTF‑8 `.md`／`.txt` 普通文件，仍重验技能和作用域并扫描实际资源。不会自动跟链接、读脚本目录、执行脚本、改文件、联网或外发。不新增 MCP 工具或入参。
 
+### 可信适配器调用示例
+
+下面的 `ws` 是已打开的工作区，`session` 是已签发且作用域仍生效的会话。三个调用互相独立，每次重验作用域与当前模型适配，不用上次显示过某条目作为授权。
+
+```python
+catalog = ws.guidance(session, "sample", verified_model=verified_id)
+body = ws.guidance(session, "sample", skill="sample-review", verified_model=verified_id)
+note = ws.guidance(session, "sample", skill="sample-review",
+                   resource="references/tool.txt", verified_model=verified_id)
+```
+
+- **Level 1**：只生成目录项；不会拆分或拼接正文，也不打开附属文件。`SKILL.md` 的本机整文件安全扫描仍然必要：含不安全正文的技能连目录项也不出现。这里的“懒加载”指不把正文或资源预装入会话，并非完全不读取文件字节。
+- **Level 2**：只读该技能此刻的正文，保留换行，不展开链接。将 `verified_id=None` 表示“可信映射未知”，不把配置中的模型显示名当作已核身份。例：一个能力补足型技能仅标定为在 A 版本已满足，A 版精确匹配则不列、不读；换成尚未标定的 B 版或未知映射则保留。私有规程在三种情况下都保留，但始终受作用域授权约束。
+- **Level 3**：只点读正文当前明确引用的一份允许的文本。可以把脚本适用条件、合成工具名等写在 `references/tool.txt`；返回的是这份**引用说明**，不会跟进其中的路径或读、运行脚本。原有调用只支持本机受信适配器取资源；未扩充 MCP 参数。无权、引用已移除、选择器或文件不合法时统一返回 `{"status":"denied"}`，不附原文、目标或错误路径。
+
 技能头遵循 [Agent Skills 开放格式](https://agentskills.io/specification) 的 `name` 和 `description`，名称必须与目录一致。便携包不引入 YAML 依赖：支持普通／单引号／双引号字符串和基本多行标记，不解释 YAML 别名、构造器或任意复杂对象。其他元数据可留在本机文件，不产生授权。示例：
 
 ```markdown
