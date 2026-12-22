@@ -11,6 +11,7 @@ __init__ __main__ access authority book calibration client compaction console co
 draft extraction_evidence git_bridge hook intake isolation isolation_demo journal ledger manual
 measurement operator project_cli recall recovery security storage tasks
 transport wire worker workspace
+redact
 """.split()
 DOCS = """
 access authority calibration intake journal manual-markdown project-api
