@@ -76,6 +76,8 @@ def register(commands):
             p.add_argument("--approve")
         if verb == "worker":
             p.add_argument("--once", action="store_true")
+            p.add_argument("--focus", metavar="FIELD",
+                           help="with --once, prefer fresh originals with this declared field")
             p.add_argument("--interval", type=int, default=10)
             p.add_argument("--batch", type=int, default=5)
             p.add_argument("--budget", type=int, help="maximum attempts; required for a continuous model run")

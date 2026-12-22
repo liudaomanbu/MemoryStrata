@@ -966,7 +966,8 @@ class Worker:
                 return "sample_deferred"
         return "sampled"
 
-    def step(self, limit=5, checks=0):
+    def step(self, limit=5, checks=0, *, focus=None):
+        require(focus is None or name(focus), "invalid focus field")
         require(type(limit) is int and 1 <= limit <= 50 and type(checks) is int and 0 <= checks <= 20,
                 "invalid batch budget")
         require(not checks or self.processor is not structured, "sampling requires an authorized model")
@@ -986,6 +987,10 @@ class Worker:
                 self.retry_before_sample = bool(failures)
                 chosen = SystemRandom().sample(ready, min(checks, len(ready)))
                 return dict(Counter(self._sample(rid) for rid in chosen))
+        if focus is not None:
+            # Scope, profile and freshness were checked before this stable sort.
+            # Never infer priority from the source text or reorder human review.
+            current.sort(key=lambda rid: focus not in book.raw[rid]["targets"])
         slots = current[:limit]+failures[:max(0, limit-len(current))]
         if slots:
             counts = Counter()
@@ -1000,6 +1005,8 @@ class Worker:
 
 def run(client, args):
     require(1 <= args.interval <= 3600, "polling interval must be 1–3600 seconds")
+    require(args.focus is None or (args.once and name(args.focus)),
+            "--focus requires --once and a valid field ID")
     require(not args.review_undated or args.local_port is not None,
             "undated review requires an approved local model")
     processor = (LocalModel(client, args.local_port, args.timeout, review_undated=args.review_undated)
@@ -1013,7 +1020,7 @@ def run(client, args):
         while True:
             batch = args.batch if remaining is None else min(args.batch, remaining)
             sample = args.sample if remaining is None else min(args.sample, remaining)
-            result = worker.step(batch, sample)
+            result = worker.step(batch, sample, focus=args.focus)
             if remaining is not None:
                 remaining -= sum(result.values())
             if args.once:
