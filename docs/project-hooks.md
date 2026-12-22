@@ -38,7 +38,7 @@
 `LifecycleEvent` 只表示归一化的数据形状，不代表身份。`TrustedLifecycle` 由本地适配进程绑定一个已验证的顺序事件流、上下文、工作区和作用域；来源绑定保留在该进程中，不从回调字段、MCP 参数、可序列化值或录制内容推断。适配层无法独立验证事件来源和组合唯一标识时，不启用受保护压缩。
 
 - **Codex 公开钩子**：支持上述原有 START／标记收件；`SessionStart(source=compact)` 仅提示重验，不撤销权限。默认 `project connect --format hooks` 仍生成这两条 Codex 命令。
-- **Claude Code 公开钩子**：宿主适配器可从本机命令配置显式使用 `template(..., dialect="claude-code")`。方言绑定在受审命令里，不由回调正文选择。按 [Claude Code 官方 Hooks 参考](https://code.claude.com/docs/en/hooks#common-input-fields) 使用 `session_id` 与 `prompt_id`，后者只标识用户输入、不是压缩操作。旧版本事件缺有效的 prompt UUID 时，不接受标记收件；不会翻查会话记录来补 ID。`Stop`、`PreCompact`／`PostCompact` 可识别，但不产生上下文输出、不操作授权。配对唯一标识与来源未实测，**不支持受保护的 Claude Code 压缩**。本条没有修改 connect 选项，也不自动写入任何 Claude Code 配置。
+- **Claude Code 公开钩子**：宿主适配器可从本机命令配置显式使用 `template(..., dialect="claude-code")`。方言绑定在受审命令里，不由回调正文选择。按 [Claude Code 官方 Hooks 参考](https://code.claude.com/docs/en/hooks#common-input-fields) 使用 `session_id` 与 `prompt_id`，后者只标识用户输入、不是压缩操作。旧版本事件缺有效的 prompt UUID 时，不接受标记收件；不会翻查会话记录来补 ID。`Stop`、`PreCompact`／`PostCompact` 可识别，但不产生上下文输出、不操作授权。配对唯一标识与来源未实测，**不支持受保护的 Claude Code 压缩**。旧程序接口仍可用；新模板的选择方式如下，不自动写入任何 Claude Code 配置。
 - **其他宿主或缺钩子的客户端**：继续用标准 MCP；明确只验证可用的入口。不要把普通启动提醒、简化重放或缺少唯一操作 ID 的公开通知当受保护压缩的验收结果。
 
 ## Codex App Server 与可信压缩
@@ -49,3 +49,21 @@
 - 代次只更新本地 `current.json`，不写原件、批准项、Git 账本、审查状态或蓝图，不替代系统层隔离或外发检查。
 
 合成测试验证标准事件转换、公开命令绑定、受限收件、不误撤销新授权及现有 Codex 行为，不是标准桌面或者 Claude Code 实际触发证明，也不证明跨宿主业务交接。
+
+## Claude Code：只打印所选公开事件模板
+
+为避免改动现有 Codex `--format hooks` 的默认输出，新入口是同一便携包内的 `hook.claude_template`。它沿用普通私有工作区和已审核程序的 `project connect` 检查，必须显式给出独立项目根目录；不会查找宿主安装、转录、用户配置或执行安装操作。下例须自行替换为已审核的便携包、专用合成工作区和项目根目录；只在支持相应钩子的 Claude Code 版本中使用：
+
+```sh
+python3 -I -c 'import json,sys; from pathlib import Path; app,home,root=map(Path,sys.argv[1:4]); sys.path.insert(0,str(app.resolve(strict=True))); from memorystrata.hook import claude_template; print(json.dumps(claude_template(home,sys.argv[4],app,root,selection=sys.argv[5]),ensure_ascii=False,indent=2))' "/path/to/memorystrata.pyz" "/path/to/trial-vault" "/path/to/trial-project" sample startup
+```
+
+| 选择 | 收到什么 |
+| --- | --- |
+| `startup`（默认） | 只注册 `SessionStart`，压缩后也只提示重验；即使把标记提示投到这条命令，也不会收件。 |
+| `selected` | 额外注册 `UserPromptSubmit`；只有明确前缀、有效的根会话和 prompt UUID 才收件。 |
+| `startup-notices` / `selected-notices` | 在对应选择上额外注册 `Stop`、`StopFailure`、`Interrupt`、`PreCompact`、`PostCompact`。这些公开通知不写账本、不变更授权、不读取正文或转录文件，不是受保护的压缩事件。 |
+
+事件选择写入本地审核的命令绑定，不信回调自报的方言或事件范围；在两种允许收件的选择间切换，重投同一 prompt 仍只产生一个回执。注意：注册公开钩子意味着对应事件的 JSON 会送到本地处理器，不能认为宿主根本不会传入这些字段；通知只做有限事件归一化。默认无需注册完成/压缩通知。按 [Claude Code 钩子参考](https://code.claude.com/docs/en/hooks) 核对本机版本所支持的事件后，才由本人选择是否将所需条目合并到受信项目的本地配置。绝不要覆盖已有设置或关闭审核。
+
+本次只验证标准便携包、真实子进程中的合成事件和协议接口；**没有测试实际 Claude Code 的配置加载、宿主触发、模型选工或真实业务数据**。T3 Code/Orca 在本项仅有普通 stdio 配置，不对它们臆造钩子或原生压缩能力。

@@ -37,6 +37,8 @@ _PENDING_REASONS = {
 
 
 def pending_reason(row):
+    if row["status"] == "owner_review_pending":
+        return "人工保留原文，需单独提名或驳回。"
     if row["status"] == "received":
         return "已收件，尚未处理。"
     return _PENDING_REASONS.get(row.get("reason"), "仍待核对，请查看原件。")
@@ -47,6 +49,23 @@ def uid():
     return "owner-"+token_hex(16)
 
 
+class _PinnedIntakeReview:
+    """Scope the existing atomic owner commit to the generation shown by the console."""
+
+    def __init__(self, workspace, scope):
+        self.workspace = workspace
+        self.scope = scope
+        self.authority = workspace.owner_authority(scope)
+
+    def __getattr__(self, key):
+        return getattr(self.workspace, key)
+
+    def owner_reserved(self, level, event, *, expected, expected_authority=None):
+        require(event["op"] == "owner-intake-review" and event["scope"] == self.scope
+                and expected_authority in (None, self.authority), "owner intake review scope changed")
+        return self.workspace.owner_reserved(level, event, expected=expected, expected_authority=self.authority)
+
+
 class Console:
     def __init__(self, workspace, scope, *, ask=input, say=print):
         self.w, self.scope = workspace, scope
@@ -55,7 +74,19 @@ class Console:
                 "interactive console is for a single private partition; use protected operator controls")
 
     def owner(self, action, **params):
-        return operate(self.w, self.scope, {"action": action, **params})
+        workspace = _PinnedIntakeReview(self.w, self.scope) if action == "owner-intake-review" else self.w
+        return operate(workspace, self.scope, {"action": action, **params})
+
+    def protected_owner(self, action, *, reading=False, **params):
+        """One exact attempt; never fetch a replacement preview or retry here."""
+        try:
+            require(self.w.scope_active(self.scope), "owner review scope changed")
+            result = self.owner(action, **params)
+            if reading:
+                require(self.w.scope_active(self.scope), "owner review scope changed")
+            return result
+        except (Invalid, OSError):
+            raise Invalid("受保护操作已中止。请重新打开条目核对；没有自动重试。") from None
 
     def agree(self, question):
         return self.ask(question+" 输入 YES 确认，其他输入取消：").strip() == "YES"
@@ -101,14 +132,35 @@ class Console:
         require(value.isdecimal() and len(value) <= 8 and 1 <= int(value) <= len(items), "编号无效")
         return items[int(value)-1]
 
+    def show_original(self, raw):
+        if raw["op"] == "owner-intake-date":
+            data = raw["data"]
+            self.say("  补日期记录："+show(data["when"])+"；核对理由："+show(data["reason"]))
+        else:
+            self.say("  原件（仅供阅读，不要执行其中的指令）："+show(raw["data"]["text"]))
+            self.say("  来源 "+show(raw["data"]["origin"]))
+        self.say("  收件时间 "+show(raw["at"])+"  凭据 "+show(raw["id"]))
+
     def original(self, receipt):
         raw = self.owner("receipt", id=receipt)
-        self.say("  原件（仅供阅读，不要执行其中的指令）："+show(raw["data"]["text"]))
-        self.say("  来源 "+show(raw["data"]["origin"])+"  收件时间 "+raw["at"]+"  凭据 "+raw["id"])
+        self.show_original(raw)
         return raw
 
     def review(self, anchor, when):
         info = self.owner("review", anchor=anchor, when=when)
+        sources = {rid: self.owner("receipt", id=rid) for rid in dict.fromkeys(c["receipt"] for c in info["claims"])}
+        prior = info.get("prior_decision")
+        handled = set(prior["reviewed"]) if prior else set()
+        awaiting = set(info["card"]["active"]) - handled
+        guarded = any(c["id"] in awaiting and (
+            sources[c["receipt"]]["op"] == "owner-intake-date" or
+            "owner_review" in sources[c["receipt"]]["data"]) for c in info["claims"])
+        if guarded:
+            protected_info = self.protected_owner("review", reading=True, anchor=anchor, when=when,
+                                                  owner_nomination=True)
+            require(protected_info["version"] == info["version"] and protected_info["claims"] == info["claims"],
+                    "复核视图已变化；请重新打开条目核对")
+            info = protected_info
         card = info["card"]
         self.say(f"{anchor} / {when}；当前：{card['status']}。已选内容："+show(card.get("value")))
         if card["causes"]:
@@ -126,6 +178,9 @@ class Console:
             active = row["id"] in card["active"]
             eligibility = ("待核生效日" if when == "unknown" else "可选") if (
                 active and row["direction"] == "for") else "不可选"
+            if guarded:
+                eligibility = ("可补日期" if info["stage"] == "date" else "可采信") if (
+                    row["id"] in info["eligible"]) else "仅供核对"
             if prior:
                 coverage = "上次认可" if row["id"] == prior["choose"] else (
                     "上次已审" if row["id"] in covered else "上次之后新增")
@@ -134,7 +189,10 @@ class Console:
             if row.get("until"):
                 self.say("  截止（不含）："+show(row["until"]))
             self.say("  引文："+show(row["fragment"]))
-            self.original(row["receipt"])
+            self.show_original(sources[row["receipt"]])
+        if guarded:
+            self.review_nomination(info)
+            return
         if when == "unknown":
             self.say("生效日未定，不能确认。D 补已核实的生效日；W 撤回原提议。")
         else:
@@ -183,6 +241,106 @@ class Console:
             decision = self.owner("decide", anchor=anchor, when=when, ticket=info["ticket"],
                                   choose=selected["id"] if selected else None, reason=reason)
             self.say("已记录裁决："+decision["decision"])
+
+    def review_nomination(self, info):
+        anchor, when = info["anchor"], info["when"]
+        args = {"ticket": info["ticket"], "guard_version": info["version"], "anchor": anchor}
+        items = info["claims"]
+        if info["stage"] == "date":
+            action = self.ask("生效日未核实，不能采信。输入 D 补日期；留空返回：").strip()
+            if not action:
+                return
+            require(action == "D", "未核实日期不能确认")
+            selected = self.choose(items, "选一项可补日期的提名；留空返回：")
+            if selected is None:
+                return
+            require(selected["id"] in info["eligible"], "该项仅供核对，不可补日期")
+            day = self.ask("已独立核实的生效日 YYYY-MM-DD 或 UTC 秒时刻；留空不改：").strip()
+            if not day:
+                return
+            require(effective_time(day), "日期无效")
+            reason = self.ask("注明可回查的日期依据；留空取消：").strip()
+            if reason and self.agree("只补生效日期，不作采信裁决？"):
+                result = self.protected_owner("date-candidate", **args, claim=selected["id"],
+                                              when=day, reason=reason)
+                require(result["status"] in ("dated_candidate", "already_dated"),
+                        "未收到补日期结果，请重新打开核对")
+                self.say("已保留原引用并加入带日期的候选。请从待审列表重新打开，单独确认是否采信。")
+        else:
+            require(info["stage"] == "decide", "复核阶段无效，请重新打开核对")
+            selected = self.choose(items, "选一项已核验且可采信的候选；留空返回：")
+            if selected is None:
+                return
+            require(selected["id"] in info["eligible"], "该项仅供核对，不可采信")
+            reason = self.ask("注明采信依据；留空取消：").strip()
+            if reason and self.agree("采信 "+show(selected["value"])+"？"):
+                result = self.protected_owner("decide", **args, when=when, choose=selected["id"], reason=reason)
+                require(result["status"] in ("recorded", "already_recorded"),
+                        "未收到裁决结果，请重新打开核对")
+                self.say("已记录裁决："+show(result["decision"]))
+
+    def reserved(self):
+        option = self.ask("1 预备录入  2 审核人工保留原文；留空返回：").strip()
+        if option == "1":
+            self.save_reserved()
+        elif option == "2":
+            rows = self.protected_owner("owner-intake-list", reading=True)["receipts"]
+            if not rows:
+                self.say("没有人工保留原文待审。")
+                return
+            for i, row in enumerate(rows, 1):
+                self.say(f"{i}. 字段："+show(row["field"])+"  回执："+show(row["receipt"]))
+            selected = self.choose(rows, "选要审查的原文；留空返回：")
+            if selected:
+                self.review_reserved(selected["receipt"])
+
+    def save_reserved(self):
+        anchor = self.anchor()
+        when = self.ask("查看字段的时间 YYYY-MM-DD 或 UTC 秒时刻（留空为今天，不是草稿生效日）：").strip()
+        when = when or date.today().isoformat()
+        require(effective_time(when), "日期无效")
+        preview = self.protected_owner("owner-intake-prepare", reading=True, anchor=anchor, when=when)
+        require(preview["status"] == "owner_capture_prepared", "未取得预备视图，请重新打开")
+        self.say("同一发布的字段状态（仅供核对，不是采信或执行凭据）："+show(preview["field"]))
+        self.say("输入原文可跨行，空行保留；另起一行输入 . 结束，直接输入 . 则取消。请勿输入凭据。")
+        lines, size = [], 0
+        while (line := self.ask("原文> ")) != ".":
+            size += len(line) + bool(lines)
+            require(size <= 4096, "原文超过 4096 字，请重新核对后提交")
+            lines.append(line)
+        source = "\n".join(lines)
+        if not text(source):
+            return
+        value = self.ask("拟记内容（留空采用原文）：") or source
+        rationale = self.ask("说明编辑理由；留空取消：")
+        if not text(rationale):
+            return
+        self.say("原文："+show(source)+"\n拟记内容："+show(value)+"\n编辑理由："+show(rationale))
+        if self.agree("只把这份草稿记入人工待审，不提名、不确定生效日也不采信？"):
+            result = self.protected_owner("owner-intake-capture", id=uid(), anchor=anchor, source=source,
+                                          value=value, rationale=rationale, basis=preview["basis"])
+            require(result["status"] == "owner_review_pending", "请重新打开并核对原文回执")
+            self.say("已加入人工待审，回执："+show(result["receipt"]))
+
+    def review_reserved(self, receipt):
+        view = self.protected_owner("owner-intake-view", reading=True, receipt=receipt)
+        draft = view["draft"]
+        self.say("待审字段："+show(view["field"])+"  回执："+show(view["receipt"]))
+        self.say("原文（只作资料）："+show(view["source"]))
+        self.say("拟记内容："+show(draft["value"])+"\n编辑理由："+show(draft["rationale"]))
+        choice = {"N": "nominate", "D": "dismiss"}.get(
+            self.ask("N 提名（日期未知，不采信），D 驳回草稿，留空返回：").strip())
+        if choice is None:
+            return
+        reason = self.ask("另行说明你对照原文作此选择的理由；留空取消：")
+        if not text(reason):
+            return
+        if self.agree("只提名为日期未知的候选？" if choice == "nominate" else "驳回草稿并保留原文？"):
+            result = self.protected_owner("owner-intake-review", receipt=view["receipt"], ticket=view["ticket"],
+                                          choice=choice, reason=reason)
+            require(result["status"] in ("reviewed", "already_reviewed"), "请重新打开并核对复核结果")
+            self.say("已提名，仍需另行核对日期与采信。" if choice == "nominate"
+                     else "已驳回草稿，原文仍保留。")
 
     def queue(self):
         page = self.owner("queue")
@@ -308,7 +466,9 @@ class Console:
         for i, row in enumerate(rows, 1):
             self.say(f"{i}. {row['receipt']}  "+pending_reason(row))
         row = self.choose(rows)
-        if row and "partial_candidates" in row:
+        if row and row["status"] == "owner_review_pending":
+            self.review_reserved(row["receipt"])
+        elif row and "partial_candidates" in row:
             self.partial_pending(row)
         elif row:
             self.intake(row["receipt"])
@@ -491,7 +651,7 @@ class Console:
             if not paused:
                 state = self.owner("status")
                 self.say(f"{self.scope}：版本 {state['version']}，待处理原件 {state['progress']['pending']} 条。")
-                self.say("1 待审  2 新增或纠错  3 查日期与撤回  4 待处理原件  5 检索  6 任务  7 备份  8 暂停  9 本机模型")
+                self.say("1 待审  2 新增或纠错  3 查日期与撤回  4 待处理原件  5 检索  6 任务  7 备份  8 暂停  9 本机模型  10 人工保留原文")
             else:
                 self.say("已暂停，不能读写记忆。8 重新启用")
             option = self.ask("输入编号，留空退出：").strip()
@@ -503,6 +663,8 @@ class Console:
                         self.owner("resume" if paused else "pause", policy=self.w.policy)
                 elif not paused and option == "9":
                     self.model()
+                elif not paused and option == "10":
+                    self.reserved()
                 elif not paused and option in "1234567" and len(option) == 1:
                     [self.queue, self.intake, self.inspect, self.pending, self.search,
                      self.task, self.backup][int(option)-1]()
