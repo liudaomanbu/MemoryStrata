@@ -13,6 +13,7 @@ measurement operator project_cli recall recovery security skills_open storage ta
 transport wire worker workspace
 adapters
 redact
+synthesis
 """.split()
 DOCS = """
 access authority calibration intake journal manual-markdown project-api
