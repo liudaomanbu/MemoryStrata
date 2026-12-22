@@ -14,9 +14,11 @@ from memorystrata.console import Console, pending_reason
 from memorystrata.intake import intake
 from memorystrata.journal import parse, stable
 from memorystrata.operator import operate
+from memorystrata.security import utc
 from memorystrata.worker import LocalModel, Worker
 from memorystrata.workspace import Workspace, default_config
 from memorystrata.wire import Invalid
+from test_journal import event
 
 
 def proposal(value):
@@ -85,6 +87,48 @@ class Digestion(unittest.TestCase):
         self.assertEqual(self.book().version, n)
         self.assertEqual(self.book().query("unit", "channel", "2020-05-02")["status"], "pending")
         self.assertEqual(Worker(self.c, lambda item: {"outcome": "ok", "claims": []}).step(), {"ok": 1})
+
+    def test_focus_prefers_explicit_targets_with_fifo_bounded_and_still_pending(self):
+        scope, key, day = "unit", "focus.channel", "2020-05-02"
+        earlier = self.c.call({"action": "suggest", "id": "prior", "anchor": key,
+                               "day": "2020-05-01", "text": "synthetic prior", "value": "synthetic prior"})
+        slot = operate(self.w, scope, {"action": "review", "anchor": key, "when": "2020-05-01"})
+        operate(self.w, scope, {"action": "decide", "anchor": key, "when": "2020-05-01",
+                                "ticket": slot["ticket"], "choose": earlier["claim"],
+                                "reason": "synthetic baseline reviewed"})
+        prior = self.c.call({"action": "read", "anchor": key, "day": day})
+        self.assertEqual(prior.get("value"), "synthetic prior")
+        p = self.c.session.profile
+        rows = [
+            event("old-unbound", "capture", origin=p.actor, edition=p.edition,
+                  text=f"remember {day} other: phrase mentions {key}", targets=[]),
+            event("old-wrong-target", "capture", origin=p.actor, edition=p.edition,
+                  text=f"remember {day} other: no focus", targets=["other"]),
+            event("focused-multiple", "capture", origin=p.actor, edition=p.edition,
+                  text=f"remember {day} {key}: a single claim does not cover the other field", targets=[key, "other"]),
+            event("focused-exact", "capture", origin=p.actor, edition=p.edition,
+                  text=f"remember {day} {key}: legitimate candidate", targets=[key]),
+        ]
+        arrived_at = utc()
+        for row in rows:
+            row["at"] = arrived_at
+        self.w.owner("private", rows, expected=self.book().version)
+        worker = Worker(self.c)
+        with self.assertRaisesRegex(Invalid, "invalid focus field"):
+            worker.step(1, focus="?")
+        self.assertEqual(worker.step(1, focus=key), {"degraded": 1})
+        self.assertEqual(self.book().queue["focused-multiple"]["reason"], "incomplete_target_coverage")
+        self.assertEqual(self.book().queue["focused-exact"]["status"], "received")
+        restarted = Worker(Client(Workspace(self.w.root), scope))
+        self.addCleanup(restarted.client.close)
+        self.assertEqual(restarted.step(1, focus=key), {"ok": 1})
+        self.assertEqual(restarted.step(1, focus="not.present"), {"ok": 1})
+        self.assertNotIn("old-unbound", self.book().queue)
+        self.assertEqual(self.book().queue["old-wrong-target"]["status"], "received")
+        self.assertEqual(len([c for c in self.book().claims.values()
+                              if c["receipt"] == "focused-exact"]), 1)
+        self.assertEqual(self.c.call({"action": "read", "anchor": key, "day": day}), {"status": "pending"})
+        self.assertNotEqual(self.c.call({"action": "check", "day": day, "pin": prior["pin"]})["status"], "ready")
 
     def test_failures_rotated_and_not_accepted_as_facts(self):
         seen = []
