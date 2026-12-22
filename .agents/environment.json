@@ -1,0 +1,3 @@
+{
+  "install": "python3 -m memorystrata doctor && rm -f dist/memorystrata.pyz && python3 -I tools/build_zipapp.py dist/memorystrata.pyz"
+}
