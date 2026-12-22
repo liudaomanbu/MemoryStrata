@@ -4,6 +4,7 @@ from pathlib import Path
 import unicodedata
 import sys
 
+from .adapters import RENDERERS, codex_table as codex_table, render
 from .client import Client
 from .journal import parse
 from .operator import operate
@@ -47,7 +48,7 @@ def register(commands):
             continue
         p.add_argument("--scope", default="project")
         if verb == "connect":
-            p.add_argument("--format", choices=("json", "codex", "hooks"), default="json")
+            p.add_argument("--format", choices=(*RENDERERS, "hooks"), default="json")
             p.add_argument("--root", type=Path, help="approved project directory for optional hook config")
         if verb == "hook":
             p.add_argument("--binding", required=True)
@@ -121,13 +122,6 @@ def connection(c, program, interpreter):
     return {"command": str(py), "args": args}
 
 
-def codex_table(entry):
-    # JSON string and array quoting, with non-BMP Unicode left intact,
-    # keeps Windows backslashes and spaces inside a single argument.
-    return ("[mcp_servers.memorystrata]\ncommand = "+json.dumps(entry["command"], ensure_ascii=False)
-            +"\nargs = "+json.dumps(entry["args"], ensure_ascii=False)+"\n")
-
-
 def run(args):
     try:
         if args.verb == "verify-backup":
@@ -178,10 +172,11 @@ def run(args):
                     from .hook import template
                     return template(c, entry, args.root)
                 require(args.root is None, "--root only applies to hook setup")
-                if args.format == "codex":
-                    sys.stdout.buffer.write(codex_table(entry).encode("utf-8"))
+                setup = render(args.format, entry)
+                if isinstance(setup, str):
+                    sys.stdout.buffer.write(setup.encode("utf-8"))
                     return None
-                return {"mcpServers": {"memorystrata": entry}}
+                return setup
             finally:
                 c.close()
         c = Client(w, args.scope, args.profile)
