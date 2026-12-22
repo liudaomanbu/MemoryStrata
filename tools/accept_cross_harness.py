@@ -1,4 +1,5 @@
 """用标准便携包与纯合成工作区验证不同宿主配置间的 stdio MCP 交接。"""
+import argparse
 from contextlib import contextmanager
 import json
 from pathlib import Path
@@ -189,15 +190,28 @@ def scenario(trial):
     }
 
 
-def main():
-    if len(sys.argv) != 1:
-        print("此工具只创建新的合成环境，不接受外部路径。", file=sys.stderr)
-        return 2
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        # Unknown arguments can be private paths; do not echo them to CI logs.
+        self.exit(2, "参数错误；仅接受可选的 --program 和可信本地 .pyz。\n")
+
+
+def main(argv=None):
+    parser = _Parser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--program", type=Path,
+                        help="复用可信本地构建的 .pyz；省略时从当前检出构建。工作区总是新建的合成夹具。")
+    supplied = parser.parse_args(argv).program
     try:
         with TemporaryDirectory() as folder:
             root = Path(folder).resolve()
-            program = root/"memorystrata.pyz"
-            build(program)
+            if supplied is None:
+                program = root/"memorystrata.pyz"
+                build(program)
+            else:
+                # A UNC path can try remote authentication just by resolving it.
+                check(not str(supplied).replace(chr(92), "/").startswith("//"), "只接受本地程序")
+                program = supplied.resolve(strict=True)
+                check(program.is_file() and program.suffix == ".pyz", "需要可信的本地便携包")
             result = scenario(Trial(root, program))
     except (RuntimeError, OSError, ValueError, KeyError, IndexError, sp.SubprocessError):
         print("合成双进程验收失败；未输出工作区内容、路径或回执。", file=sys.stderr)
