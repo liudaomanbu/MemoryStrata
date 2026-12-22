@@ -12,10 +12,12 @@ from .access import Broker, Profile
 from .book import exact, name, names, text
 from .journal import Journal, parse, stable
 from .security import DENIED, ORDER, highest, protected, rank, screen
+from .skills_open import OpenGuidance, validate as validate_open_guidance, visible
 from .tasks import TERMINAL
 from .wire import Invalid, Stale, require, sha
 
 HANDOFF = "goal next ruled_out constraints pointers"
+_UNSELECTED = object()
 
 
 def atomic(path, obj):
@@ -66,7 +68,7 @@ def profile_for(cfg, key):
 
 
 def validate_config(cfg):
-    exact(cfg, "levels scopes profiles admitted rules skills destinations", "navigation")
+    exact(cfg, "levels scopes profiles admitted rules skills destinations", "navigation open_guidance")
     require(names(cfg["levels"]) and cfg["levels"] and set(cfg["levels"]) <= set(ORDER),
             "invalid level inventory")
     require(type(cfg["scopes"]) is dict and cfg["scopes"] and all(
@@ -87,12 +89,14 @@ def validate_config(cfg):
             require(type(profile["half_life"]) is int and profile["half_life"] > 0, "invalid decay")
     require(type(cfg["skills"]) is list, "invalid skill declarations")
     for skill in cfg["skills"]:
-        exact(skill, "name scope level trigger body kind satisfied_by")
+        exact(skill, "name scope trigger body kind satisfied_by", "level")
         require(name(skill["name"]) and skill["scope"] in cfg["scopes"]
-                and skill["level"] in cfg["levels"] and text(skill["trigger"]) and text(skill["body"])
+                and ("level" not in skill or skill["level"] in cfg["levels"])
+                and text(skill["trigger"]) and text(skill["body"])
                 and skill["kind"] in ("procedure", "capability") and names(skill["satisfied_by"]),
                 "invalid skill declaration")
     require(names([s["name"] for s in cfg["skills"]]), "duplicate skill")
+    validate_open_guidance(cfg.get("open_guidance", {}), cfg["scopes"])
     require(type(cfg["destinations"]) is dict and all(
         text(k) and v in ORDER for k, v in cfg["destinations"].items()), "invalid release targets")
     require(screen(cfg) == "public", "do not store secrets or restricted identifiers in configuration")
@@ -209,13 +213,41 @@ class Workspace:
         require(self.active(), "workspace paused or policy changed")
         return self.broker.issue(profile_for(self.config, profile))
 
-    def owner(self, level, events, *, expected):
-        """Versioned control-plane mutation. Never expose this to a model."""
+    def owner(self, level, events, *, expected, expected_authority=None):
+        """Versioned ordinary control-plane mutation. Never expose to a model."""
+        if expected_authority is not None:
+            require(level == "private" and len(events) == 1 and events[0]["op"] == "review",
+                    "guarded nomination requires one private review")
+        return self._owner_commit(level, events, expected=expected,
+                                  expected_authority=expected_authority)
+
+    def owner_authority(self, scope):
+        """Trusted owner view lineage, not a credential for client sessions."""
+        return self.identity, self.policy, self.context_epochs.get(scope)
+
+    def owner_reserved(self, level, event, *, expected, expected_authority=None):
+        """Separate one-event operator commit for the human-only intake path."""
+        return self._owner_commit(level, [event], expected=expected, reserved=True,
+                                  expected_authority=expected_authority)
+
+    def _owner_commit(self, level, events, *, expected, reserved=False, expected_authority=None):
         with locked(self.lockfile):
+            if expected_authority is not None:
+                fresh = Workspace(self.root)
+                scope = events[0]["scope"]
+                if (not fresh.scope_active(scope)
+                        or fresh.owner_authority(scope) != expected_authority):
+                    raise Stale("owner intake authority changed; review again")
             require(self.active() and level in self.paths and type(expected) is int, "inactive or missing level")
             books, stamp = self.broker._snapshot()
             for event in events:
                 scope, data = event["scope"], event["data"]
+                require(not (event["op"] == "capture" and type(data) is dict and "owner_source" in data),
+                        "owner-only dated sources require the atomic date review")
+                distinct = (event["op"] in ("owner-intake-review", "owner-intake-date")
+                            or event["op"] == "capture" and type(data) is dict and "owner_review" in data)
+                require(distinct == reserved and (not reserved or level == "private"),
+                        "owner-reserved intake needs the dedicated private operator entry")
                 require(scope in self.config["scopes"] and rank(level) >= rank(self.config["scopes"][scope]),
                         "unsafe partition")
                 require(not any(event["id"] in b.events for l, b in books.items() if l != level),
@@ -273,8 +305,8 @@ class Workspace:
             session.taint = highest(session.taint, level)
             return {"status": "ready", **prior}
 
-    def guidance(self, session, scope, *, skill=None):
-        """Only return authorized descriptors unless explicitly loading a skill."""
+    def guidance(self, session, scope, *, skill=_UNSELECTED, verified_model=None, resource=None):
+        """Trusted local broker only: an asserted profile name is not a verified model ID."""
         g = self.broker
         with g.lock:
             if not g._live(session, scope):
@@ -283,22 +315,40 @@ class Workspace:
             denied = g._access(session, scope, level)
             if denied:
                 return denied
-            choices = []
-            for s in self.config["skills"]:
-                if s["scope"] != scope or g._access(session, scope, s["level"]):
-                    continue
-                if skill is not None and skill != s["name"]:
-                    continue
-                # The configured model name does not attest the actual
-                # host capability. Keep the authorized descriptor available;
-                # the body still requires a scoped, explicit skill lookup.
-                if skill == s["name"]:
-                    session.taint = highest(session.taint, level, s["level"])
-                    return {"status": "ready", "body": s["body"]}
-                choices.append({"name": s["name"], "trigger": s["trigger"]})
-                level = highest(level, s["level"])
-            if skill is not None:
+            selected = skill is not _UNSELECTED
+            if ((verified_model is not None and not name(verified_model))
+                    or (selected and not name(skill)) or (not selected and resource is not None)):
                 return DENIED.copy()
+            mapping = self.config.get("open_guidance", {}).get(scope)
+            opened = OpenGuidance(mapping) if mapping is not None else None
+            choices, reserved = [], set()
+            for s in self.config["skills"]:
+                if s["scope"] != scope:
+                    continue
+                reserved.add(s["name"])
+                if not visible(s, verified_model) or ("level" in s and g._access(session, scope, s["level"])):
+                    continue
+                ceiling = s.get("level", level)
+                if selected and skill == s["name"] and resource is None:
+                    session.taint = highest(session.taint, level, ceiling)
+                    return {"status": "ready", "body": s["body"]}
+                if not selected:
+                    choices.append({"name": s["name"], "trigger": s["trigger"]})
+                    level = highest(level, ceiling)
+            if selected:
+                if opened is None or skill in reserved:
+                    return DENIED.copy()
+                result = opened.load(skill, verified_model, resource)
+                if result is None or not g._live(session, scope):
+                    return DENIED.copy()
+                session.taint = highest(session.taint, level)
+                return {"status": "ready", "body": result}
+            rules = self.config["rules"].get(scope, {})
+            if opened is not None:
+                choices.extend(opened.summaries(reserved, verified_model))
+                if "AGENTS.md" not in rules and (guidance := opened.rules()) is not None:
+                    rules = {"AGENTS.md": guidance, **rules}
+                if not g._live(session, scope):
+                    return DENIED.copy()
             session.taint = highest(session.taint, level)
-            return {"status": "ready", "policy": self.policy, "skills": choices,
-                    "rules": self.config["rules"].get(scope, {})}
+            return {"status": "ready", "policy": self.policy, "skills": choices, "rules": rules}

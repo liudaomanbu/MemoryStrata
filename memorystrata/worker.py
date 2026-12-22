@@ -132,7 +132,8 @@ def _whole_source_day(when, source):
         return False
     token = (r"(?<![A-Za-z0-9_+./-])" + re.escape(when)
              + r"(?![A-Za-z0-9_+/-]|[.]\d|[ \t]+\d{1,2}:\d{2})")
-    return re.search(token, source) is not None
+    return any(re.search(token, _HARD_WRAP.sub(" ", p))
+               for p in _PARAGRAPH_SPLIT.split(source))
 
 
 # These markers only nominate an exact day for a second, field-specific
@@ -170,17 +171,66 @@ _DATE_FORMAT = {"type": "json_schema", "json_schema": {
     }}}
 
 
+# Nearby words may qualify the effective-date phrase itself. An
+# applicability exception attached to the operation ("effective on D,
+# and applies only if ...") is not a contingency on the effective date.
+_EFFECTIVE_NEGATED_PREFIX = re.compile(
+    r"\b(?:no[ \t]+longer|never|not(?:[ \t]+(?:yet|currently))?|"
+    r"ceased[ \t]+to[ \t]+be|stopped[ \t]+being)[ \t]+$",
+    re.IGNORECASE,
+)
+_EFFECTIVE_CONDITIONAL_SUFFIX = re.compile(
+    r"^[ \t]*(?:,[ \t]*)?(?:(?:only[ \t]+)?if|unless|provided[ \t]+that|"
+    r"subject[ \t]+to|contingent[ \t]+on)\b",
+    re.IGNORECASE,
+)
+
+
+def _effective_role_is_withheld(clause, occurrence):
+    return (
+        _EFFECTIVE_NEGATED_PREFIX.search(clause[:occurrence.start()]) is not None
+        or _EFFECTIVE_CONDITIONAL_SUFFIX.match(clause[occurrence.end():]) is not None
+    )
+
+
+# Split distinct paragraphs before folding hard wraps. Normalizing only for
+# inspection keeps original evidence bytes and paragraph boundaries intact.
+_PARAGRAPH_SPLIT = re.compile(r"\r?\n[ \t]*\r?\n+")
+_HARD_WRAP = re.compile(r"[ \t]*\r?\n[ \t]*")
+_LINKED_ACTIVATION_VETO = re.compile(
+    r"\b(?:no[ \t]+longer|never|not(?:[ \t]+yet)?)[ \t]+"
+    r"(?:(?:currently|be)[ \t]+)?(?:effective|in[ \t]+effect|take[ \t]+effect)\b"
+    r"|\b(?:effective[ \t]+date|effective[ \t]+start|date[ \t]+of[ \t]+effect|"
+    r"takes?[ \t]+effect|starts?[ \t]+applying)\b[^.;!?\r\n\u3002\uff1b]{0,80}"
+    r"\b(?:contingent|conditional|subject[ \t]+to|pending|not[ \t]+confirmed|"
+    r"unconfirmed|unsettled|unknown|only[ \t]+if|unless|not[ \t]+yet[ \t]+set)\b"
+    r"|\b(?:approval|authorization|activation|effective[ \t]+date)\b"
+    r"[^.;!?\r\n\u3002\uff1b]{0,40}\b(?:withdrawn|revoked|cancelled|canceled|rescinded|deferred)\b"
+    r"|\u5c1a\u672a\u751f\u6548|\u672a\u751f\u6548|\u4e0d\u751f\u6548|"
+    r"(?:\u751f\u6548|\u5b9e\u65bd)\u65e5\u671f[^;\u3002\uff1b]{0,30}(?:\u5f85\u5b9a|\u672a\u5b9a|\u4ee5.+\u4e3a\u524d\u63d0)",
+    re.IGNORECASE,
+)
+
+
 def _day_roles(passage):
-    effective, withheld = set(), set()
-    for clause in re.split(r"[。！？；;\n]+|(?<=\.)\s+", passage):
-        destination = withheld if _TENTATIVE_DAY.search(clause) else effective
-        for pattern in _EFFECTIVE_DAY:
-            destination.update(m[1] for m in pattern.finditer(clause) if date_ok(m[1]))
-    recorded = {m[1] for m in _RECORD_DAY.finditer(passage) if date_ok(m[1])}
+    effective, withheld, recorded = set(), set(), set()
+    for paragraph in _PARAGRAPH_SPLIT.split(passage):
+        normalized = _HARD_WRAP.sub(" ", paragraph)
+        for clause in re.split(r"[\u3002\uff01\uff1f\uff1b;]+|(?<=\.)\s+", normalized):
+            for pattern in _EFFECTIVE_DAY:
+                for occurrence in pattern.finditer(clause):
+                    day = occurrence[1]
+                    if not date_ok(day):
+                        continue
+                    if _TENTATIVE_DAY.search(clause) or _effective_role_is_withheld(clause, occurrence):
+                        withheld.add(day)
+                    else:
+                        effective.add(day)
+        recorded.update(m[1] for m in _RECORD_DAY.finditer(normalized) if date_ok(m[1]))
     return effective - withheld, recorded | withheld
 
 def _passages(current):
-    spans = [p.strip() for p in re.split(r"\r?\n[ \t]*\r?\n+", current) if p.strip()]
+    spans = [p.strip() for p in _PARAGRAPH_SPLIT.split(current) if p.strip()]
     require(1 <= len(spans) <= 16 and all(len(p) <= 2048 for p in spans)
             and sum(map(len, spans)) <= 6000, "select a smaller complete original")
     return spans
@@ -199,23 +249,361 @@ _CONTINUATION = re.compile(
 )
 
 
-def _same_decision_passage(spans, original, pos):
-    """Copy bounded adjacent qualification verbatim; never recognize approval."""
-    require(not _CONTINUATION.match(spans[pos]), "a qualification is not a standalone decision")
-    end = pos
-    while end + 1 < len(spans) and _CONTINUATION.match(spans[end+1]):
-        end += 1
-    require(end - pos <= 2, "select a smaller complete original")
-    if end == pos:
-        return spans[pos]
+_FIELD_SPELLING = r"(?a:[A-Za-z0-9][A-Za-z0-9._-]{0,63})"
+# Whitespace between the label and ID can include full-width spacing
+# and one soft line wrap, but never a blank paragraph or part of the ID.
+_FIELD_SPACE = r"[ \t\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]"
+_FIELD_WRAP = _FIELD_SPACE+r"*\r?\n"+_FIELD_SPACE+r"*"
+_FIELD_GAP = r"(?:"+_FIELD_WRAP+r"|"+_FIELD_SPACE+r"*)"
+_EN_FIELD = r"\bfield(?:"+_FIELD_WRAP+r"|"+_FIELD_SPACE+r"+)"
+_ZH_FIELD = r"\u5b57\u6bb5"+_FIELD_GAP
+_BOUND_QUALIFIER = re.compile(
+    r"^(?:(?:condition|exception|prerequisite|limit) for (?:the )?"+_EN_FIELD
+    +r"(?P<en_tick>\x60?)(?P<english>"+_FIELD_SPELLING+r")(?P=en_tick)"+_FIELD_GAP+r"[:\uff1a]"
+    +r"|"+_ZH_FIELD+r"(?P<cn_tick>\x60?)(?P<chinese>"+_FIELD_SPELLING+r")(?P=cn_tick)"
+    +_FIELD_GAP+r"\u7684(?:\u6761\u4ef6|\u4f8b\u5916|\u524d\u63d0|\u9650\u5236)"
+    +_FIELD_GAP+r"[:\uff1a])",
+    re.IGNORECASE,
+)
+
+
+_FIELD_LABEL = re.compile(
+    r"(?:"+_EN_FIELD+r"|"+_ZH_FIELD+r")"
+    r"(?P<tick>\x60?)(?P<id>"+_FIELD_SPELLING+r")(?P=tick)"
+    r"(?=$|[^A-Za-z0-9._-])",
+    re.IGNORECASE | re.ASCII,
+)
+_BARE_FIELD_LABEL = re.compile(
+    r"^"+_FIELD_GAP+r"(?:[:=\uff1a]|\b(?:is|was|has|takes?|means)\b|\u662f|\u5df2|\u4e3a)",
+    re.IGNORECASE | re.ASCII,
+)
+
+
+_MARKDOWN_LIST_ITEM = r"(?:[-+*]|[0-9]{1,3}[.)])[ \t]+"
+_QUALIFIER_LIST_PREFIX = r"[ \t]*(?:"+_MARKDOWN_LIST_ITEM+r")+"
+_QUALIFIER_LIST_MARKER = re.compile(r"^"+_QUALIFIER_LIST_PREFIX)
+_QUALIFIER_LIST_SIBLING = re.compile(r"^"+_QUALIFIER_LIST_PREFIX, re.MULTILINE)
+_SOURCE_FENCE = re.compile(
+    r"^(?P<quote>(?:[ \t]*>)*)(?P<indent>[ \t]*)"
+    r"(?P<item>(?:"+_MARKDOWN_LIST_ITEM+r")*)"
+    r"(?P<mark>\x60{3,}|~{3,})(?P<rest>[^\r\n]*)(?=\r?$)", re.MULTILINE)
+
+
+def _valid_fence_opener(m):
+    return m["mark"][0] != "\x60" or "\x60" not in m["rest"]
+
+
+def _first_qualification_fence(span):
+    first = next((m for m in _SOURCE_FENCE.finditer(span) if _valid_fence_opener(m)), None)
+    return first, bool(first and (first["quote"] or first["item"]))
+
+
+def _fence_indent(found, *, include_item=False):
+    indent = found["indent"]
+    # A blockquote marker can consume one following space before its
+    # contents. List indentation is measured in the remaining container.
+    if found["quote"] and indent.startswith(" "):
+        indent = indent[1:]
+    if include_item:
+        indent += found["item"] or ""
+    return len(indent.expandtabs(4))
+
+
+def _is_fence_close(found, opener, depth, body_indent):
+    mark = found["mark"]
+    return (found["quote"].count(">") == depth and not found["item"]
+            and body_indent <= _fence_indent(found) <= body_indent + 3
+            and len(mark) >= len(opener) and mark[0] == opener[0] and not found["rest"].strip())
+
+
+def _fenced_span_states(spans, original):
+    """Align the unchanged passages to original, then mark example-only or mixed passages."""
+    if original is None:
+        return {}
+    ranges, opening, offset = [], None, 0
+    for line in original.splitlines(keepends=True):
+        next_offset = offset + len(line)
+        found = _SOURCE_FENCE.fullmatch(line.rstrip("\r\n"))
+        if found:
+            mark = found["mark"]
+            depth = found["quote"].count(">")
+            if opening:
+                start, opener, opener_depth, item_body = opening
+                if _is_fence_close(found, opener, opener_depth, item_body):
+                    ranges.append((start, next_offset, True))
+                    opening = None
+            elif _valid_fence_opener(found):
+                body = _fence_indent(found, include_item=True) if found["item"] else 0
+                opening = (offset, mark, depth, body)
+        offset = next_offset
+    if opening:
+        ranges.append((opening[0], len(original), False))
+    if not ranges:
+        return {}
+    states, cursor = {}, 0
+    for i, span in enumerate(spans):
+        start = original.find(span, cursor)
+        require(start >= cursor, "cannot align fenced evidence")
+        cursor = start + len(span)
+        for left, right, closed in ranges:
+            if states.get(i) == "blocked":
+                break  # a later terminal example cannot make mixed prose safe
+            if left >= cursor or start >= right:
+                continue
+            if left <= start:
+                states[i] = "example" if closed and cursor <= right else "blocked"
+            elif not closed or (right > cursor and original[cursor:right].strip()):
+                # The initial prose is outside the example. Its label
+                # still establishes whether adjoining fields are relevant,
+                # but the mixed passage itself cannot be selected.
+                states[i] = "leading"
+            elif right < cursor and original[right:cursor].strip():
+                states[i] = "blocked"
+            else:
+                # Prose followed by an exact terminal example. Scope checks
+                # may continue afterward without including the example.
+                states[i] = "terminal"
+    return states
+
+
+_BOLD_LABEL_CHARS = r"[^:\r\n\uff1a]{1,180}?"
+_QUALIFIER_BOLD_LABEL = re.compile(
+    r"^(?P<mark>\*\*|__)(?P<label>"+_BOLD_LABEL_CHARS
+    +r"(?:"+_FIELD_WRAP+_BOLD_LABEL_CHARS+r")?)"
+    r"(?:(?P<inner>[:\uff1a])(?P=mark)|(?P=mark)(?P<outer>"+_FIELD_GAP+r"[:\uff1a]))")
+
+
+def _qualifier_label_text(passage):
+    # Meeting notes frequently set a qualification in list items or put
+    # its leading label in bold. Ignore that decoration only to recognize
+    # pre-existing label forms; evidence alignment still uses the original.
+    inspected = _QUALIFIER_LIST_MARKER.sub("", passage, count=1)
+    return _QUALIFIER_BOLD_LABEL.sub(
+        lambda m: m["label"] + (m["inner"] or m["outer"]), inspected, count=1)
+
+
+def _named_qualifier(passage):
+    return _BOUND_QUALIFIER.match(_qualifier_label_text(passage))
+
+
+def _same_rule_reference(passage):
+    return _CONTINUATION.match(_qualifier_label_text(passage))
+
+
+def _field_token(key):
+    # A final period can be sentence punctuation but an internal one is
+    # always part of an identifier. ASCII letters under flags stay ASCII.
+    return (r"(?<![A-Za-z0-9._-])" + re.escape(key)
+            + r"(?=$|[^A-Za-z0-9._-]|\.(?![A-Za-z0-9._-]))")
+
+
+def _conflicting_field(passage, anchor, targets):
+    # Recognize labels case-insensitively, never reinterpret the captured
+    # spelling as the ledger's case-sensitive identifier.
+    items, _ = _qualifier_list_items(passage)
+    for item in items:
+        named = _named_qualifier(item)
+        if named and (named["english"] or named["chinese"]) != anchor:
+            return True
+    # Reuse the same label inspection for pure-letter IDs followed by a
+    # Markdown closing marker; raw evidence is never changed here.
+    inspected = "\n".join(map(_qualifier_label_text, items))
+    for m in _FIELD_LABEL.finditer(inspected):
+        field = m["id"]
+        tail = inspected[m.end():]
+        if field == anchor:
+            continue
+        # A punctuation period after an unquoted identifier is not part
+        # of the name unless that exact spelling is a declared target.
+        if not m["tick"] and field not in targets and field.endswith(".") and (
+                not tail or tail[0].isspace()):
+            field = field[:-1]
+        if field != anchor and (m["tick"] or not field.isalpha() or _BARE_FIELD_LABEL.match(tail)):
+            return True
+    return any(m[0] != anchor for k in targets
+               for m in re.finditer(_field_token(k), inspected, re.IGNORECASE | re.ASCII))
+
+
+def _qualifier_list_items(span):
+    # Only the scope check walks explicit consecutive Markdown list items.
+    # Source passages, model indices, and candidate quotes are unchanged.
+    fence, _ = _first_qualification_fence(span)
+    if fence:
+        span = span[:fence.start()]
+    cuts = [0, *(m.start() for m in _QUALIFIER_LIST_SIBLING.finditer(span) if m.start()), len(span)]
+    return [span[left:right].strip() for left, right in zip(cuts, cuts[1:])], fence is not None
+
+
+def _qualifier_tail_needs_review(spans, start, anchor, *, after_other_field=True, skip_initial=True, states=None):
+    # If the initial qualifier was already resolved, inspect the rest of
+    # that paragraph. After a fenced example all following items are new.
+    states = states or {}
+    for i, span in enumerate(spans[start:]):
+        state = states.get(start + i)
+        if state == "example":
+            continue
+        if state == "blocked":
+            return True
+        items, has_fence = _qualifier_list_items(span)
+        if i == 0 and skip_initial:
+            items = items[1:]
+        for j, item in enumerate(items):
+            named = _named_qualifier(item)
+            if not named:
+                if not _same_rule_reference(item):
+                    if i == 0 or j:
+                        # Another bullet in this same paragraph may just be
+                        # a list body. Keep looking for explicitly named limits.
+                        continue
+                    return False  # a new independent passage ends the block
+                if after_other_field:
+                    return True
+                continue
+            field = named.group("english") or named.group("chinese")
+            if field.casefold() == anchor.casefold():
+                return True
+        if has_fence and state not in ("leading", "terminal"):
+            return False
+    return False
+
+
+def _prose_before_fence(span):
+    fence, quoted = _first_qualification_fence(span)
+    if not fence:
+        return span
+    if quoted:
+        # Don't infer how much of a quotation's example belongs to the
+        # surrounding decision. Keep it pending rather than clipping it.
+        return None
+    prefix = span[:fence.start()].rstrip()
+    # Only cut a terminal, closed example after a complete sentence.
+    # An open fence, a body introduced by a colon, or prose beyond the
+    # example could be part of the same decision and must stay pending.
+    if not prefix.endswith((".", "!", "?", "\u3002", "\uff01", "\uff1f")):
+        return None
+    opening = fence["mark"]
+    for closing in _SOURCE_FENCE.finditer(span, fence.end()):
+        if _is_fence_close(closing, opening, 0, 0):
+            return prefix if not span[closing.end():].strip() else None
+    return None
+
+
+def _linked_quote(spans, original, pos, end, last):
     left = cursor = 0
     for i, span in enumerate(spans[:end+1]):
         start = original.find(span, cursor)
-        require(start >= cursor, "cannot align linked evidence")
-        cursor = start + len(span)
+        if start < cursor:
+            return None
+        cursor = start + len(last if i == end else span)
         if i == pos:
             left = start
-    quote = original[left:cursor]
+    return original[left:cursor]
+
+
+def _bound_field_qualification(spans, original, pos, anchor, targets, states=None):
+    """An explicitly named adjacent qualifier can constrain a bound decision, not form a new one."""
+    states = states or {}
+    first = _prose_before_fence(spans[pos])
+    if first is None or _same_rule_reference(first) or _named_qualifier(first):
+        return None  # owner must bind this to an actual decision; do not manufacture one
+    if first != spans[pos]:
+        return None if _qualifier_tail_needs_review(spans, pos+1, anchor, skip_initial=False, states=states) else first
+    anchor_token = re.compile(_field_token(anchor))
+    end, last = pos, first
+    while end + 1 < len(spans):
+        state = states.get(end+1)
+        if state in ("example", "blocked"):
+            if _qualifier_tail_needs_review(spans, end+1, anchor, skip_initial=False, states=states):
+                return None
+            break
+        following = spans[end+1]
+        named = _named_qualifier(following)
+        if not named:
+            weak = _same_rule_reference(following)
+            if weak and (anchor_token.search(first)
+                         or re.search(
+                                 r"\b(?:this same|that same|the same)\b|同一", weak.group(), re.IGNORECASE)
+                         or _qualifier_tail_needs_review(
+                                 spans, end+1, anchor, after_other_field=False, states=states)):
+                return None  # same-field continuation cannot be assigned without guessing
+            # Keep the pre-existing multi-target behavior for weak references
+            # not followed by an explicitly named condition for this field.
+            break
+        other = named.group("english") or named.group("chinese")
+        if other not in targets:
+            return None  # a selected scope cannot resolve an unbound qualification
+        if other != anchor:
+            if _qualifier_tail_needs_review(spans, end+1, anchor, states=states):
+                return None  # the candidate's remaining conditions cannot be assigned safely
+            break  # explicitly belongs to a different field, so not attached here
+        last = _prose_before_fence(following)
+        if last is None or not anchor_token.search(first) or _conflicting_field(last, anchor, targets):
+            return None
+        end += 1
+        if end - pos > 2:
+            return None
+        if last != following:
+            if _qualifier_tail_needs_review(spans, end+1, anchor, skip_initial=False, states=states):
+                return None
+            break
+    if end == pos:
+        return first
+    quote = _linked_quote(spans, original, pos, end, last)
+    return quote if quote is not None and len(quote) <= 4096 else None
+
+
+def _same_decision_passage(spans, original, pos, anchor, targets, states=None):
+    """Copy adjacent qualification for one selected or independently named field."""
+    states = states or {}
+    first = _prose_before_fence(spans[pos])
+    if first is None:
+        return None
+    if targets:
+        require(not _same_rule_reference(first), "a qualification is not a standalone decision")
+    if first != spans[pos]:
+        return None if _qualifier_tail_needs_review(spans, pos+1, anchor, skip_initial=False, states=states) else first
+    end, last = pos, first
+    while end + 1 < len(spans):
+        state = states.get(end+1)
+        if state in ("example", "blocked"):
+            if _qualifier_tail_needs_review(spans, end+1, anchor, skip_initial=False, states=states):
+                return None
+            break
+        following = spans[end+1]
+        named = _named_qualifier(following)
+        if named:
+            bound = named.group("english") or named.group("chinese")
+            if not name(bound):
+                return None  # not an exact canonical field spelling
+            if bound != anchor:
+                if _qualifier_tail_needs_review(spans, end+1, anchor, states=states):
+                    return None  # interleaved scopes cannot be quoted as a complete decision
+                break
+            if not re.search(_field_token(anchor), first):
+                return None
+        elif _same_rule_reference(following):
+            if not targets:
+                # Keep the legacy handling of a weak reference alone, but it
+                # cannot hide a later explicit condition in the same block.
+                if end != pos or _qualifier_tail_needs_review(
+                        spans, end+1, anchor, after_other_field=False, states=states):
+                    return None
+                return first
+        else:
+            break
+        last = _prose_before_fence(following)
+        if last is None or _conflicting_field(last, anchor, targets):
+            return None
+        end += 1
+        if last != following:
+            if _qualifier_tail_needs_review(spans, end+1, anchor, skip_initial=False, states=states):
+                return None
+            break
+    require(end - pos <= 2, "select a smaller complete original")
+    if end == pos:
+        return first
+    quote = _linked_quote(spans, original, pos, end, last)
+    require(quote is not None, "cannot align linked evidence")
     require(len(quote) <= 4096, "linked evidence over safe quote budget")
     return quote
 
@@ -228,30 +616,58 @@ class _NoSupportedCandidate(Invalid):
     """An opt-in standing extraction returned no observed decision, not a verified negative."""
 
 
-def _standing_assessment(result, spans, targets, *, original=None):
+def _standing_assessment(result, spans, targets, *, original=None, accepted_rows=None):
     exact(result, "outcome claims")
     require(result["outcome"] in ("ok", "degraded") and type(result["claims"]) is list
             and len(result["claims"]) <= 16, "invalid standing decisions")
     require(result["outcome"] == "ok" or not result["claims"], "unclear report cannot contain proposals")
-    claims = []
-    for row in result["claims"]:
+    rows, held_fields = [], set()
+    states = _fenced_span_states(spans, original)
+    for index, row in enumerate(result["claims"]):
         exact(row, "anchor when passage")
         anchor, when, pos = row["anchor"], row["when"], row["passage"]
         require(type(pos) is int and 0 <= pos < len(spans), "invalid evidence passage")
-        quote = spans[pos]
+        quote = None if states.get(pos) in ("example", "blocked", "leading") else _prose_before_fence(spans[pos])
         if targets:
             require(name(anchor) and anchor in targets, "standing decision outside selected field")
         else:
             require(name(anchor), "ungrounded standing decision")
+        if quote is None:
+            held_fields.add(anchor)
+            continue
+        if not targets:
+            # The proposal is canonical, but surrounding source characters
+            # can still be part of a longer identifier in either ASCII case.
             if "." not in anchor or not re.search(
-                    r"(?<![a-z0-9._-])"+re.escape(anchor)+r"(?![a-z0-9._-])", quote):
+                    r"(?<![A-Za-z0-9._-])"+re.escape(anchor)+r"(?![A-Za-z0-9._-])", quote):
                 raise _OwnerFieldNeeded("ungrounded standing decision")
         require(when == "unknown" or _whole_source_day(when, quote), "date is not in selected passage")
-        if original is not None and len(targets) == 1:
-            quote = _same_decision_passage(spans, original, pos)
-        claims.append({"anchor": anchor, "when": when, "fragment": quote, "value": quote,
-                       "grade": "reported"})
-    return {"outcome": result["outcome"], "claims": claims}
+        if (_named_qualifier(quote) or (not targets and _same_rule_reference(quote))
+                or _conflicting_field(quote, anchor, targets)):
+            held_fields.add(anchor)
+            continue
+        if original is not None and len(targets) <= 1:
+            quote = _same_decision_passage(spans, original, pos, anchor, targets, states)
+            if quote is not None and _conflicting_field(quote, anchor, targets):
+                quote = None
+        elif original is not None and len(targets) > 1:
+            quote = _bound_field_qualification(spans, original, pos, anchor, targets, states)
+        if quote is None:
+            held_fields.add(anchor)
+            continue
+        rows.append((index, {"anchor": anchor, "when": when, "fragment": quote, "value": quote,
+                             "grade": "reported"}))
+    # Coverage is per field, not per row. An older or second proposal cannot
+    # cover a field with an unresolved competing passage for this receipt.
+    # Without declared targets the ledger cannot represent partial field
+    # coverage. A conflicting row therefore holds the entire receipt.
+    accepted = ([] if held_fields and not targets else
+                [(i, row) for i, row in rows if row["anchor"] not in held_fields])
+    claims = [row for _, row in accepted]
+    if accepted_rows is not None:
+        accepted_rows.extend(i for i, _ in accepted)
+    outcome = "degraded" if result["claims"] and not claims else result["outcome"]
+    return {"outcome": outcome, "claims": claims}
 
 
 class LocalModel:
@@ -285,7 +701,9 @@ class LocalModel:
             single_target = len(item["targets"]) == 1
             rule = STANDING_RULE if single_target else _BASE_STANDING_RULE
             proposed = self._exchange(rule, payload, STANDING_FORMAT)
-            supported = _standing_assessment(proposed, spans, item["targets"], original=item["current"])
+            accepted_rows = []
+            supported = _standing_assessment(proposed, spans, item["targets"], original=item["current"],
+                                             accepted_rows=accepted_rows)
             if supported["outcome"] == "ok" and not supported["claims"] and not item["targets"]:
                 # An uncalibrated extractor cannot establish that unscoped
                 # ordinary text contains no change merely by returning [].
@@ -293,14 +711,14 @@ class LocalModel:
             if supported["claims"]:
                 if single_target:
                     # Selection by this system is not a proposal in the source.
-                    picked = {row["passage"] for row in proposed["claims"]}
+                    picked = {proposed["claims"][i]["passage"] for i in accepted_rows}
                     confirmation = {
                         "selected": [x for x in payload["passages"] if x["id"] in picked],
                         "context": [x for x in payload["passages"] if x["id"] not in picked],
                     }
                     prompt = CONFIRM_STANDING
                 else:
-                    confirmation = {**payload, "proposed": proposed["claims"]}
+                    confirmation = {**payload, "proposed": [proposed["claims"][i] for i in accepted_rows]}
                     prompt = _BASE_CONFIRM_STANDING
                 check = self._exchange(prompt, confirmation, CONFIRM_STANDING_FORMAT, max_tokens=64)
                 exact(check, "verdict")
@@ -309,13 +727,24 @@ class LocalModel:
                     return {"outcome": "degraded", "claims": []}
                 positions = [row["passage"] for row in proposed["claims"]]
                 day_checks_left = 1
-                for claim, pos in zip(supported["claims"], positions):
+                for claim, original_index in zip(supported["claims"], accepted_rows, strict=True):
+                    pos = positions[original_index]
                     when = claim["when"]
                     if check["verdict"] != "confirmed" or positions.count(pos) != 1:
                         claim["when"] = "unknown"
                         continue
-                    source = spans[pos]
+                    selected, source = _prose_before_fence(spans[pos]), claim["fragment"]
                     days, excluded = _day_roles(source)
+                    if source != selected:
+                        selected_days, _ = _day_roles(selected)
+                        extra = source[len(selected):]
+                        # A bound qualification may invalidate a nominated
+                        # day but may not supply an effective day on its own.
+                        if (days - selected_days
+                                or any(_LINKED_ACTIVATION_VETO.search(_HARD_WRAP.sub(" ", p))
+                                       for p in _PARAGRAPH_SPLIT.split(extra) if p.strip())):
+                            claim["when"] = "unknown"
+                            continue
                     if len(days) > 1 or (when != "unknown" and when in excluded and when not in days):
                         claim["when"] = "unknown"
                         continue
@@ -328,7 +757,7 @@ class LocalModel:
                         continue
                     day = when if when != "unknown" else next(iter(days))
                     claim["when"] = "unknown"  # literal support does not establish effective semantics
-                    if not day_checks_left or not _whole_source_day(day, source):
+                    if not day_checks_left or not _whole_source_day(day, selected):
                         continue
                     day_checks_left -= 1
                     try:
@@ -426,9 +855,10 @@ def assessed(reply, raw, rid):
 class Worker:
     """Rescan the actual source, never treating a wake-up as the queue."""
 
-    def __init__(self, client, processor=structured):
+    def __init__(self, client, processor=structured, *, assessment_trace=None):
         self.client = client
         self.processor = processor
+        self.assessment_trace = assessment_trace
         self.last_retry = None
         self.retry_before_sample = False
         p = client.session.profile
@@ -445,6 +875,7 @@ class Worker:
             b = books["private"]
             allowed = [rid for rid, raw in b.raw.items()
                        if b.events[rid]["scope"] == c.scope and not raw.get("authority")
+                       and not b.owner_only_source(rid)
                        and "attachment" not in raw and raw["origin"] == s.profile.actor
                        and raw["edition"] == s.profile.edition]
             require(c.gate._current(stamp), "worker generation changed")
@@ -473,9 +904,11 @@ class Worker:
         if rid not in allowed or rid not in b.queue or "partial_candidates" in b.queue[rid]:
             return "superseded"
         item = None
+        validated_model_reply = False
         try:
             item = self._input(b, allowed, rid)
             data = assessed(self.processor(parse(stable(item))), b.raw[rid], rid)
+            validated_model_reply = isinstance(self.processor, LocalModel)
             if self.processor is structured and data["outcome"] == "degraded":
                 data = {**data, "reason": "notation_required",
                         "retry": "after owner passage review or explicit structured evidence"}
@@ -506,6 +939,8 @@ class Worker:
                 return "context_changed"
             ident = "digest-"+sha(stable([rid, c.session.profile.model, data]))[:48]
             result = c.gate.assess(c.session, c.scope, "private", ident, {"receipt": rid, **data})
+            if self.assessment_trace is not None and result.get("receipt"):
+                self.assessment_trace[result["receipt"]] = validated_model_reply
             return result["status"]
 
     def _sample(self, rid):

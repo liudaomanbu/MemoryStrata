@@ -2,6 +2,8 @@
 
 本地项目记忆系统。把原文、候选判断、正式结论与人工裁决分开；既能查某天的实际状态，也能按当时已知的信息回看。可以由外部项目读写独立的记忆账本，不需要让它修改业务仓库。
 
+架构与开发边界：[架构总纲](docs/architecture.md) · [协作与架构护栏](AGENTS.md)。
+
 ## 先从这里开始
 
 **[项目读写试用指南：安装、接入 Agent、人工确认、更正和回滚](docs/project-trial.md)**。普通本地试用需要 Python 3.11+ 和 Git 2.28+，无须 pip 或模型密钥。当前项目正式账本是 **Markdown + Git**。SQLite 可作为可丢弃的查询索引；已存在的旧版独立 SQLite 库需单独迁移，不能当索引删除。
@@ -114,3 +116,7 @@ python3 dist/memorystrata.pyz demo
 - [语言与兼容性对照](docs/compatibility.md)
 - [Go 与 Python 使用的同一份可携带样例](memorystrata/data/late-v3.json)
 - [合成分层贝叶斯小样本共享回放](docs/hierarchical-replay.md)
+
+## 开发者合成验收
+
+[本机合成边界验收](docs/synthetic-acceptance.md)：用实际本机进程或受控合成输入检查中断恢复、授权失效和向量候选隔离。

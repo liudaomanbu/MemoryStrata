@@ -11,12 +11,12 @@ COUNTS = ("sampled verified_receipts not_received not_judged received_but_pendin
           "positive_receipts negative_receipts settled_empty_positives settled_empty_negatives negative_with_proposals "
           "expected_slots proposed_claims formal_proposed_claims partial_proposed_claims matching_slots "
           "missing_slots extra_claims wrong_value missing_qualifier complete_slots "
-          "received_positives_without_proposals").split()
+          "received_positives_without_proposals unattributed_receipts").split()
 
 
-def evaluate(workspace, scope, plan):
+def evaluate(workspace, scope, plan, *, model_run=None):
     from memorystrata.book import exact, name, text
-    from memorystrata.extraction_evidence import proposals_by_original, review_projections
+    from memorystrata.extraction_evidence import model_proposals, proposals_by_original, review_projections
     from memorystrata.ledger import cites_effective, effective_time, exact_effective
     from memorystrata.wire import require
     from memorystrata.workspace import locked
@@ -35,7 +35,12 @@ def evaluate(workspace, scope, plan):
                 "audit population changed since selection")
         b = books["private"]
         projections = review_projections(b)
-        formal, staged = proposals_by_original(b, projections)
+        if model_run is None:
+            formal, staged = proposals_by_original(b, projections)
+            attributable = None
+        else:
+            require(plan.get("snapshot") == stamp["private"], "model scoring requires frozen labels")
+            formal, staged, attributable = model_proposals(workspace, scope, b, stamp, model_run)
         for case in cases:
             exact(case, "receipt sha256 channel expect")
             rid, digest, channel, expected = (case[k] for k in ("receipt", "sha256", "channel", "expect"))
@@ -69,6 +74,9 @@ def evaluate(workspace, scope, plan):
                     slots[k] = ref
             else:
                 totals["not_judged"] += 1
+            if attributable is not None and rid not in attributable:
+                totals["unattributed_receipts"] += 1
+                continue
             if expected is not None:
                 totals["positive_receipts" if expected else "negative_receipts"] += 1
                 totals["expected_slots"] += len(slots)
@@ -127,7 +135,9 @@ def evaluate(workspace, scope, plan):
                 totals["extra_claims"] += len(choices)-1
             totals["extra_claims"] += sum(map(len,seen.values()))
         require(workspace.broker._current(stamp) and workspace.active(), "workspace changed during audit")
-    return {"format":"extraction-audit-v1","groups":{k:v for k,v in groups.items() if v["sampled"]}}
+    return {"format": "extraction-audit-v1",
+            "assessment_scope": "frozen_local_model" if model_run is not None else "workflow_not_model",
+            "groups": {k:v for k,v in groups.items() if v["sampled"]}}
 
 
 def bind_selection(worksheet, selection):
@@ -169,6 +179,7 @@ def main():
     p.add_argument("--scope", required=True)
     p.add_argument("--labels", type=Path, required=True, help="local independent JSON labels, never published")
     p.add_argument("--selection", type=Path, help="private selection receipt for a channel-blind worksheet")
+    p.add_argument("--model-run", type=Path, help="private proof from the frozen local-model-only audit pass")
     args = p.parse_args()
     try:
         package = args.program.resolve(strict=True) if args.program else Path(__file__).resolve().parents[1]
@@ -180,7 +191,8 @@ def main():
         reference = parse(_selected(args.labels,w,4*1024*1024))
         if args.selection:
             reference=bind_selection(reference,parse(_selected(args.selection,w,4*1024*1024)))
-        print(json.dumps(evaluate(w,args.scope,reference),indent=2,sort_keys=True))
+        proof=parse(_selected(args.model_run,w,1024*1024)) if args.model_run else None
+        print(json.dumps(evaluate(w,args.scope,reference,model_run=proof),indent=2,sort_keys=True))
     except (ImportError, OSError, ValueError, TypeError, KeyError, RuntimeError, RecursionError):
         # User data, paths, excerpts and IDs are not diagnostics.
         p.exit(1,"Audit refused: check the installation, active isolated scope, sample IDs, hashes and label schema.\n")

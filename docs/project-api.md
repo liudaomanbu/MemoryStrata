@@ -197,7 +197,9 @@ Handle sensitive inputs only after independently verifying those boundaries.
 
 The existing `day` input also accepts a checked UTC second in
 `YYYY-MM-DDTHH:MM:SSZ` form for project proposals, reads, use checks and
-context queries. A proposed exact time or exact interval end must occur in
+context queries. The MCP schema advertises both forms in `day` and in
+the assessment claim boundaries `when` and `until`. A proposed exact time
+or exact interval end must occur in
 the cited passage; an authorised operator may add separately checked time
 evidence without changing the original receipt.
 This phase supports precise slots labelled UTC. A timestamp is not inferred

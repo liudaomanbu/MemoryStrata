@@ -108,9 +108,18 @@ class ClientTests(unittest.TestCase):
         output = [json.loads(t) for t in outgoing.getvalue().splitlines()]
         self.assertEqual(len(output), 5)
         self.assertEqual(output[0]["result"]["protocolVersion"], "2025-11-25")
-        ids = {t["name"] for t in output[1]["result"]["tools"]}
-        self.assertIn("memory_suggest", ids)
-        self.assertNotIn("memory_decide", ids)
+        schemas = {t["name"]: t["inputSchema"]["properties"] for t in output[1]["result"]["tools"]}
+        self.assertIn("memory_suggest", schemas)
+        self.assertNotIn("memory_decide", schemas)
+        for tool in ("memory_read", "memory_check", "memory_suggest", "memory_recall"):
+            field = schemas[tool]["day"]
+            self.assertEqual(field["type"], "string")
+            self.assertIn("YYYY-MM-DD or", field["description"])
+            self.assertIn("YYYY-MM-DDTHH:MM:SSZ", field["description"])
+        claim = schemas["memory_assess"]["claims"]["items"]["properties"]
+        self.assertEqual(claim["when"], schemas["memory_suggest"]["day"])
+        self.assertEqual(claim["until"], schemas["memory_suggest"]["day"])
+        self.assertNotEqual(schemas["memory_read"]["known_at"], schemas["memory_read"]["day"])
         reply = json.loads(output[2]["result"]["content"][0]["text"])
         self.assertEqual(reply["status"], "assessed")
         self.assertEqual([r["error"]["code"] for r in output[3:]], [-32602, -32602])

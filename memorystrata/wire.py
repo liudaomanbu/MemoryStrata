@@ -9,6 +9,9 @@ import re
 from decimal import Decimal
 
 FORMAT = "memorystrata.p12/1"
+# An opt-in transport fence. Older parsers must reject both this snapshot
+# and any generic same-path writer that doesn't enforce its pending state.
+OWNER_REVIEW_FORMAT = "memorystrata.p12/owner-review-1"
 ORDER = ("public", "private", "sensitive", "restricted")
 LEVELS = frozenset(ORDER)
 

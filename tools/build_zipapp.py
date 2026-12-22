@@ -8,9 +8,10 @@ from zipfile import ZipFile, ZipInfo
 ROOT = Path(__file__).resolve().parents[1]
 MODULES = """
 __init__ __main__ access authority book calibration client compaction console context demo
-draft extraction_evidence git_bridge hook intake isolation isolation_demo journal ledger manual
-measurement operator project_cli recall recovery security storage tasks
+draft extraction_evidence git_bridge hook intake isolation isolation_demo journal ledger lifecycle manual
+measurement operator project_cli recall recovery security skills_open storage tasks
 transport wire worker workspace
+adapters
 """.split()
 DOCS = """
 access authority calibration intake journal manual-markdown project-api
@@ -19,7 +20,7 @@ project-hooks project-trial recall recovery worker workspace
 APP_FILES = ["LICENSE", "memorystrata/data/late-v3.json"] + [
     f"memorystrata/{module}.py" for module in MODULES]
 SUPPORT = ["tools/accept_codex_host.py", "LICENSE", "tools/accept_project.py", "tools/measure_project.py", "tools/evaluate_extraction.py",
-           "tools/plan_extraction_audit.py"] + [
+           "tools/plan_extraction_audit.py", "tools/seal_model_audit_run.py"] + [
     f"docs/{name}.md" for name in DOCS]
 START = b"from memorystrata.__main__ import main\nraise SystemExit(main())\n"
 

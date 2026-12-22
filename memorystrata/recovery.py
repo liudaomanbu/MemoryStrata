@@ -151,35 +151,53 @@ class Kit:
             return {"generation": version, "counts": {k: v["count"] for k, v in plan["levels"].items()},
                     "sealed": any(map(protected, plan["levels"])), "manifest": catalog["latest"]}
 
+    def _verified_inputs(self, src, *, admitted=False, ordinary_only=False):
+        """Read under the kit lock, without creating/restoring a destination."""
+        key, catalog = self._read()
+        plan = _read(key, src/"manifest")
+        require(catalog["latest"] == sha(stable(plan)) and plan["vault"] == catalog["vault"]
+                and plan["format"] == "workspace-1", "old, revoked or unrelated backup")
+        if ordinary_only:
+            require(set(plan["levels"]) == {"private"} and set(plan["files"]) == {"policy", "private"},
+                    "preflight requires an ordinary private backup")
+        require(admitted is True or not any(map(protected, plan["levels"])), "independent admission required")
+        parts = {}
+        for name, info in plan["files"].items():
+            require(name == "policy" or name in ORDER, "unknown archive member")
+            needed = any(map(protected, plan["levels"])) if name == "policy" else protected(name)
+            require(info["sealed"] is needed, "unexpected backup protection level")
+            content = (src/(name+".bundle")).read_bytes()
+            require(sha(content) == info["sha256"], "damaged partition")
+            if info["sealed"]:
+                content = _seal(key, content, stable([plan["identity"], name]), open_sealed=True)
+            parts[name] = parse(content)
+        policy = parts.pop("policy")
+        cfg = policy["state"]["config"]
+        validate_config(cfg)
+        require(set(parts) == set(plan["levels"]) == set(cfg["levels"]), "incomplete partition set")
+        for level, packet in parts.items():
+            obj = packet["journal"]
+            require(obj["level"] == level and sha(stable(obj)) == packet["sha256"]
+                    and len(obj["events"]) == plan["levels"][level]["count"]
+                    and _sign(key, obj["events"]) == plan["levels"][level]["prefix"],
+                    "event package mismatch")
+        return key, plan, policy, parts
+
+    def verify_backup(self, archive):
+        """Preflight only: a full replay into a fresh target still has to succeed."""
+        src = Path(archive)
+        _separate(src, self.path)
+        with locked(self.path/"lock"):
+            _, _, _, parts = self._verified_inputs(src, ordinary_only=True)
+            return {"status": "preflight_ok", "counts": {"private": len(parts["private"]["journal"]["events"])}}
+
     def restore(self, archive, target, *, admitted=False):
         start = perf_counter()
         src, dest = Path(archive), Path(target)
         _separate(src, dest, self.path)
         with locked(self.path/"lock"):
-            key, catalog = self._read()
-            plan = _read(key, src/"manifest")
-            require(catalog["latest"] == sha(stable(plan)) and plan["vault"] == catalog["vault"]
-                    and plan["format"] == "workspace-1", "old, revoked or unrelated backup")
-            require(admitted is True or not any(map(protected, plan["levels"])), "independent admission required")
-            parts = {}
-            for name, info in plan["files"].items():
-                require(name == "policy" or name in ORDER, "unknown archive member")
-                needed = any(map(protected, plan["levels"])) if name == "policy" else protected(name)
-                require(info["sealed"] is needed, "unexpected backup protection level")
-                content = (src/(name+".bundle")).read_bytes()
-                require(sha(content) == info["sha256"], "damaged partition")
-                if info["sealed"]:
-                    content = _seal(key, content, stable([plan["identity"], name]), open_sealed=True)
-                parts[name] = parse(content)
-            policy = parts.pop("policy")
+            key, plan, policy, parts = self._verified_inputs(src, admitted=admitted)
             cfg = policy["state"]["config"]
-            validate_config(cfg)
-            require(set(parts) == set(plan["levels"]) == set(cfg["levels"]), "incomplete partition set")
-            for level, packet in parts.items():
-                obj = packet["journal"]
-                require(obj["level"] == level and sha(stable(obj)) == packet["sha256"]
-                        and _sign(key, obj["events"]) == plan["levels"][level]["prefix"],
-                        "event package mismatch")
             # The new path is unavailable until every partition verifies.
             workspace = Workspace.create(dest, cfg, restoring=True)
             for history in policy["history"]:

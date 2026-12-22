@@ -107,6 +107,22 @@ python3 -I tools/plan_extraction_audit.py --program memorystrata.pyz --home "/pa
 - 可选 `history` 每行的字段是 `event, sha256, processor, evidence_type, window, channel, correct`。window 是预先确定、互不重叠且可比较的 baseline / recent；channel 是 random / targeted / correction。correct 是独立核对**抽取**的 true、false 或未知 null，不是来源真假的分数。不要输入模型自评或将曾用于学习的事件充作独立验收。程序拒绝当前试验与历史中重复声明的事件、重复字节，以及试验库内已知的相同来源链；不同写法的隐藏重复、窗口可比性及核验人独立性仍须自己保证。
 - 当试验只含一个“处理器版本 × 资料类型”组时使用整组预算；多组时必须在 policy.strata 列出每组的 processor、evidence_type、random（至少 1）和 targeted（可为 0），各组额度之和须与总预算相符。第二步先在每组内均匀不放回地抽取，再在未抽中的新处理器、新资料类型或独立随机核验错误率上升的项中均匀抽取。不会拿某组没用完的额度去给别组加查。新目录的 `selection.json` 供规划者留存，记有入选原因、总体及剩余高关注组大小，各类历史结果分别统计；不同抽样组不能简单混算。将 `labels.json` 给获准的独立审阅者，根据原件独立填好 expect，**不要先看处理器答案**。审阅表不带组别、选中原因或已有提议，也不按组别排序。审阅者完成后，规划者用上节 evaluate_extraction 命令读取该文件，并附加 `--selection "/private/new-selection/selection.json"`。工具按身份和摘要重新接回组别；漏行、重复或改换原件会拒绝。快照变了则拒绝用旧选样继续评分。疑似退化只触发加查，不是统计显著性结论、生产风险阈值或权限。
 
+### 先冻结模型运行，再统计模型成绩
+
+不传 `--model-run` 的输出一律标为 `workflow_not_model`。它只诊断该次账本上出现的提议，人工补提和无法区分来源的旧提议可能在其中；不能把它写成模型准确率。
+
+要单独验收一个已**明确获准的本机回环模型**，把低风险原件收进新的单作用域试验账本，人工标注可以离线盲做，但**不要先在试验账本补提或审批**。用可信安装包执行一次受控处理并封存：
+
+```sh
+python3 -I tools/seal_model_audit_run.py --program memorystrata.pyz \
+  --home /private/independent-vault --scope example --profile digest \
+  --port 8080 --limit 20 --out /private/new-model-run.json
+```
+
+命令会实际调用已授权的本机回环服务；它不验证模型型号、不会打开自动批准。只有需要复现实验中已经明确选用的原文复核方式时才附加 `--review-undated`。运行证明只写本次可归因的正式评估事件 ID 和摘要、作用域、试验配置标识与冻结快照，不写原文。试验中收到其他写入、没有可核验的模型回包，或输出文件已经存在时不封存；原本已经处理的原件不自动倒算。错误时有些 Worker 评估可能已入账，应先核对，不盲目重试。模型未给出可验证回包和其他未看过的样本不能冒充模型命中或漏提。
+
+按上节流程取得同一快照的独立盲标后，给 `evaluate_extraction.py` 增加 `--model-run /private/new-model-run.json`。评分器核对作用域、冻结快照和每条原始评估摘要，只打分该次模型处理所证明的样本；`unattributed_receipts` 不进入模型分母。人工补提、收件变化或其他修改使旧证明拒用，应保留未修改的封存试验账本完成评分。证明是本机受控运行记录，必须由获准操作者保管，不是第三方身份认证；不要手写证明、上传证明或用未独立标注的结果校准。
+
 
 ### 按当前核对的字段优先消化一次
 
