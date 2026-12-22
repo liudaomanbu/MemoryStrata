@@ -31,9 +31,14 @@ def register(commands):
         ("intake-batch", "owner-only preview and atomic intake of an explicit list of text originals"),
         ("admin", "trusted owner only: one JSON action on stdin"),
         ("console", "trusted owner only: interactive review and workspace controls"),
+        ("verify-backup", "trusted owner only: check an ordinary private backup without restoring"),
         ("restore", "trusted owner only: restore to a new paused workspace"),
     ):
         p = actions.add_parser(verb, help=description)
+        if verb == "verify-backup":
+            p.add_argument("--archive", type=Path, required=True)
+            p.add_argument("--kit", type=Path, required=True)
+            continue
         p.add_argument("--home", type=Path, required=True)
         if verb == "restore":
             p.add_argument("--archive", type=Path, required=True)
@@ -125,6 +130,14 @@ def codex_table(entry):
 
 def run(args):
     try:
+        if args.verb == "verify-backup":
+            try:
+                return Kit(args.kit).verify_backup(args.archive)
+            except (Invalid, OSError, ValueError, KeyError, TypeError, AttributeError,
+                    RecursionError, OverflowError, RuntimeError) as exc:
+                # Unlike admin diagnostics this answer may be copied into a
+                # readiness report: do not echo file paths, fields or data.
+                raise Invalid("backup preflight failed") from exc
         if args.verb == "restore":
             return Kit(args.kit).restore(args.archive, args.home, admitted=args.admitted)
         if args.verb == "init":
