@@ -1,11 +1,13 @@
-"""Opt-in Codex lifecycle adapter. Untrusted text never becomes hook context."""
+"""Opt-in public command hooks; never an authority-bearing host stream."""
 from pathlib import Path
 import os
 import shlex
 import subprocess
+from uuid import UUID
 
 from .client import Client
 from .journal import parse, stable
+from .lifecycle import Kind, LifecycleEvent, valid_id
 from .transport import MAX_REQUEST
 from .wire import Invalid, require, sha
 from .workspace import Workspace
@@ -28,11 +30,28 @@ UNAVAILABLE = {"systemMessage": "MemoryStrata unavailable or refused. Check the 
                                 "do not assume capture, approval or freshness."}
 
 
-def binding(c, root):
-    return sha(stable(["event-1", c.w.identity, c.scope, os.path.normcase(str(root))]))
+DIALECTS = ("codex", "claude-code")
+PREFIXES = ("memory: ", "记忆：")
 
 
-def template(c, launch, root):
+def binding(c, root, *, dialect="codex"):
+    require(dialect in DIALECTS, "unsupported hook dialect")
+    fields = [c.w.identity, c.scope, os.path.normcase(str(root))]
+    if dialect == "codex":
+        # Existing command bindings and prior intake receipts are stable.
+        return sha(stable(["event-1", *fields]))
+    return dialect + ":" + sha(stable(["event-2", dialect, *fields]))
+
+
+def _dialect(tag):
+    stem, sep, _ = tag.partition(":")
+    if sep:
+        require(stem == "claude-code", "unsupported hook dialect")
+        return stem
+    return "codex"
+
+
+def template(c, launch, root, *, dialect="codex"):
     require(root is not None and root.is_absolute() and root.is_dir(), "select the absolute project directory")
     root = root.resolve(strict=True)
     directories = [c.w.root, Path(launch["args"][1]).parent]
@@ -41,7 +60,7 @@ def template(c, launch, root):
     argv = [launch["command"], *launch["args"]]
     require(argv[4] == "mcp", "unexpected command template")
     argv[4] = "hook"
-    argv += ["--binding", binding(c, root)]
+    argv += ["--binding", binding(c, root, dialect=dialect)]
     if os.name == "nt":
         # Do not try to escape arbitrary shell syntax on Windows. The MCP
         # argument array remains available even when hook paths are rejected.
@@ -58,40 +77,70 @@ def _response(kind, content):
     return {"hookSpecificOutput": {"hookEventName": kind, "additionalContext": content}}
 
 
-def _handle(c, tag, payload):
+def _prompt_id(value):
+    # Public Claude Code calls this a prompt UUID. It can identify a retry
+    # of selected user input, never a compaction operation or an authority.
+    if not valid_id(value):
+        return None
+    try:
+        normalized = str(UUID(value))
+    except ValueError:
+        return None
+    return normalized if value == normalized else None
+
+
+def normalize_hook(dialect, payload):
+    """Map one public callback. Never read its path fields or infer trust."""
+    require(dialect in DIALECTS and type(payload) is dict, "unsupported hook dialect or payload")
+    kind, session = payload.get("hook_event_name"), payload.get("session_id")
+    if kind == "SessionStart":
+        source = payload.get("source")
+        require(source in ("startup", "resume", "clear", "compact", "fork"), "unknown start")
+        normalized = Kind.COMPACTION_REMINDER if source == "compact" else Kind.STARTUP
+        return LifecycleEvent(normalized, session)
+    if kind == "UserPromptSubmit":
+        prompt = payload.get("prompt")
+        require(type(prompt) is str, "not text")
+        turn = payload.get("turn_id") if dialect == "codex" else _prompt_id(payload.get("prompt_id"))
+        return LifecycleEvent(Kind.INPUT, session, turn_id=turn, prompt=prompt)
+    if dialect == "claude-code":
+        if kind == "Stop":
+            return LifecycleEvent(Kind.TURN_END, session, turn_id=_prompt_id(payload.get("prompt_id")))
+        if kind in ("PreCompact", "PostCompact"):
+            # A prompt ID is not a unique compaction operation ID, and the
+            # command callback is not an owned, authenticated event stream.
+            return LifecycleEvent(Kind.COMPACTION_REMINDER, session)
+    require(False, "unsupported event")
+
+
+def _handle(c, tag, payload, event, dialect):
     p = c.session.profile
     require(c.w.config["levels"] == ["private"] and p.automatic == p.limit == "private"
             and p.collect and p.process and not p.raw_access and p.loopback_port is None,
             "incompatible workspace")
-    # Compare strings first. Never open a path supplied via the hook payload,
-    # including transcript_path, a UNC path or an attachment.
+    # Compare strings first. Never open a path supplied via the hook payload.
     here = Path.cwd().resolve()
-    require(binding(c, here) == tag and isinstance(payload.get("cwd"), str)
+    require(binding(c, here, dialect=dialect) == tag and isinstance(payload.get("cwd"), str)
             and os.path.normcase(payload["cwd"]) == os.path.normcase(str(here)), "wrong project")
     require(not payload.get("agent_id") and not payload.get("agent_type"), "use an independent root session")
-    kind = payload["hook_event_name"]
-    if kind == "SessionStart":
-        require(payload.get("source") in ("startup", "resume", "clear", "compact", "fork"), "unknown start")
-        if payload["source"] == "compact":
-            require(type(payload.get("session_id")) is str and 0 < len(payload["session_id"]) <= 512,
-                    "missing root session ID")
-            # This public command hook has no paired turn/item ID or proof of
-            # freshness. A replay must not retire a newly authorized scope.
-            return _response("SessionStart", COMPACT)
+    if event.kind is Kind.STARTUP:
         return _response("SessionStart", START)
-    require(kind == "UserPromptSubmit", "unsupported event")
-    prompt = payload["prompt"]
-    require(type(prompt) is str, "not text")
-    prefix = next((x for x in ("memory: ", "记忆：") if prompt.startswith(x)), None)
+    if event.kind is Kind.COMPACTION_REMINDER and payload["hook_event_name"] == "SessionStart":
+        require(valid_id(event.context_id), "missing root session ID")
+        return _response("SessionStart", COMPACT)
+    if event.kind in (Kind.TURN_END, Kind.COMPACTION_REMINDER):
+        # These Claude Code callbacks are recognized but not a context output
+        # channel. Do not attempt a rebind, rotate a scope or emit authority.
+        return {}
+
+    require(event.kind is Kind.INPUT, "unsupported event")
+    prefix = next((x for x in PREFIXES if event.prompt.startswith(x)), None)
     if not prefix:
         return {}
-    session, turn = payload["session_id"], payload["turn_id"]
-    require(all(type(x) is str and 0 < len(x) <= 512 for x in (session, turn)), "missing identity")
-    uid = "h-"+sha(stable([tag, session, turn]))[:52]
-    response = c.call({"action": "capture", "id": uid, "text": prompt[len(prefix):]})
+    require(valid_id(event.context_id) and valid_id(event.turn_id), "missing identity")
+    uid = "h-"+sha(stable([tag, event.context_id, event.turn_id]))[:52]
+    response = c.call({"action": "capture", "id": uid, "text": event.prompt[len(prefix):]})
     require(response["status"] == "received", "receipt required")
-    # The receipt is host-generated hexadecimal. Never echo user data,
-    # transcript paths, session identifiers or tool results into instructions.
     receipt = response["receipt"]
     require(len(receipt) == 54 and receipt.startswith("r-")
             and all(x in "0123456789abcdef" for x in receipt[2:]), "bad receipt")
@@ -102,14 +151,14 @@ def dispatch(home, scope, tag, stream):
     try:
         body = stream.read(MAX_REQUEST+1)
         require(len(body) <= MAX_REQUEST, "unsupported payload")
-        event = parse(body)
-        require(type(event) is dict, "object required")
-        if event.get("hook_event_name") == "UserPromptSubmit" and type(event.get("prompt")) is str:
-            if not event["prompt"].startswith(("memory: ", "记忆：")):
-                return {}
+        payload = parse(body)
+        dialect = _dialect(tag)
+        event = normalize_hook(dialect, payload)
+        if event.kind is Kind.INPUT and not event.prompt.startswith(PREFIXES):
+            return {}
         c = Client(Workspace(home), scope)
         try:
-            return _handle(c, tag, event)
+            return _handle(c, tag, payload, event, dialect)
         finally:
             c.close()
     except (Invalid, OSError, TypeError, ValueError, KeyError, AttributeError,
