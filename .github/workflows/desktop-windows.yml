@@ -3,14 +3,6 @@ on:
   pull_request:
     paths:
       - 'desktop/windows/**'
-      - 'tools/build_desktop_windows.py'
-      - 'tools/check_desktop_windows.py'
-      - 'tools/install_desktop_windows.ps1'
-      - 'tools/check_desktop_windows_installer.py'
-      - 'tools/build_zipapp.py'
-      - 'memorystrata/**'
-      - 'LICENSE'
-      - '.github/workflows/desktop-windows.yml'
   workflow_dispatch:
 
 permissions:

@@ -213,9 +213,13 @@ class Workspace:
         require(self.active(), "workspace paused or policy changed")
         return self.broker.issue(profile_for(self.config, profile))
 
-    def owner(self, level, events, *, expected):
+    def owner(self, level, events, *, expected, expected_authority=None):
         """Versioned ordinary control-plane mutation. Never expose to a model."""
-        return self._owner_commit(level, events, expected=expected)
+        if expected_authority is not None:
+            require(level == "private" and len(events) == 1 and events[0]["op"] == "review",
+                    "guarded nomination requires one private review")
+        return self._owner_commit(level, events, expected=expected,
+                                  expected_authority=expected_authority)
 
     def owner_authority(self, scope):
         """Trusted owner view lineage, not a credential for client sessions."""
