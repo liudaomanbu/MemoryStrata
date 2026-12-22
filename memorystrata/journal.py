@@ -160,11 +160,23 @@ def attestation(book, event, level, *, original=None):
     return result
 
 
+def _review_content_without_source_checksums(event):
+    """A classification view of an attestation already rebuilt from the book."""
+    data = event["data"]
+    receipt = data["attestation"]
+    # Each source_sha256 was recomputed from the immutable source event.
+    # Do not omit copied attachment metadata, IDs or other digest fields.
+    sources = [{k: v for k, v in row.items() if k != "source_sha256"}
+               for row in receipt["sources"]]
+    return {**event, "data": {**data, "attestation": {**receipt, "sources": sources}}}
+
+
 def _append(snapshot, head, book, event, *, publish=False, expected_entry=None):
     if (event.get("op") == "assess" and isinstance(event.get("data"), dict)
             and event["data"].get("outcome") == "partial"):
         require(head.level == "private", "partial assessment is only supported in the private partition")
     inspected = event
+    verified_review = False
     data = event.get("data")
     if type(data) is dict and ((event.get("op") == "capture" and {"owner_review", "owner_source"} & data.keys())
                                or event.get("op") in ("owner-intake-review", "owner-intake-date")):
@@ -177,14 +189,19 @@ def _append(snapshot, head, book, event, *, publish=False, expected_entry=None):
         expected = attestation(book, event, head.level)
         require(stable(event["data"]["attestation"]) == stable(expected),
                 "review receipt does not match the reviewed version")
+        verified_review = True
         if "basis" in expected:
-            # Only the recomputed scope-prefix digest is protocol material.
-            # Coincidental digit runs in it do not describe a person. The
-            # authenticated event bytes, all source/reason text and every
-            # other field still retain their original validation.
+            # Preserve the existing treatment of the verified scope prefix.
             inspected = {**event, "data": {**event["data"], "attestation": {
                 k: v for k, v in expected.items() if k != "basis"}}}
-    require(rank(screen(inspected)) <= rank(head.level), "requires a higher partition")
+    partition_rank = rank(head.level)
+    # Always run the original inspection first: its credential denial still
+    # stops here. Only the content classification can be reconsidered, and
+    # only after an exact attestation recomputation. Event bytes stay intact.
+    required_rank = rank(screen(inspected))
+    if required_rank > partition_rank and verified_review:
+        required_rank = rank(screen(_review_content_without_source_checksums(inspected)))
+    require(required_rank <= partition_rank, "requires a higher partition")
     if event.get("op") == "capture" and isinstance(event.get("data"), dict) and "attachment" in event["data"]:
         require(protected(head.level) and event["data"].get("authority") is True,
                 "opaque media requires operator inspection in a restricted partition")
