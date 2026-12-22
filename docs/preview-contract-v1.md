@@ -61,3 +61,19 @@ python3 -m memorystrata demo --git
 ```
 
 需 Python 3.11+；完整的适配器对照需 Git 2.28+，没有 Git 会明示跳过相应测试。用的是全新的、合成数据临时库。
+
+## 5. 项目日志的可选原语：独立命题与综合页
+
+这是同一项目 Git 账本上的两个显式事件，不是新库、另一个应用或一种 v1 迁移。由本地受信操作员通过现有 `project admin` 的 `submit` 写入，`receipt` 可按事件 ID 复核原始提交。旧的 `assess.kind=pattern` 继续按历史槽位重放，**不静默改义**。已发布 v1 向量、原子状态的双时序和点事件不变。旧版本对不认识的新项目事件不会重建为已确认事实。未增加 MCP 工具、身份认证或生产环境验收。
+
+- **`pattern-revision`**：`pattern` 是作用域内稳定逻辑 ID，不是现实状态的锚点；`previous` 必须是前一修订事件 ID（首次为 `null`）。`patch.statement` 是一个 `{receipt,fragment}`；`conditions` 和 `exceptions` 是这种引用的列表。只替换提交的字段，未提交字段照旧，因此补例外不会抹去条件；显式传空列表才清空该字段。每次变动的 `basis` 也必须是本作用域已处理、可用的原件原文片段。维护初次记录和最后修订时间，无虚构的现实起止日期，可并存多条命题。层 3 原件保留每次补充、更正、退池与撤回。
+- **确权**：`status` 为 `candidate / accepted / retracted`。人工终审须附 `decision={actor,reason,snapshot}`；`snapshot` 必须精确包含此次 `pattern,previous,status,fields,basis`（`fields` 是补丁应用后的完整陈述、全部条件与例外及其原文引用）。受人工终审保护的版本即便只改一条例外或退池也须重新明确复核；模型不能撤销该决定。这里沿用受信操作员入口，不把 `actor` 字符串当作身份凭据。
+- **受规则采信**：没有人工决策时，只有提供已按既有校准策略确认的同作用域 `rule_claim` 才能发布正式命题。须为现行、已核验的正向 `pattern` 候选，来自陈述所引同一原件，值与被确认的原文陈述完全一致；不能用它批准新归纳的条件或例外。重读时重验原依据：不再达线则退池，争议或待核时不放行，综合页也不再交付旧正文。这里没有默认概率或新门槛；独立的人工终审不会被规则重算推翻。
+- **`synthesis-revision`**：`page,previous,body,upstream,navigation` 必填。上游只允许显式引用本作用域已处理的原始 `{kind:"source",id:收件ID}`、已定型的点事件/原子状态 `{kind:"event"|"state",id:提议ID}` 或正式命题 `{kind:"pattern",id:命题ID,revision:修订事件ID}`。程序查真实来源与当前状态，不信调用方给的一层标签。页 ID 只能写在 `navigation` 用于跳转；不能充当事实，也不能拿另页的发布回执冒充原件。导航互链不影响上游证据。读当前综合页前重验依赖与原件到达水位；有新原件、上游过期或被退池时只返回 `pending`，不交付旧正文。覆盖水位是已处理的本作用域最后到达的收件 ID，不是原件的签发日。
+- **可核验范围**：同一前缀应逐字节重放出同一交换包和相同独立命题/综合视图；已拒绝的一批事件不移动已发布 Git 引用。本次只实现核心及受信写入入口。导航与引用类型的机器校验不能判断自然语言综述是否忠实，不能证明真实宿主交接或真实业务质量。
+
+例如，以下为 `pattern-revision` 的合成 `data`，需先捕获、处理过示例 `r-one` 的相应原文：
+
+```json
+{"pattern":"tile-dry","previous":null,"patch":{"statement":{"receipt":"r-one","fragment":"Use the matte tile."}},"status":"candidate","basis":{"receipt":"r-one","fragment":"Use the matte tile."}}
+```

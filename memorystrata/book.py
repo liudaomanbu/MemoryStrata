@@ -6,12 +6,13 @@ only cite spans. This module neither executes free text nor authorizes clients.
 from __future__ import annotations
 
 from collections import defaultdict
+from copy import deepcopy
 from hashlib import sha256
 
 from .calibration import Calibration, name
 from .ledger import (EFFECTIVE_UTC_ZONES, ZONE, cites_effective, day, effective_tick,
-                     effective_time, exact_effective, instant)
-from .wire import encode, require
+                     effective_time, exact_effective, instant, synthesis_inputs)
+from .wire import Invalid, encode, require
 
 POLICY = "project-v1"
 
@@ -132,6 +133,9 @@ class Book:
         self.events = {}
         self._review_prefixes = _ReviewPrefixes()
         self.raw = {}
+        # Only new, explicit events use these views. Never feed them to state slots.
+        self.patterns = {}
+        self.syntheses = {}
         self.queue = {}
         self._pending_counts = defaultdict(int)
         self.claims = {}
@@ -177,6 +181,7 @@ class Book:
         handlers = {"capture": self._capture, "assess": self._assess, "withdraw": self._withdraw,
                     "review": self._review, "audit": self._audit, "parameters": self._parameters,
                     "signal": self._signal, "task": self._task, "spotcheck": self._spotcheck,
+                    "pattern-revision": self._pattern_revision, "synthesis-revision": self._synthesis_revision,
                     "owner-intake-review": self._owner_intake_review,
                     "owner-intake-date": self._owner_intake_date}
         op = event["op"]
@@ -205,6 +210,134 @@ class Book:
                     self.transitions.append({"key": list(key), "at": at, "version": self.version,
                                              "status": current["status"], "causes": current["causes"]})
         return changed
+
+    def _original(self, scope, receipt):
+        # A project control event (including a synthesis) is not an original,
+        # even though the transport preserves every event in its source stream.
+        raw = self.raw.get(receipt)
+        require(raw is not None and self.events[receipt]["scope"] == scope
+                and receipt not in self.queue and not self.owner_only_source(receipt),
+                "unavailable source in this scope")
+        return raw
+
+    def _citation(self, scope, ref):
+        exact(ref, "receipt fragment")
+        require(name(ref["receipt"]) and text(ref["fragment"]), "invalid passage citation")
+        raw = self._original(scope, ref["receipt"])
+        require(ref["fragment"] in raw["text"], "citation is not in the original")
+
+    def _pattern_revision(self, uid, scope, data):
+        """Full deterministic view from a partial, evidence-bearing patch."""
+        exact(data, "pattern previous patch status basis", "decision rule_claim")
+        ident, parent, patch, status = (data[k] for k in ("pattern", "previous", "patch", "status"))
+        require(name(ident) and (parent is None or name(parent)), "invalid pattern identity")
+        history = self.patterns.get((scope, ident), [])
+        old = history[-1] if history else None
+        require(parent == (old["revision"] if old else None), "stale pattern revision")
+        self._citation(scope, data["basis"])
+        exact(patch, "", "statement conditions exceptions")
+        require(type(status) is str and status in ("candidate", "accepted", "retracted")
+                and (old is not None or status != "retracted"), "invalid pattern status")
+        fields = deepcopy(old["fields"]) if old else {"conditions": [], "exceptions": []}
+        if "statement" in patch:
+            self._citation(scope, patch["statement"])
+        for key in ("conditions", "exceptions"):
+            if key in patch:
+                refs = patch[key]
+                require(type(refs) is list, "expected a list of cited passages")
+                for ref in refs:
+                    self._citation(scope, ref)
+                require(len({(r["receipt"], r["fragment"]) for r in refs}) == len(refs),
+                        "duplicate cited passage")
+        fields.update(deepcopy(patch))
+        require("statement" in fields, "missing pattern statement")
+        require(not old or fields != old["fields"] or status != old["status"],
+                "empty pattern revision")
+        # No unchecked score makes a proposition formal. Do not present an
+        # edited statement or a downgraded state as the earlier human decision.
+        decision = data.get("decision")
+        if decision is not None:
+            exact(decision, "actor reason snapshot")
+            require(name(decision["actor"]) and text(decision["reason"])
+                    and decision["snapshot"] == {"pattern": ident, "previous": parent,
+                        "status": status, "fields": fields, "basis": data["basis"]},
+                    "decision must cover the complete new meaning and evidence")
+        rule = data.get("rule_claim")
+        if "rule_claim" in data:
+            # Reuse a measured, settled assessment of THIS same literal
+            # proposition. It cannot authorize newly inferred qualifiers.
+            require(name(rule) and decision is None and status == "accepted"
+                    and not fields["conditions"] and not fields["exceptions"]
+                    and self._rule_status(scope, rule, fields["statement"]) == "accepted",
+                    "rule does not establish this exact proposition")
+        require(decision is not None or (not (old and old["decision"])
+                and (status != "accepted" or rule is not None)),
+                "formal or previously reviewed pattern requires explicit review")
+        at = self.events[uid]["at"]
+        row = {"id": ident, "revision": uid, "status": status, "fields": fields,
+               "basis": deepcopy(data["basis"]), "decision": deepcopy(decision), "rule_claim": rule,
+               "created_at": old["created_at"] if old else at, "updated_at": at}
+        self.patterns.setdefault((scope, ident), []).append(row)
+        return set()
+
+    def _rule_status(self, scope, uid, statement):
+        c = self.claims.get(uid)
+        if (not c or c["key"][0] != scope or c["kind"] != "pattern" or c["direction"] != "for"
+                or c.get("value") != statement["fragment"] or c["receipt"] != statement["receipt"]):
+            return "candidate"
+        key = c["key"]
+        card = self.effective(key)
+        if card["status"] == "disputed":
+            return "disputed"
+        if (card["status"] == "pending" or self.pending(scope, key[1])
+                or self.requires_verification(scope, key[1], key[2], c)):
+            return "pending"
+        if (card["status"] == "ready" and card["review"] is None and uid in card.get("support", ())
+                and c["value"] in card["estimate"]["qualified"]):
+            return "accepted"
+        return "candidate"
+
+    def pattern_view(self, scope, ident):
+        history = self.patterns.get((scope, ident))
+        if not history:
+            return {"status": "absent"}
+        row = deepcopy(history[-1])
+        if row["rule_claim"] is not None:
+            row["status"] = self._rule_status(scope, row["rule_claim"], row["fields"]["statement"])
+        return row
+
+    def _synthesis_revision(self, uid, scope, data):
+        exact(data, "page previous body upstream navigation")
+        ident = data["page"]
+        require(name(ident) and text(data["body"]), "invalid synthesis")
+        old = self.syntheses.get((scope, ident))
+        require(data["previous"] == (old["revision"] if old else None), "stale synthesis revision")
+        require(names(data["navigation"]) and all((scope, page) in self.syntheses
+                for page in data["navigation"]), "unavailable navigation target")
+        synthesis_inputs(self, scope, data["upstream"])
+        watermark = self._coverage(scope)
+        require(watermark is not None, "scope has unassessed originals")
+        self.syntheses[scope, ident] = {**deepcopy(data), "revision": uid, "covered_through": watermark}
+        return set()
+
+    def _coverage(self, scope):
+        if any(self.events[r]["scope"] == scope for r in self.queue):
+            return None
+        # Insertion order is the arrival axis, including equal publication times.
+        return next((r for r in reversed(self.raw) if self.events[r]["scope"] == scope), None)
+
+    def synthesis_view(self, scope, page):
+        """Revalidate dependencies before serving the current compiled body."""
+        row = self.syntheses.get((scope, page))
+        if row is None:
+            return {"status": "absent"}
+        if self._coverage(scope) != row["covered_through"]:
+            return {"status": "pending"}
+        try:
+            synthesis_inputs(self, scope, row["upstream"])
+        except Invalid:
+            return {"status": "pending"}
+        return {"status": "ready", "page": deepcopy(row)}
 
     def _capture(self, uid, scope, raw, *, owner_date=False):
         exact(raw, "origin edition text targets",

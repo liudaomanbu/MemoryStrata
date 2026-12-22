@@ -25,7 +25,7 @@ def _claude_code(entry):
     return _json({"type": "stdio", **_literal(entry)})
 
 
-def _antigravity(entry):
+def _literal_servers(entry):
     return _json(_literal(entry))
 
 
@@ -33,7 +33,11 @@ RENDERERS = {
     "json": _json,
     "codex": codex_table,
     "claude-code": _claude_code,
-    "antigravity": _antigravity,
+    "antigravity": _literal_servers,
+    # T3 Code accepts this settings fragment; Orca accepts it in the
+    # custom-server import UI. They are not complete application settings.
+    "t3-code": _literal_servers,
+    "orca": _literal_servers,
 }
 
 

@@ -3,6 +3,7 @@ from pathlib import Path
 import os
 import shlex
 import subprocess
+import sys
 from uuid import UUID
 
 from .client import Client
@@ -32,27 +33,38 @@ UNAVAILABLE = {"systemMessage": "MemoryStrata unavailable or refused. Check the 
 
 DIALECTS = ("codex", "claude-code")
 PREFIXES = ("memory: ", "记忆：")
+NOTICES = ("Stop", "StopFailure", "Interrupt", "PreCompact", "PostCompact")
+CLAUDE_SELECTIONS = {"startup": (False, False), "startup-notices": (False, True),
+                     "selected": (True, False), "selected-notices": (True, True)}
 
 
-def binding(c, root, *, dialect="codex"):
+def binding(c, root, *, dialect="codex", selection=None):
     require(dialect in DIALECTS, "unsupported hook dialect")
     fields = [c.w.identity, c.scope, os.path.normcase(str(root))]
+    if selection is not None:
+        require(dialect == "claude-code" and selection in CLAUDE_SELECTIONS, "invalid hook selection")
+        return f"{dialect}.{selection}:" + sha(stable(["event-3", dialect, selection, *fields]))
     if dialect == "codex":
         # Existing command bindings and prior intake receipts are stable.
         return sha(stable(["event-1", *fields]))
     return dialect + ":" + sha(stable(["event-2", dialect, *fields]))
 
 
-def _dialect(tag):
+def _binding_parts(tag):
     stem, sep, _ = tag.partition(":")
-    if sep:
-        require(stem == "claude-code", "unsupported hook dialect")
-        return stem
-    return "codex"
+    if not sep:
+        return "codex", None
+    dialect, dot, selection = stem.partition(".")
+    require(dialect == "claude-code" and (not dot or selection in CLAUDE_SELECTIONS),
+            "unsupported hook dialect or selection")
+    return dialect, selection if dot else None
 
 
-def template(c, launch, root, *, dialect="codex"):
+def template(c, launch, root, *, dialect="codex", selection=None):
     require(root is not None and root.is_absolute() and root.is_dir(), "select the absolute project directory")
+    require(selection is None or (dialect == "claude-code" and selection in CLAUDE_SELECTIONS),
+            "unsupported hook selection")
+    capture_marked, lifecycle_notices = CLAUDE_SELECTIONS.get(selection, (True, False))
     root = root.resolve(strict=True)
     directories = [c.w.root, Path(launch["args"][1]).parent]
     require(root != root.parent and not any(p == root or root in p.parents for p in directories)
@@ -60,7 +72,9 @@ def template(c, launch, root, *, dialect="codex"):
     argv = [launch["command"], *launch["args"]]
     require(argv[4] == "mcp", "unexpected command template")
     argv[4] = "hook"
-    argv += ["--binding", binding(c, root, dialect=dialect)]
+    argv += ["--binding", binding(c, root, dialect=dialect, selection=selection)]
+    if dialect == "claude-code":
+        require(all("${" not in arg for arg in argv), "hook setup requires literal paths")
     if os.name == "nt":
         # Do not try to escape arbitrary shell syntax on Windows. The MCP
         # argument array remains available even when hook paths are rejected.
@@ -70,7 +84,27 @@ def template(c, launch, root, *, dialect="codex"):
     else:
         cmd = shlex.join(argv)
     entry = [{"hooks": [{"type": "command", "command": cmd, "timeout": 30}]}]
-    return {"hooks": {"SessionStart": entry, "UserPromptSubmit": entry}}
+    hooks = {"SessionStart": entry}
+    if capture_marked:
+        hooks["UserPromptSubmit"] = entry
+    if lifecycle_notices:
+        # Public notifications carry no authenticated native operation ID.
+        # None of these registrations is needed to receive selected prompts.
+        for kind in NOTICES:
+            hooks[kind] = entry
+    return {"hooks": hooks}
+
+
+def claude_template(home, scope, program, root, *, selection="startup"):
+    """Render for one explicitly selected root; never install into host settings."""
+    from .project_cli import connection
+    c = Client(Workspace(home), scope, "local")
+    try:
+        launch = connection(c, program, sys.executable)
+        require(selection in CLAUDE_SELECTIONS, "choose an explicit hook selection")
+        return template(c, launch, root, dialect="claude-code", selection=selection)
+    finally:
+        c.close()
 
 
 def _response(kind, content):
@@ -104,8 +138,10 @@ def normalize_hook(dialect, payload):
         turn = payload.get("turn_id") if dialect == "codex" else _prompt_id(payload.get("prompt_id"))
         return LifecycleEvent(Kind.INPUT, session, turn_id=turn, prompt=prompt)
     if dialect == "claude-code":
-        if kind == "Stop":
-            return LifecycleEvent(Kind.TURN_END, session, turn_id=_prompt_id(payload.get("prompt_id")))
+        terminals = {"Stop": "completed", "StopFailure": "failed", "Interrupt": "interrupted"}
+        if kind in terminals:
+            return LifecycleEvent(Kind.TURN_END, session, turn_id=_prompt_id(payload.get("prompt_id")),
+                                  terminal=terminals[kind])
         if kind in ("PreCompact", "PostCompact"):
             # A prompt ID is not a unique compaction operation ID, and the
             # command callback is not an owned, authenticated event stream.
@@ -113,14 +149,14 @@ def normalize_hook(dialect, payload):
     require(False, "unsupported event")
 
 
-def _handle(c, tag, payload, event, dialect):
+def _handle(c, tag, payload, event, dialect, selection):
     p = c.session.profile
     require(c.w.config["levels"] == ["private"] and p.automatic == p.limit == "private"
             and p.collect and p.process and not p.raw_access and p.loopback_port is None,
             "incompatible workspace")
     # Compare strings first. Never open a path supplied via the hook payload.
     here = Path.cwd().resolve()
-    require(binding(c, here, dialect=dialect) == tag and isinstance(payload.get("cwd"), str)
+    require(binding(c, here, dialect=dialect, selection=selection) == tag and isinstance(payload.get("cwd"), str)
             and os.path.normcase(payload["cwd"]) == os.path.normcase(str(here)), "wrong project")
     require(not payload.get("agent_id") and not payload.get("agent_type"), "use an independent root session")
     if event.kind is Kind.STARTUP:
@@ -138,7 +174,10 @@ def _handle(c, tag, payload, event, dialect):
     if not prefix:
         return {}
     require(valid_id(event.context_id) and valid_id(event.turn_id), "missing identity")
-    uid = "h-"+sha(stable([tag, event.context_id, event.turn_id]))[:52]
+    # Changing which public notifications were selected is not a new
+    # prompt. Preserve the old dialect-specific intake identity on replay.
+    origin = binding(c, here, dialect=dialect) if selection is not None else tag
+    uid = "h-"+sha(stable([origin, event.context_id, event.turn_id]))[:52]
     response = c.call({"action": "capture", "id": uid, "text": event.prompt[len(prefix):]})
     require(response["status"] == "received", "receipt required")
     receipt = response["receipt"]
@@ -152,13 +191,19 @@ def dispatch(home, scope, tag, stream):
         body = stream.read(MAX_REQUEST+1)
         require(len(body) <= MAX_REQUEST, "unsupported payload")
         payload = parse(body)
-        dialect = _dialect(tag)
+        dialect, selection = _binding_parts(tag)
         event = normalize_hook(dialect, payload)
+        if selection is not None:
+            capture, notices = CLAUDE_SELECTIONS[selection]
+            kind = payload["hook_event_name"]
+            if (kind == "UserPromptSubmit" and not capture) or (kind in NOTICES and not notices):
+                return {}  # No access to a workspace for events not selected.
+
         if event.kind is Kind.INPUT and not event.prompt.startswith(PREFIXES):
             return {}
         c = Client(Workspace(home), scope)
         try:
-            return _handle(c, tag, payload, event, dialect)
+            return _handle(c, tag, payload, event, dialect, selection)
         finally:
             c.close()
     except (Invalid, OSError, TypeError, ValueError, KeyError, AttributeError,
