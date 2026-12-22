@@ -63,3 +63,15 @@ format checks the same original details and carries its old digest and
 original position. That old number is never the version of the clean copy.
 An ordinary, unfiltered restore must reproduce the entire original portable
 export exactly. No recovery routine accepts an active target.
+
+## 普通单 private 备份的离线预检
+
+在受信任的本机运行，不需要可访问的源工作区，也不需要指定恢复目标：
+
+```
+python memorystrata.pyz project verify-backup --kit KIT --archive BACKUP
+```
+
+命令在凭证锁内读取当前目录代次所认可的清单、配置和分区事件包，核对完整性和事件计数；成功仅返回 `preflight_ok` 和分区事件数。凭证不匹配、已作废、非最新代、缺件、损坏或不属于普通单 private 分区时，返回非零。预检不推进凭证代次、不解包落盘、不裁决待审资料，也不创建工作区；普通备份仍是明文。预检针对本次读取，不是持续有效的恢复许可，不验证在目标机器上的实际重建结果。
+
+需要恢复时冻结原库写入，独立运行原有 `project restore --home NEW --kit KIT --archive BACKUP`。它重新核验备份，在全新位置重建并核对逻辑内容；仅真正完成恢复才返回 `verified_paused`。核对策略后再决定是否启用单一副本。旧的审阅票据和保存前视图不能在恢复后继续使用，请重新阅读待审原件。

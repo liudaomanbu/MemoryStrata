@@ -149,6 +149,16 @@ An unprocessed visible arrival sets pending; affected mandatory keys fail
 closed. A partial optional listing sets truncated. Neither is a reason to
 infer that something is absent.
 
+For one explicitly named task, pass `task_mode="exact"` with a valid
+`task`, for example `{"day":"2032-01-05","task":"project-a","task_mode":"exact"}`
+to `memory_start` (include `"action":"start"` for the project client).
+The successful task list contains only that task. Guidance, required facts
+and warnings still apply. If the task is unavailable, not resumable or not
+uniquely visible, the result is `pending` without a snapshot; do not infer
+which cause applies. If the named task does not fit with mandatory context,
+the result is `budget_exceeded`, never a different task. Without
+`task_mode`, `task` only sets priority in the existing overview.
+
 Use refresh with the snapshot and day in the same session. A changed day,
 generation, grant, policy, shown handoff or new session requires a new start.
 After context compression, refresh or restart; do not infer that old text
