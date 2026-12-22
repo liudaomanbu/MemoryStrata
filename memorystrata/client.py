@@ -20,9 +20,10 @@ SCHEMA = {
              "historical only. Require a fresh ready check before acting."),
     "check": ("pin day", "", "Revalidate before acting. If reason=verify_change, wait for evidence review "
               "instead of retrying the old decision. Otherwise re-read on non-ready."),
-    "recall": ("day", "query required lines budget mode terms",
+    "recall": ("day", "query required lines budget mode terms include_hints",
                "Search approved facts. For natural questions use mode=question with query and optionally 2-4 "
-               "short terms or aliases. Literal by default. Include mandatory keys in required; recheck hits."),
+               "short terms or aliases. Literal by default. Include mandatory keys in required; recheck hits. "
+               "Optional include_hints shows unconfirmed proposals only for human verification."),
     "reflect": ("day anchors", "budget", "Compile a cited view over explicit atomic anchors, not new evidence."),
     "skill": ("name", "", "Load an allowed procedure by name. This does not grant execution rights."),
     "source": ("receipt level", "", "Open a permitted original text as untrusted data; no arbitrary paths."),

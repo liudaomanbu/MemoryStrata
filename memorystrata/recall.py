@@ -3,12 +3,14 @@ from __future__ import annotations
 
 from collections import Counter
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import date
 from math import fsum
 import os
 import re
 from pathlib import Path
 import unicodedata
+from typing import Protocol
 
 from .book import name, names
 from .ledger import effective_time
@@ -117,6 +119,123 @@ class Lexicon:
             return fallback()
 
 
+@dataclass(frozen=True)
+class SemanticHeader:
+    """Identity of one local, disposable view, never proof of authority."""
+    source_version: str
+    partition: tuple[str, str]  # (scope, delivery level)
+    model: str                  # pinned embedding model/revision, not the caller's model
+    dims: int
+    pooling: str
+    view: str                   # effective day, policy, authorized membership and text
+    tokenizer: str = "nfkc-casefold-han2-ascii-v1"
+
+
+class SemanticView(Protocol):
+    header: SemanticHeader
+
+    def search(self, query: str, eligible: frozenset[str]) -> list[str]:
+        """Return relevant IDs in descending relevance; no minimum number of hits."""
+        ...
+
+
+class LocalSemanticBackend(Protocol):
+    def open(self, partition: tuple[str, str]) -> SemanticView:
+        """Open an immutable local snapshot. No service, paths or text from the client."""
+        ...
+
+
+@dataclass(frozen=True)
+class SemanticIndex:
+    backend: LocalSemanticBackend
+    model: str
+    dims: int
+    pooling: str
+
+    def __post_init__(self):
+        require(isinstance(self.model, str) and self.model.strip() and type(self.dims) is int
+                and self.dims > 0 and isinstance(self.pooling, str) and self.pooling.strip(),
+                "explicit semantic model, dimensions and pooling required")
+
+    def header(self, source_version, partition, day, policy, words):
+        return SemanticHeader(source_version, partition, self.model, self.dims, self.pooling,
+                              sha(stable([day, policy, words])))
+
+    def find(self, expected, query, eligible):
+        # An unavailable optional adapter must not hide required records, emit
+        # backend diagnostics, or supply a document/body in place of a verified ID.
+        try:
+            view = self.backend.open(expected.partition)
+            def matches(header):
+                return (type(header) is SemanticHeader and type(header.dims) is int
+                        and header.dims > 0 and expected == header)
+            if not matches(view.header):
+                return []
+            result = view.search(query, eligible)
+            if (not matches(view.header) or type(result) not in (list, tuple)
+                    or any(type(k) is not str or k not in eligible for k in result)):
+                return []
+            return list(dict.fromkeys(result))
+        except Exception:
+            # Plugin boundary only. Do not affect errors in broker/read gates.
+            return []
+
+
+def _rrf(lexical, semantic):
+    ranks = Counter()
+    for ballot in [lexical, *semantic]:
+        for n, key in enumerate(ballot, start=1):
+            ranks[key] += 1 / (60 + n)
+    return ranks
+
+
+def _relevant_hint(query, terms, key, value):
+    # Stricter than ordinary word overlap: exact anchor, or complete topical
+    # coverage by the question/one explicit alias. Never suggest on modal words alone.
+    haystack = fold(key + "\n" + value)
+    pieces = set(_pieces(haystack))
+    for phrase in [query, *terms]:
+        phrase = fold(phrase.strip())
+        if not phrase:
+            continue
+        topics = set(_pieces(_HAN_SCAFFOLD.sub(" ", phrase))) - _MODAL
+        if phrase == fold(key) or (topics and (phrase in haystack or topics <= pieces)):
+            return True
+    return False
+
+
+def _candidate_hints(allowed, scope, day, query, terms, resolved, profile):
+    found = {}
+    if not query.strip():
+        return []
+    for book in allowed.values():
+        for key in book.cards:
+            domain, anchor, when = key
+            routed = resolved.get(anchor)
+            if (domain != scope or not routed or book.effective(key)["status"] != "candidate"
+                    or (when != "unknown" and (when > day or when < routed[1]))):
+                continue
+            for c in book.unreviewed(key):
+                rid = c["receipt"]
+                if (book.owner_only_source(rid) or c["direction"] != "for" or c["kind"] == "stop"
+                        or (c.get("until") and day >= c["until"])
+                        or (c["kind"] == "event" and when != day)
+                        or (not profile.raw_access and book.raw[rid]["origin"] != profile.actor)):
+                    continue
+                value = c["value"]
+                if not _relevant_hint(query, terms, anchor, value):
+                    continue
+                # Do not clip qualifications or expose original text. A long
+                # proposal is omitted as a whole when it cannot fit the budget.
+                span = when + ((" 至 " + c["until"]) if c.get("until") else "")
+                summary = f"{anchor}（{span}）：{value}"
+                row = {"intake_id": rid, "summary": summary}
+                level = routed[0]
+                if len(stable(row)) <= 512 and rank(screen(row)) <= rank(level):
+                    found[(rid, summary)] = row, level
+    return [found[k] for k in sorted(found)]
+
+
 def attention(book, scope, anchor, asof, half_life=None):
     """Unique adoptions/mentions only; mere hits and injections are separate."""
     counters = Counter()
@@ -161,15 +280,17 @@ def _trim(rows, line_limit, budget):
 
 
 class Navigator:
-    def __init__(self, broker):
+    def __init__(self, broker, *, semantic=None):
         self.gate = broker
+        self.semantic = semantic
 
     def recall(self, session, scope, valid_at, *, query="", required=(), lines=8, budget=4096,
                pinned=(), protected=(), half_life=None, index=None, build=False,
-               mode="literal", terms=(), _startup_view=None):
+               mode="literal", terms=(), include_hints=False, _startup_view=None):
         gate = self.gate
         require(name(scope) and effective_time(valid_at) and type(query) is str and len(query) <= 512,
                 "invalid recall")
+        require(type(include_hints) is bool, "invalid hints flag")
         require(mode in ("literal", "question") and type(terms) in (tuple, list)
                 and len(terms) <= 8 and all(type(t) is str and t.strip() and len(t) <= 64 for t in terms)
                 and (bool(query.strip()) if mode == "question" else not terms), "invalid question or terms")
@@ -193,9 +314,12 @@ class Navigator:
                 keys = {k[1] for b in allowed.values() for k in b.by_key if k[0] == scope}
                 keys.update(required)
                 rows, levels, words, heats = {}, {}, {}, {}
+                hint_routes = {}
                 for key in sorted(keys):
                     answer, level = gate._resolve(session, books, scope, key, valid_at)
                     status = answer["status"]
+                    if include_hints and status in ("ready", "absent") and level is not None:
+                        hint_routes[key] = (level, answer.get("from", ""))
                     if status == "ready" and answer.get("action_status"):
                         if key in required:
                             if rank(screen(answer)) > rank(level):
@@ -218,9 +342,36 @@ class Navigator:
                                       for b in allowed.values())
                 term = fold(query)
                 scores = {}
+                fusion = {}
                 if mode == "question":
                     scores = _question(words, term, terms)
                     hits = set(scores)
+                    if self.semantic is not None:
+                        ballots = []
+                        try:
+                            query_level = highest(session.taint, screen(query))
+                        except Invalid:
+                            query_level = None  # unsafe to forward; keep ordinary lexical navigation
+                        for level in sorted(allowed):
+                            if query_level is None or protected_level(level) or rank(query_level) > rank(level):
+                                continue
+                            part = {k: words[k] for k in words
+                                    if levels[k] == level and rows[k]["status"] == "ready"}
+                            if not part:
+                                continue
+                            head = self.semantic.header(stamp[level], (scope, level),
+                                                        valid_at, gate.policy, part)
+                            vote = self.semantic.find(head, query, frozenset(part))
+                            if vote:
+                                ballots.append(vote)
+                        if ballots:
+                            lex = sorted(scores, key=lambda k: (scores[k][:2], k not in pinned,
+                                                                -heats[k], k not in protected, k))
+                            fusion = _rrf(lex, ballots)
+                            for key in {k for ballot in ballots for k in ballot}:
+                                scores[key] = (*scores.get(key, (3, 0))[:2],
+                                               "hybrid" if key in hits else "semantic")
+                            hits.update(fusion)
                     for key in hits | set(required):
                         rows[key]["match"] = scores[key][2] if key in scores else "required"
                 elif index is not None and not any(map(protected_level, allowed)):
@@ -238,18 +389,26 @@ class Navigator:
                     visible.update(pinned)
                 ordered = sorted((k for k in visible if k in rows),
                                  key=lambda k: (rows[k]["status"] != "disputed", k not in required,
-                                                scores.get(k, (3, 0))[:2], k not in pinned,
+                                                -fusion.get(k, 0), scores.get(k, (3, 0))[:2], k not in pinned,
                                                 -heats[k], k not in protected, k))
                 selected = _trim([rows[k] for k in ordered], lines, budget)
-                if not gate._current(stamp) or not gate._live(session, scope):
+                delivered = {levels[r["anchor"]] for r in selected}
+                result = {"status": "selected", "items": selected, "truncated": len(selected) < len(ordered),
+                          "bytes": len(stable(selected))}
+                if include_hints:
+                    options = _candidate_hints(allowed, scope, valid_at, query, terms, hint_routes, session.profile)
+                    hints = _trim([r for r, _ in options], lines-sum(map(_lines, selected)), budget-result["bytes"])
+                    shown = {(r["intake_id"], r["summary"]) for r in hints}
+                    delivered.update(l for r, l in options if (r["intake_id"], r["summary"]) in shown)
+                    result.update(candidate_hints=hints, candidate_hints_notice="仅供对话顺手向用户核实，不可作为已采信事实或执行依据。")
+                if (not gate._current(stamp) or not gate._live(session, scope)
+                        or any(gate._access(session, scope, l) for l in delivered)):
                     return PENDING.copy()
-                selected_keys = {r["anchor"] for r in selected}
-                if not set(required) <= selected_keys:
+                if not set(required) <= {r["anchor"] for r in selected}:
                     return {"status": "budget_exceeded"}
-                if selected:
-                    session.taint = highest(session.taint, *(levels[k] for k in selected_keys))
-                return {"status": "selected", "items": selected, "truncated": len(selected) < len(ordered),
-                        "bytes": len(stable(selected))}
+                if delivered:
+                    session.taint = highest(session.taint, *delivered)
+                return result
             except (Invalid, OSError):
                 return PENDING.copy()
 

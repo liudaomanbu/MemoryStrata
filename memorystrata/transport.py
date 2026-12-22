@@ -23,6 +23,8 @@ HANDOFF = "goal next ruled_out constraints pointers".split()
 
 
 def _schema(key):
+    if key == "include_hints":
+        return {"type": "boolean", "default": False}
     if key == "qualifiers":
         return QUALIFIERS
     if key == "task_mode":
