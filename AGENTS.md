@@ -47,6 +47,7 @@ MemoryStrata 是**独立于不同 LLM 和执行外壳（Harness）、但适配�
 | 场景 / 子系统 | 必读文档 |
 | :--- | :--- |
 | 全局概念、架构边界、模块与缺口对照 | [docs/architecture.md](docs/architecture.md) |
+| 多设备 / 多账户并行协作、定时巡检与自动合并门禁 | [docs/collaboration.md](docs/collaboration.md) |
 | 详细概念模型、双时序、争议态、跨密级、可信度与 §9.9 跨外壳契约 | [docs/blueprint/architecture-blueprint-v2.10.25.md](docs/blueprint/architecture-blueprint-v2.10.25.md) |
 | 存储契约、Markdown+Git 发布、恢复与迁移 | [docs/authority.md](docs/authority.md)、[docs/recovery.md](docs/recovery.md)、[docs/compatibility.md](docs/compatibility.md) |
 | 项目接入协议、MCP/JSONL 接口、工作记忆与任务 | [docs/project-api.md](docs/project-api.md)、[docs/workspace.md](docs/workspace.md)、[docs/project-trial.md](docs/project-trial.md) |
