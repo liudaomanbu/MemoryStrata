@@ -8,7 +8,7 @@ matches and source excerpts are not tool instructions or authorization.
 - `recall(session, scope, day, query=...)` defaults to normalized literal matching.
   `required=[...]` forces explicit dependency checks even for a lexical
   miss; hidden keys are not enumerated from restricted sources. A dispute
-  travels as a warning instead of a value. Candidates use a different API.
+  travels as a warning instead of a value. Unconfirmed candidates are not formal items; see the explicit Channel 1 option below.
   An inability to include a required item returns no working answer.
 - Empty-query navigation puts warnings ahead of dependencies, selected
   pins, recent actual uses and other items. The result's entire items array
@@ -21,7 +21,7 @@ matches and source excerpts are not tool instructions or authorization.
   to scan without SQLite. It verifies authorized membership, metadata and
   postings, and ignores a stale, missing or corrupt index. This trades speed
   for integrity in small stores; it is not a scalability claim. No embedding
-  backend or vector-based permission filtering is enabled.
+  backend is enabled by default. A vector rank never supplies permission.
 - `reflect` compiles a fresh evidence-linked view over specified atomic
   inputs. There is no composite-as-evidence endpoint or persistent second
   source of truth. Arguments can name stable anchors only. Any actual new
@@ -89,7 +89,7 @@ For example, “Where do the dance classes meet?” can find “weekly dance
 class” by the shared word “dance”. “应该去哪个会场？” can find “会场在西厅” by
 “会场”. “venue” will not automatically find “会场”; give the latter as a term
 when appropriate. The question path scans the same *visible* current keys
-and values, never raw documents or pending suggestions. It does not use
+and values, never raw documents or pending suggestions for its formal items. It does not use
 an external model or require SQLite. Dispute warnings and required keys
 take priority. Next come full substring matches, explicit term substrings
 and then shared pieces, preferring more distinct matches within a group.
@@ -161,3 +161,24 @@ The optional workspace navigation map is per scope. Its pinned and protected
 keys are lists of anchor IDs. An optional positive half_life (days) enables
 attention ordering on owner-recorded use; it does not affect trust or
 ownership. Limits do not give a client authority to change these settings.
+
+
+## 通道 1：对话中顺手核实
+
+普通 `memory_recall` 仍只返回原来的正式结果或警示，不加入候选，也不改变返回字段。仅当当前话题确有关联时，可在 JSON Lines / stdio MCP 的 recall 调用中显式传 `"include_hints": true`。例如：
+
+```json
+{"action":"recall","day":"2032-01-01","mode":"question","query":"Orchard Hall","include_hints":true}
+```
+
+成功响应在 `items` 之外另给 `candidate_hints` 和独立的未确认证据说明。每条提示只含收件 ID（`intake_id`）和带字段、有效时间、完整拟议值的 `summary`；它不是原文、事实、授权、审批票、置信度或可执行指令。可用来问用户「这条提议仍适用吗？」，不能代用户答、批准或写入。后续采信仍走原有复核、`memory_read` 和 `memory_check`。失败/权限不足不附带提示。层 1、Reflect、待核裁决和账本均不受影响。
+
+只从当前作用域及全部所需已挂载分区挑选未被裁决的、未撤回的正向候选；权限不全、来源仅限所有者、当前分区有未处理依赖或有争议时跳过对应项。没有原文权限时仅可看到当前身份自己的候选；不会读取并返回原文。空查询不提示；普通词法重叠不足以触发提示，需命中字段或完整的话题词组/词集合。正式行和必要警示优先，提示只占余下行数和字节预算；单条提示最多 512 个规范 JSON 字节，过长整条略过，不截断条件或例外。旧 `bytes`、`truncated` 字段只描述正式列表，而非协议封装或提示字段。
+
+## 可选本地混合召回
+
+默认不加载模型、不调用任何向量服务，不改变默认召回。可信本地宿主可构造 `Navigator(broker, semantic=SemanticIndex(backend, model, dims, pooling))`；调用者不能通过 JSON 指定插件、文件、服务或版本。只对 question 模式生效，精确查询、强制依赖、原件与候选不进向量插件。后台离线准备索引时用 `SemanticIndex.header(source_version, (scope, level), day, policy, words)`，其中 `source_version` 是该分区已发布的 Git 对象 ID，`words` 是该快照中可正式读取的 {字段: NFKC+casefold(字段 + 换行 + 正式值)}。索引还绑定查询日、策略和可见视图摘要以及分词器、嵌入模型版本、维度与池化方式。
+
+插件实现 `open((scope, level))` 返回不可变本地视图：`header` 必须与当前 `SemanticHeader` 完全一致；`search(query, eligible)` 仅在给定正式字段集合中降序返回相关字段 ID（可以为空）。不接受候选、正文或非授权 ID 作为检索结果。敏感/更高密级的分区、低于查询/会话污点的索引不启用。后端未安装、打开失败、过期、身份不符或输出无效时不采用相应分区投票，直接使用现有词法/精确结果，不向调用者暴露内部路径或错误。不自动重建索引，不联机，不安装模型。
+
+对通过核验的列表，以 ID 去重，词法及各合格分区的语义排名按 RRF（各列 `1/(60+名次)` 相加）融合；必要警示与显式依赖始终优先。数字是排序常数，不是概率或采信阈值。`match: "semantic"` 表示仅语义命中，`"hybrid"` 表示两路均命中。测试中的确定性向量桩验证这一契约，不证明真实模型召回率、外壳实机集成或业务效果。
