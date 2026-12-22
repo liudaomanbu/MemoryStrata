@@ -14,6 +14,7 @@ transport wire worker workspace
 adapters
 redact
 synthesis
+triage
 """.split()
 DOCS = """
 access authority calibration intake journal manual-markdown project-api
