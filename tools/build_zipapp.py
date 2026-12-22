@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MODULES = """
 __init__ __main__ access authority book calibration client compaction console context demo
 draft extraction_evidence git_bridge hook intake isolation isolation_demo journal ledger lifecycle manual
-measurement operator project_cli recall recovery security storage tasks
+measurement operator project_cli recall recovery security skills_open storage tasks
 transport wire worker workspace
 adapters
 """.split()
