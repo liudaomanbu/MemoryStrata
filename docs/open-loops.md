@@ -28,3 +28,33 @@
 ## 验证边界
 
 使用全新合成 Git 工作区，经真实 owner 操作和受限 `Client` 测七态跳转、显式重启、旧回执链在新 Git 账本重放、未核证据/过期版本/越权拒绝和多候选拒绝。单次断点清理后，同分区长期事务仍未结束。`MODULES` 只增加 `loops`；不改存储、现有权限、桌面或宿主入口。没有读写真实业务数据，不代表任何真实宿主或用户环境已经启用。
+
+## 施工轮次：关联、跨会话续接与结案
+
+在**原有受信 owner 控制面**中，先建立长期事务，再为每轮选用新的施工任务 ID。以下仅为合成示例；`workspace` 是现有 owner 工作区，不是会话传入的参数：
+
+```python
+from memorystrata.loops import LoopRef
+from memorystrata.operator import operate
+from memorystrata.tasks import prepare_round_start, prepare_round_finish
+
+parent = LoopRef("fixture", "private", "prototype")
+plan = prepare_round_start(workspace, parent, "round-one", goal="检查合成件尺寸")
+operate(workspace, plan["scope"], plan["request"])  # 用原有 owner 权限提交
+```
+
+另一个获准会话可用既有 `handoff` 或 `start(task_mode="exact")` 对同一施工任务续接五字段断点。长期事务与施工轮次是两个任务；打开施工轮次不向长期事务写事件。施工开工回执的理由明列父事务 ID 和代次；其事件 ID 由作用域、密级、父事务 ID/代次以及施工 ID 确定。联动核对回执身份，不解析目标或理由中的自由文本，也不会自动认领旧任务、跨密级或跨重开代次绑定。
+
+```python
+plan = prepare_round_finish(
+    workspace, parent, "round-one", event="round-one-closed",
+    phase="completed", confirm=True, reason="本轮合成检查结束",
+    conclusion="治具复核已完成；外部校准记录尚未返回。",  # 无需沉淀则省略
+)
+operate(workspace, plan["scope"], plan["request"])
+```
+
+- **不沉淀**：省略 `conclusion`，只结案本轮并清理本轮断点。中止用 `phase="dropped"` 并注明理由，不传 `confirm=True`；暂停继续用旧任务操作，保留断点。
+- **按需沉淀**：只有明确给出的阶段结论才进入父事务的同态回执，并记下施工任务与结案回执。不会拷贝断点或临时日志，不把结论当成缺失证据，不代表父事务已完成。在同一次原子提交中完成两项；本轮验收未满足或版本过期，两项均不生效，断点仍在。成功后重放同一提交不会重复沉淀。
+- **等待与终态**：处于 `awaiting_evidence` 的父事务仍用原匹配条件寻找缺项；阶段结论不能替代原件与核验。父事务已终结时只能单独清理施工轮次；父事务或施工轮次已显式重开时，不允许给新代次补写旧结论，旧轮次如需单独清理仍用既有 owner 任务操作。
+- 以上是 owner 侧组装原有 `submit` 的 Python 接口，不新增 CLI/MCP 指令、账本字段或后台进程。真实宿主、标准 GUI 和真实业务需另行验收。
