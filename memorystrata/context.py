@@ -3,10 +3,13 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from secrets import token_hex
 
+from .attention import (AdoptionEvidence, Candidate, ScopeDecay, Stage, UserMention, View,
+                        WakeAudit, WakeSignal)
 from .book import name, names
-from .ledger import effective_time
+from .ledger import effective_time, instant
 from .journal import stable
 from .security import DENIED, PENDING, highest, protected as protected_level, rank, screen
 from .tasks import status
@@ -49,12 +52,81 @@ def refresh(client, snapshot, day):
     s, scope, g = client.session, client.scope, client.gate
     if not effective_time(day) or type(snapshot) is not str or snapshot not in s.snapshots:
         return PENDING.copy()
-    stored_scope, valid_at, heads, shown, last = s.snapshots[snapshot]
+    stored_scope, valid_at, heads, shown, last, _ = s.snapshots[snapshot]
     if scope != stored_scope or day != valid_at or not g._current(heads):
         return PENDING.copy()
     if last != _work(client.w, scope, shown):
         return PENDING.copy()
     return {"status": "ready"} if g._live(s, scope) else DENIED.copy()
+
+
+def _moment(timestamp):
+    return datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+
+
+def _evidence(book, scope, anchors, cutoff):
+    """Replay only the verified scope/partition and already-authorized keys."""
+    audit, seen = WakeAudit(scope), set()
+    stages = {"hit": Stage.RETRIEVED, "injected": Stage.INJECTED, "adopted": Stage.ADOPTED}
+    observed_stages = stages.keys() | {"mentioned"}
+    for event in book.signals:
+        data = event["data"]
+        key, interaction, tag = data["anchor"], data["interaction"], data["stage"]
+        if event["scope"] != scope or key not in anchors or tag not in observed_stages:
+            continue
+        identity = (key, interaction, tag)
+        # Older ledgers may repeat a stage. Keep its first actual observation;
+        # do not invent earlier stages or conflate "shown" with injection.
+        if instant(event["at"]) > cutoff or identity in seen:
+            continue
+        seen.add(identity)
+        when = _moment(event["at"])
+        if tag == "mentioned":
+            audit.append(UserMention(scope, key, interaction, when))
+        else:
+            proof = AdoptionEvidence.CONFIRMED_USE if tag == "adopted" else None
+            audit.append(WakeSignal(scope, key, interaction, stages[tag], when, proof))
+    return audit
+
+
+def _startup_order(rows, scope, books, levels, navigation, day, display):
+    """Sort only existing positions within an authorized source partition."""
+    days = navigation.get("half_life")
+    if not days or not 0 < len(display) < len(rows):
+        return rows
+    # Never approximate an unrepresentable advisory policy or reject a read.
+    if days > timedelta.max.days:
+        return rows
+    policy = ScopeDecay(scope, timedelta(days=days), timedelta(days=1))
+    stamp = day if "T" in day else day + "T23:59:59.999999999Z"
+    through, cutoff = _moment(stamp), instant(stamp)
+    out = list(rows)
+    partitions = {}
+    for i, row in enumerate(rows):
+        partitions.setdefault(levels[row["anchor"]], []).append(i)
+    for level, positions in partitions.items():
+        book = books[level]
+        by_id = {rows[i]["anchor"]: rows[i] for i in positions}
+        room = sum(key in display for key in by_id)
+        if not 0 < room < len(by_id):
+            continue
+        first = {}
+        for (domain, anchor, _), claims in book.by_key.items():
+            if domain == scope and anchor in by_id:
+                for claim in claims:
+                    stamp = book.events[claim["receipt"]]["at"]
+                    if instant(stamp) <= cutoff:
+                        recorded = _moment(stamp)
+                        if anchor not in first or recorded < first[anchor]:
+                            first[anchor] = recorded
+        candidates = [Candidate(scope, key, first.get(key), key in navigation.get("pinned", ()),
+                                key in navigation.get("protected", ())) for key in by_id]
+        audit = _evidence(book, scope, by_id, cutoff)
+        ordered = audit.order(candidates, view=View.STARTUP, now=through, policy=policy,
+                              recent=len(by_id), display=room)
+        for i, candidate in zip(positions, ordered):
+            out[i] = by_id[candidate.memory_id]
+    return out
 
 
 def startup(client, day, *, required=(), lines=8, budget=4096, task=None, task_mode=_DEFAULT_TASK_MODE):
@@ -106,10 +178,11 @@ def startup(client, day, *, required=(), lines=8, budget=4096, task=None, task_m
             task_rows.append(row)
     order = {"awaiting_evidence": 0, "active": 1, "planned": 2}
     task_rows.sort(key=lambda x: (x["task"] != task, order[x["phase"]], x["task"]))
+    navigation = w.config.get("navigation", {}).get(scope, {})
     try:
         found = client.nav.recall(s, scope, day, required=required, lines=1000, budget=1048576,
                                   _startup_view=(books, heads, proof) if proof is not None else None,
-                                  **w.config.get("navigation", {}).get(scope, {}))
+                                  **{**navigation, "half_life": None})
     finally:
         s.taint = baseline
     if found["status"] != "selected":
@@ -136,22 +209,43 @@ def startup(client, day, *, required=(), lines=8, budget=4096, task=None, task_m
 
     if not fits():
         return {"status": "budget_exceeded"}
-    for field, rows in (("tasks", [] if exact_task else task_rows[:3]), ("items", optional)):
+
+    def fill(field, rows):
         for entry in rows:
             result[field].append(entry)
             if not fits():
                 result[field].pop()
                 result["truncated"] = True
+
+    fill("tasks", [] if exact_task else task_rows[:3])
+    levels = {r["anchor"]: g._route(books, scope, r["anchor"])[-1] for r in found["items"]}
+    # Apply the ordinary wire budget first to measure *actual* room left
+    # after warnings, tasks and required rows, including UTF-8 and newlines.
+    if optional and navigation.get("half_life"):
+        before, truncated = len(result["items"]), result["truncated"]
+        fill("items", optional)
+        displayed = {r["anchor"] for r in result["items"][before:]}
+        del result["items"][before:]
+        result["truncated"] = truncated
+        optional = _startup_order(optional, scope, books, levels, navigation, day, displayed)
+    fill("items", optional)
     result["truncated"] |= len(task_rows) > 3 or found["truncated"]
     if not fits():
         return {"status": "budget_exceeded"}
     if not g._current(heads) or not g._live(s, scope):
         return PENDING.copy()
-    item_levels = [g._route(books, scope, item["anchor"])[-1] for item in result["items"]]
+    item_levels = [levels[item["anchor"]] for item in result["items"]]
     s.taint = highest(issued_level, *open_levels, *item_levels, *(item["level"] for item in result["tasks"]))
     if len(s.snapshots) >= 64:
         s.snapshots.pop(next(iter(s.snapshots)))
-    s.snapshots[key] = (scope, day, heads, deepcopy(result["tasks"]), _work(w, scope, result["tasks"]))
+    # A retrieved candidate is not proof the host injected it or that it
+    # was used. These bounded request observations expire with the snapshot.
+    hits = WakeAudit(scope)
+    observed = datetime.now(timezone.utc)
+    for item in found["items"]:
+        hits.append(WakeSignal(scope, item["anchor"], key, Stage.RETRIEVED, observed))
+    s.snapshots[key] = (scope, day, heads, deepcopy(result["tasks"]),
+                        _work(w, scope, result["tasks"]), hits.records)
     return result
 
 
