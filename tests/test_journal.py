@@ -203,13 +203,18 @@ class Transitions(unittest.TestCase):
 
 class VerifiedReviewPrefix(unittest.TestCase):
     def test_a_recomputed_scope_prefix_is_not_treated_as_source_text(self):
-        # This synthetic scope sequence produced a coincidental numeric shape
-        # match in a generated digest. No source content is a personal ID.
+        # This historical synthetic scope sequence produced a coincidental
+        # 18-digit run inside a 64-hex digest. After tightening CN ID boundary
+        # and checksum validation in security.py, hex digests stay public while
+        # tampered attestations and real personal-ID shapes in reason remain blocked.
         ids = [f"{kind}{n}" for n in range(1, 3259)
                for kind in ("raw-evidence-", "read-evidence-", "human-")]
         ids += ["raw-evidence-3259", "read-evidence-3259"]
         collision = digest(ids)
-        self.assertEqual(screen(collision), "sensitive")
+        self.assertEqual(screen(collision), "public")
+        # Algorithmically generated synthetic 18-digit CN ID (GB 11643 valid, non-real).
+        synthetic_cn_id = "110101200001010010"
+        self.assertEqual(screen(synthetic_cn_id), "sensitive")
         snapshot, head, book = reconstruct("private", receipt("synthetic", "allowed for trials"))
         decision = review("synthetic", ["synthetic"])
         with patch.object(book, "review_basis", return_value=collision):
@@ -219,7 +224,7 @@ class VerifiedReviewPrefix(unittest.TestCase):
             with self.assertRaisesRegex(Invalid, "does not match"):
                 _append(snapshot, head, book, bad, publish=True)
             unsafe = deepcopy(decision)
-            unsafe["data"]["reason"] = collision
+            unsafe["data"]["reason"] = f"核验备注 {synthetic_cn_id}"
             unsafe["data"]["attestation"] = attestation(book, unsafe, "private")
             with self.assertRaisesRegex(Invalid, "higher partition"):
                 _append(snapshot, head, book, unsafe, publish=True)

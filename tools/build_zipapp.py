@@ -12,6 +12,11 @@ draft extraction_evidence git_bridge hook intake isolation isolation_demo journa
 measurement operator project_cli recall recovery security skills_open storage tasks
 transport wire worker workspace
 adapters
+redact
+synthesis
+triage
+attention
+loops
 """.split()
 DOCS = """
 access authority calibration intake journal manual-markdown project-api

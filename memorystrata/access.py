@@ -69,6 +69,7 @@ class Session:
     snapshots: dict = field(default_factory=dict)
     direct_reads: dict = field(default_factory=dict)
     retired_scopes: set = field(default_factory=set)
+    mounts: dict = field(default_factory=dict)  # Trusted host, read-only projection handles.
 
 
 class Broker:
@@ -112,6 +113,7 @@ class Broker:
             self._verified.clear()
             session.pins.clear()
             session.snapshots.clear()
+            session.mounts.clear()
             session.direct_reads.clear()
             self.approvals = {k: v for k, v in self.approvals.items() if v[0] != session.nonce}
 
@@ -131,6 +133,7 @@ class Broker:
                 session.granted.discard(key)
             session.pins.clear()
             session.snapshots.clear()
+            session.mounts.clear()
             session.direct_reads.clear()
 
     def _live(self, s, scope):
@@ -150,6 +153,8 @@ class Broker:
                     del s.pins[pin]
                 for token in [token for token, view in s.snapshots.items() if view[0] == scope]:
                     del s.snapshots[token]
+                for key in [key for key, view in s.mounts.items() if scope in view.scopes]:
+                    del s.mounts[key]
                 for key in [key for key in s.direct_reads if key[0] == scope]:
                     del s.direct_reads[key]
                 for approval in [approval for approval, entry in self.approvals.items()
@@ -165,6 +170,17 @@ class Broker:
                 (rank(level) > rank(s.profile.automatic) and (scope, level) not in s.granted)):
             return {"status": "permission_required", "required_level": level}
         return None
+
+    def _mount_allowed(self, session, primary, scopes, level):
+        # Intersection only. Check the host-issued identity and all memberships
+        # before inspecting any scope's ledger, counts or anchor names.
+        return (type(session) is Session and self.sessions.get(session.nonce) is session
+                and type(scopes) is tuple and 1 <= len(scopes) <= 32
+                and names(list(scopes)) and primary == scopes[0]
+                and all(scope in session.profile.scopes for scope in scopes)
+                and level in self.stores and rank(session.taint) <= rank(level)
+                and all(self.defaults.get(scope) == level and not self._access(session, scope, level)
+                        for scope in scopes))
 
     def _archive(self, level):
         path = self.stores[level].path
