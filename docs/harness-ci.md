@@ -1,0 +1,24 @@
+# 多宿主交接 CI：分别看协议与宿主证据
+
+| 检查 | 能证明 | 不能证明 |
+| --- | --- | --- |
+| [多宿主配置与 stdio MCP 交接契约](../.github/workflows/multi-harness-contract.yml) | 在 Linux、macOS 15、Windows 上，各自从当前检出构建一次标准 `memorystrata.pyz`。用 Claude Code、Antigravity 两种生成配置分别启动独立 MCP 服务进程，在一份临时合成账本上实际读写、交接与重验。 | 没有启动 Claude Code、Antigravity 或 Codex 产品，也不调用模型。通过不代表任一 GUI 已信任/加载配置、真实用户项目已接入，或宿主压缩后一定会主动重验。 |
+| [原有 Real Codex host trial](../.github/workflows/codex-host.yml) | 保留独立 Codex 宿主程序的原有试验、触发条件与证据。 | Codex 的结果不能替代另两个产品的真机验收；两个协议进程也不替代 Codex 的检查。 |
+
+**如何读回执**：合成报告应为 `result: passed`、`synthetic: true`、`real_harnesses: []`、`model_calls: 0`。先读 A、B 两个进程能否独立核验，再看五字段工作记忆交接、旧版本不可覆盖、变更未核时旧值不可用、撤销后旧会话不可复活，以及任务结束后保留持久历史。报告中的人工决策是测试夹具操作，不是用户对业务事实的确认。某一平台取消或未运行不能记作该平台通过。
+
+## 本地复核
+
+需要 Python 3.11+、Git 和可信的源码检出；不需要外部宿主、账号、网络或模型。两个入口都新建合成工作区，退出即清理，不接收业务工作区目录。CI 准备执行环境时仍需正常拉取固定版本 Actions 和 Python。
+
+```sh
+# 默认：在临时目录自建标准包，验证完即清理。
+python3 -I tools/accept_cross_harness.py
+
+# 复用准备好的可信本地包（不要执行来源不明的包）。
+# 构建器不覆盖已有文件；已有本次构建的包就直接执行最后一行。
+python3 -I tools/build_zipapp.py dist/memorystrata.pyz
+python3 -I tools/accept_cross_harness.py --program dist/memorystrata.pyz
+```
+
+矩阵使用 GitHub 提供的 `ubuntu-latest`、`macos-15` 和 `windows-latest`，各作业独立运行，设有超时。PR 与推送到 main 使用相同的路径过滤，亦可单独手动触发；普通 CI 与已有宿主检查不受影响。新增工作流采用 YAML 的 JSON 子集，让标准库单测能直接校验触发器、文件集、平台、运行命令、只读权限和 Actions 固定提交，无需为了读取工作流安装新依赖。配置生成与各宿主使用说明见[多外壳接入](harness-adapters.md)。
