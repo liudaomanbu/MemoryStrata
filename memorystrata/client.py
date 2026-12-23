@@ -1,9 +1,14 @@
 """Scope-bound project client. The owner interface is never a client method."""
 from __future__ import annotations
 
+from dataclasses import replace
+from time import time
+
 from .book import exact, name, qualified, text
+from . import health, triage
+from .git_bridge import pinned_snapshot, still_published
 from .ledger import effective_time
-from .journal import stable
+from .journal import read_snapshot, stable
 from .recall import Lexicon, Navigator
 from .security import DENIED, PENDING, highest, rank, screen
 from .tasks import status
@@ -36,6 +41,10 @@ SCHEMA = {
     "assess": ("id level receipt outcome claims", "reason retry",
                "Read full original. Preserve prerequisites, exceptions and scope in each value and cited fragment, "
                "listing them in qualifiers. If unclear use degraded with reason and retry."),
+    "health": ("level reference_day candidate_age_days", "",
+               "Read a verified diagnostic report for this partition. Never a fact or action pin."),
+    "triage": ("level cap", "", "Read review suggestions for this partition; cap can only reduce ordinary "
+               "suggestions, not urgent warnings. Missing delivery history is not zero. Never approves or sends."),
     "tasks": ("day level", "task", "Inspect authorized work items or a named task; a step is not completion."),
     "handoff": ("task level", "content previous", "Read or replace a scoped five-field checkpoint by version."),
 }
@@ -44,7 +53,7 @@ SCHEMA = {
 class Client:
     """Per transport connection. Do not reissue it to evade a taint or revoke."""
 
-    def __init__(self, workspace, scope, profile="local"):
+    def __init__(self, workspace, scope, profile="local", *, triage_source=None):
         self.w = workspace
         self.profile = profile
         self.scope = scope
@@ -53,6 +62,8 @@ class Client:
         require(name(scope) and self.gate._live(self.session, scope), "scope not admitted")
         self.nav = Navigator(self.gate)
         self._demand_worker = None
+        # Optional trusted host callback; not a tool argument, sender, or model callback.
+        self._triage_source = triage_source
 
     def close(self):
         self.gate.revoke(self.session)
@@ -80,6 +91,8 @@ class Client:
 
     def _run(self, op, a):
         s, scope, g = self.session, self.scope, self.gate
+        if op in ("health", "triage"):
+            return self._review_report(op, a)
         if op == "start":
             from .context import startup
             with g.lock:
@@ -112,6 +125,64 @@ class Client:
         if op in ("pending", "tasks"):
             return self._inspect(op, a)
         return DENIED.copy()
+
+    def _review_report(self, op, args):
+        g, s, scope, level = self.gate, self.session, self.scope, args["level"]
+
+        def allowed():
+            return (s.profile.process and type(level) is str and level in g.stores and
+                    rank(s.taint) <= rank(level) and not g._access(s, scope, level))
+
+        with g.lock:
+            if not allowed():
+                return DENIED.copy()
+            if op == "health":
+                return health.inspect_health(g, s, scope=scope, **args)
+            cap = args["cap"]
+            if type(cap) is not int or cap < 0:
+                return {"status": "invalid_request"}
+            try:
+                path = g.stores[level].path
+                oid, view = pinned_snapshot(path)
+                if view["level"] != level or len(view.get("history", [])) < g.floors.get(level, 0):
+                    return {"status": "unverified"}
+                # Verify actual ledger bytes before consulting any scheduler. A
+                # portable non-project ledger has no project triage projection.
+                _, _, book = read_snapshot(view)
+                inputs = (self._triage_source(scope, level, oid) if self._triage_source else None)
+                if inputs is not None:
+                    published, policy, cards, deliveries = inputs
+                    if published != oid:
+                        return {"status": "unverified"}
+                if inputs is None or policy is None or cards is None or deliveries is None:
+                    # No authoritative delivery/ranking source. Report only
+                    # known current disputes / verification holds, never
+                    # infer an empty delivery history or ordinary queue.
+                    urgent = []
+                    for key in sorted(k for k in book.cards if k[0] == scope):
+                        state = book.effective(key)["status"]
+                        if state in ("disputed", "pending") and book.needs_review(key):
+                            urgent.append({"key": sha(stable([s.nonce, level, *key]))[:32],
+                                           "reason": "disputed" if state == "disputed" else "verify_change"})
+                    reply = {"status": "review_only", "ordinary_status": "unverified", "urgent": urgent}
+                else:
+                    # Provider vouches for current, complete per-partition
+                    # inputs including actual delivery receipts. Never infer
+                    # an unhandled/handled delivery from this read.
+                    if type(policy) is not triage.Policy:
+                        return {"status": "unverified"}
+                    policy = replace(policy, cap=min(policy.cap, cap), quiet_cap=min(policy.quiet_cap, cap))
+                    reply = triage.plan(g, s, scope, level, now=int(time()), policy=policy,
+                                        cards=cards, deliveries=deliveries)
+                if not allowed():
+                    return DENIED.copy()
+                if not still_published(path, oid):
+                    return {"status": "unverified"}
+                if reply.get("status") == "review_only":
+                    s.taint = highest(s.taint, level)
+                return reply
+            except (Invalid, OSError, UnicodeError, KeyError, TypeError, ValueError, OverflowError):
+                return {"status": "unverified"}
 
     def _read(self, a):
         g, s, scope = self.gate, self.session, self.scope

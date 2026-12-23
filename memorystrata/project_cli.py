@@ -22,6 +22,8 @@ def register(commands):
         ("init", "create a fresh private workspace outside your source repository"),
         ("connect", "show a portable client setup; never edit your host configuration"),
         ("hook", "process one enabled project event; never reads transcript files"),
+        ("health", "read scoped health diagnostics; never an action proof"),
+        ("triage", "inspect scoped review suggestions without sending or deciding"),
         ("send", "one scoped JSON request on stdin; no owner actions"),
         ("serve", "scoped JSON Lines session on stdin/stdout"),
         ("mcp", "scoped MCP tools on stdin/stdout"),
@@ -35,7 +37,9 @@ def register(commands):
         ("verify-backup", "trusted owner only: check an ordinary private backup without restoring"),
         ("restore", "trusted owner only: restore to a new paused workspace"),
     ):
-        p = actions.add_parser(verb, help=description)
+        aliases = ["memory_"+verb] if verb in ("triage", "health") else []
+        p = actions.add_parser(verb, aliases=aliases, help=description)
+        p.set_defaults(verb=verb)
         if verb == "verify-backup":
             p.add_argument("--archive", type=Path, required=True)
             p.add_argument("--kit", type=Path, required=True)
@@ -86,7 +90,14 @@ def register(commands):
             p.add_argument("--local-port", type=int, help="previously approved loopback model port")
             p.add_argument("--review-undated", action="store_true",
                            help="opt-in standing decision trial with unknown dates; never auto-confirms them")
-        if verb in ("send", "serve", "mcp", "worker", "connect"):
+        if verb in ("triage", "health"):
+            p.add_argument("--level", required=True)
+        if verb == "triage":
+            p.add_argument("--cap", type=int, required=True)
+        if verb == "health":
+            p.add_argument("--reference-day", required=True)
+            p.add_argument("--candidate-age-days", type=int, required=True)
+        if verb in ("send", "serve", "mcp", "worker", "connect", "triage", "health"):
             p.add_argument("--profile", default="local")
         if verb in ("admin", "send"):
             p.add_argument("--from", dest="input", type=Path, help="explicit JSON request file instead of stdin")
@@ -185,9 +196,14 @@ def run(args):
         if args.verb == "worker":
             from .worker import run as run_worker
             return run_worker(c, args)
-        if args.verb == "send":
+        if args.verb in ("send", "health", "triage"):
             try:
                 require(not protected(c.session.profile.limit), "sensitive requests need a stateful broker")
+                if args.verb == "health":
+                    return c.call({"action": "health", "level": args.level, "reference_day": args.reference_day,
+                                   "candidate_age_days": args.candidate_age_days})
+                if args.verb == "triage":
+                    return c.call({"action": "triage", "level": args.level, "cap": args.cap})
                 return c.call(request(args.input, MAX_REQUEST))
             finally:
                 c.close()
