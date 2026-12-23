@@ -143,3 +143,64 @@ def status(book, scope, task_id, day):
         phase = "awaiting_evidence"
     return {**task, "effective_phase": phase, "missing": todo,
             "can_confirm": phase not in TERMINAL and not todo}
+
+
+def _round_view(workspace, parent, task):
+    # loops imports the task replay functions. Keep this owner-side adapter
+    # out of the import path of legacy journals and ordinary session clients.
+    from .loops import LoopRef
+    from .wire import ORDER, digest
+
+    require(type(parent) is LoopRef and name(task) and task != parent.task
+            and workspace.scope_active(parent.scope) and parent.level in workspace.paths
+            and ORDER.index(parent.level) >= ORDER.index(workspace.config["scopes"][parent.scope]),
+            "round and loop require distinct tasks in one authorized owner partition")
+    book = workspace.broker.stores[parent.level].read()
+    loop = book.tasks.get((parent.scope, parent.task))
+    require(loop is not None and workspace.scope_active(parent.scope), "loop unavailable")
+    # The public event ID identifies the original, not a grant, side table or
+    # newly parsed payload. Same-named tasks reopened in a later generation
+    # cannot receive conclusions from an earlier generation.
+    identity = ["work-round-v1", parent.scope, parent.level, parent.task, loop["generation"], task]
+    opening = "round-" + digest(identity)[:56]
+    return book.version, loop, book.tasks.get((parent.scope, task)), opening
+
+
+def prepare_round_start(workspace, parent, task, *, goal, requirements=None):
+    """Owner-only preview. Create a new work task under one exact loop generation."""
+    from .loops import LoopRef, prepare_transition
+
+    version, loop, current, opening = _round_view(workspace, parent, task)
+    require(current is None and loop["phase"] not in TERMINAL, "new round requires an open parent and a fresh task")
+    return prepare_transition(LoopRef(parent.scope, parent.level, task), version=version,
+                              event=opening, phase="active", goal=goal, requirements=requirements,
+                              reason=f"施工轮次关联长期事务 {parent.task}，事务代次 {loop['generation']}。")
+
+
+def prepare_round_finish(workspace, parent, task, *, event, phase, reason, confirm=False, conclusion=None):
+    """Preview an ordinary owner batch: close the round, optionally record a milestone.
+
+    The conclusion must be supplied explicitly by the owner. No checkpoint is
+    read or promoted. Existing owner submission handles evidence, retries,
+    the version fence, atomic publication and cleanup of the round only.
+    """
+    from .loops import LoopRef, OwnerProjection, prepare_transition
+    from .wire import digest
+
+    version, loop, current, opening = _round_view(workspace, parent, task)
+    require(current is not None and current["generation"] == opening and phase in TERMINAL,
+            "unlinked round, changed generation or nonterminal result")
+    ref = LoopRef(parent.scope, parent.level, task)
+    plan = prepare_transition(ref, version=version, event=event, phase=phase, reason=reason,
+                              confirm=confirm, current=OwnerProjection(ref, current))
+    if conclusion is not None:
+        require(text(conclusion) and loop["phase"] not in TERMINAL,
+                "explicit milestone and nonterminal parent required")
+        uid = "stage-" + digest(["round-stage-v1", opening, event])[:56]
+        require(uid != event, "milestone and round must have distinct event IDs")
+        # Same-phase task receipts are already supported by the ledger and
+        # loops.phase_intervals. Do not transition, reopen, confirm or attach evidence.
+        plan["request"]["events"].append({"id": uid, "op": "task", "data": {
+            "task": parent.task, "previous": loop["event"], "phase": loop["phase"],
+            "reason": f"施工轮次 {task}（结案回执 {event}）阶段结论：{conclusion}"}})
+    return plan
