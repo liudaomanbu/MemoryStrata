@@ -15,7 +15,7 @@ class SetupFormats(unittest.TestCase):
     def test_registry_keeps_literal_argument_boundaries(self):
         entry = {"command": r"C:\Apps\Python 环境\python.exe",
                  "args": ["-I", "记忆 🧭.pyz", "project", "mcp", r"a\b", 'c"d']}
-        self.assertEqual(tuple(RENDERERS), ("json", "codex", "claude-code", "antigravity"))
+        self.assertEqual(tuple(RENDERERS), ("json", "codex", "claude-code", "antigravity", "t3-code", "orca"))
         previous = {"mcpServers": {"memorystrata": entry}}
         self.assertEqual(render("json", entry), previous)
         self.assertEqual(render("antigravity", entry), previous)
