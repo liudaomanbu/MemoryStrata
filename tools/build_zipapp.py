@@ -14,6 +14,9 @@ transport wire worker workspace
 adapters
 redact
 synthesis
+triage
+attention
+loops
 health
 """.split()
 DOCS = """

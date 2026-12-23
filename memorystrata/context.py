@@ -220,38 +220,47 @@ def mount_start(client, scopes, day, *, lines=8, budget=4096):
         with locked(w.lockfile), g.lock:
             if not g._mount_allowed(s, primary, scopes, level):
                 return DENIED.copy()
-            books, heads = g._snapshot()
+            proof = {} if any(map(protected_level, g.stores)) else None
+            books, heads = g._snapshot(proof=proof)
             mandatory, optional, truncated = _mounted_rows(g, s, books, scopes, level, day,
                                                           w.config.get("navigation", {}))
             if not g._mount_allowed(s, primary, scopes, level):
                 return DENIED.copy()
             if not g._current(heads):
                 return PENDING.copy()
-            token = token_hex(20)
-            out = {"status": "selected", "snapshot": token, "items": mandatory, "truncated": truncated or bool(optional)}
+            # Size the actual wire shape without issuing a handle before verification.
+            out = {"status": "selected", "snapshot": "0" * 40, "items": mandatory,
+                   "truncated": truncated or bool(optional)}
 
             def fits():
                 n, b = _mount_size(out)
                 return n <= lines and b <= budget
-            if not fits():
-                s.taint = highest(s.taint, level)  # even a budget warning is scoped metadata
-                return {"status": "budget_exceeded"}
-            omitted = truncated
-            for i, row in enumerate(optional):
-                out["truncated"] = omitted or i < len(optional) - 1
-                out["items"].append(row)
-                if not fits():
-                    out["items"].pop()
-                    omitted = out["truncated"] = True
-            if not fits():
-                s.taint = highest(s.taint, level)  # even a budget warning is scoped metadata
-                return {"status": "budget_exceeded"}
+            within_budget = fits()
+            if within_budget:
+                omitted = truncated
+                for i, row in enumerate(optional):
+                    out["truncated"] = omitted or i < len(optional) - 1
+                    out["items"].append(row)
+                    if not fits():
+                        out["items"].pop()
+                        omitted = out["truncated"] = True
+                within_budget = fits()
             if rank(screen(out["items"])) > rank(level) or not g._mount_allowed(s, primary, scopes, level):
                 return DENIED.copy()
-            if not g._current(heads):
-                return PENDING.copy()
             work = tuple((r["scope"], r["task"], _work(w, r["scope"], [{"level": level, "task": r["task"]}])[0])
-                         for r in out["items"] if r["kind"] == "task")
+                         for r in out["items"] if within_budget and r["kind"] == "task")
+            if proof is None:
+                verified = g._current(heads)
+            else:
+                verify = getattr(g, "_revalidate_request", None)
+                verified = callable(verify) and verify(heads, proof)
+            if not verified:
+                return PENDING.copy()
+            # Even a budget warning is scoped metadata and requires a verified view.
+            if not within_budget:
+                s.taint = highest(s.taint, level)
+                return {"status": "budget_exceeded"}
+            token = out["snapshot"] = token_hex(20)
             if len(s.mounts) >= 64:
                 s.mounts.pop(next(iter(s.mounts)))
             s.mounts[token] = _Mount(scopes, level, day, heads, work)
