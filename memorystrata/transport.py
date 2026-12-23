@@ -23,6 +23,10 @@ HANDOFF = "goal next ruled_out constraints pointers".split()
 
 
 def _schema(key):
+    if key in ("cap", "candidate_age_days"):
+        return {"type": "integer", "minimum": 0}
+    if key == "reference_day":
+        return {"type": "string", "format": "date"}
     if key == "include_hints":
         return {"type": "boolean", "default": False}
     if key == "qualifiers":
@@ -60,7 +64,7 @@ def tools(client):
     result = []
     for key, (required, optional, desc) in SCHEMA.items():
         if ((key in ("suggest", "capture") and not profile.collect)
-                or (key in ("suggest", "assess", "pending") and not profile.process)
+                or (key in ("suggest", "assess", "pending", "health", "triage") and not profile.process)
                 or (key == "source" and not profile.raw_access)):
             continue
         fields = (required+" "+optional).split()
@@ -115,7 +119,9 @@ class RPC:
                 return error(uid, -32602, "Unknown tool or arguments")
             reply = self.client.call({"action": name.removeprefix("memory_"), **a})
             result = {"content": [{"type": "text", "text": stable(reply).decode()}],
-                      "isError": reply.get("status") in ("denied", "budget_exceeded")}
+                      "isError": (reply.get("status") in ("denied", "budget_exceeded") or
+                                  (name in ("memory_health", "memory_triage") and
+                                   reply.get("status") not in ("verified", "review_only")))}
         else:
             return error(uid, -32601, "Method not found")
         return {"jsonrpc": "2.0", "id": uid, "result": result}

@@ -219,3 +219,27 @@ decision, the journal records the publication-second acceptance rule.
 Existing date-only portable journals replay byte for byte. An older binary
 does not support newly written exact-time history; make a verified backup
 before opting in instead of assuming a downgrade can read precise records.
+
+## 读取精选和体检报告
+
+这两个工具读取**当前会话已获准的一个作用域、一个密级**。宿主在启动时绑定工作区、作用域、profile；工具不接收路径、快照、卡片、授权或投递记录。只有活跃且具有 `process` 角色的连接可用。已撤权、超出授权或已有更高密级污点时不返回明细；报告不修改账本、索引、候选或投递历史。返回结果仍会提高当前连接的内存污点。底层 [体检](health.md) 和 [精选](triage.md) 仍是受信宿主接口，不直接向模型开放。
+
+| MCP 工具 | 参数 | 如何使用结果 |
+| --- | --- | --- |
+| `memory_health` | `level`、`reference_day`（公历日期）、`candidate_age_days`（非负天数） | `verified` 说明此次完成了读取核验，不表示账本没有问题。看各检查的 `count` 与 `observed`：`null` 表示不能给出总数，不是 0。 |
+| `memory_triage` | `level`、`cap`（普通通道窗口配额的额外上限，可为 0） | `review_only` 是供复核的建议，不是可依赖的事实。`urgent` 单列，不占普通配额；不因查询就登记投递或处理。 |
+
+例如，在已经初始化的普通合成工作区中，用同一个便携包执行：
+
+```sh
+python3 -I memorystrata.pyz project health --home "$HOME/strata-test" --scope example --level private --reference-day 2031-06-02 --candidate-age-days 7
+python3 -I memorystrata.pyz project triage --home "$HOME/strata-test" --scope example --level private --cap 0
+```
+
+也支持子命令名 `memory_health`、`memory_triage`。一次性 CLI 遵守 `project send` 的低风险 profile 限制；需要有状态受控宿主时不能降级。JSONL 使用相同参数和 `"action":"health"` 或 `"action":"triage"`。
+
+**默认接入缺少已核实的投递历史和窗口策略。** 普通 CLI、JSONL 和 MCP 因此将 `ordinary_status` 标为 `unverified`，不返回普通卡、已投递数或可用余额。当前分区已核实的未解决冲突和待核变化仍可复核；仅返回本连接内稳定的不透明标识和原因，不返回原文。不能验证当前发布状态时，整个请求只返回 `unverified`，即使调用方传入正配额也不补零。
+
+若宿主**本来就有**受信调度器，可在构造 `Client(..., triage_source=...)` 时提供只读回调，再以该客户端启动现有 stdio 服务。回调接收获准的作用域、密级和当前发布版本，只能返回该版本绑定的 `(发布版本, triage.Policy, cards, deliveries)`，或以 `None` 表示没有可信输入。策略需由操作方明确设置；卡片投影与实际普通投递记录必须完整、同步且仅属于获准分区；核实无投递才可传空序列。缺项不推算、旧版本不可用。请求端的 `cap` 只能收紧受信配额；已用配额、疲劳降频和紧急通道按原核心计算。这里没有安装调度器、计费、发送、回执写入或自动复核功能。
+
+两种报告都**不签发采信凭条**。遇 `denied`、`unverified` 或未知时不执行；即使报告成功，采用某项事实仍需原有的 `memory_read` 和 `memory_check` 得到当前的 `ready`。
