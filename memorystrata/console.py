@@ -2,20 +2,21 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from datetime import date
+from datetime import date, datetime, timezone
 import json
 from pathlib import Path
 import re
-from secrets import token_hex
+from secrets import token_bytes, token_hex
 import sys
 import unicodedata
 
+from . import git_bridge, redact
 from .book import name, text
 from .ledger import effective_time
 from .client import Client
 from .operator import operate
 from .wire import Invalid, require
-from .workspace import Workspace
+from .workspace import Workspace, locked
 
 
 def show(value):
@@ -66,10 +67,23 @@ class _PinnedIntakeReview:
         return self.workspace.owner_reserved(level, event, expected=expected, expected_authority=self.authority)
 
 
+def _secret_prompt(prompt):
+    # Never fall back to echoing the literal on a terminal that cannot hide it.
+    from getpass import GetPassWarning, getpass
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", GetPassWarning)
+        try:
+            return getpass(prompt)
+        except GetPassWarning:
+            raise Invalid("无法隐藏输入；操作已取消。") from None
+
+
 class Console:
-    def __init__(self, workspace, scope, *, ask=input, say=print):
+    def __init__(self, workspace, scope, *, ask=input, say=print, secret=_secret_prompt):
         self.w, self.scope = workspace, scope
-        self.ask, self.say = ask, say
+        self.ask, self.say, self.secret = ask, say, secret
+        self._redaction = None  # one verified logical copy per console invocation
         require(scope in workspace.config["scopes"] and workspace.config["levels"] == ["private"],
                 "interactive console is for a single private partition; use protected operator controls")
 
@@ -567,6 +581,88 @@ class Console:
             self.submit(version, [{"id": uid(), "op": "task", "data": data}])
             self.say("已记录任务变更。")
 
+    def redaction(self):
+        """Trusted human-only, scoped logical-copy operation, never an archive publisher."""
+        self.say("仅处理本次终端内的一份文本原件副本。不会删除账本、Git 历史或备份。")
+        action = self.ask("1 净化逻辑副本  2 查看本会话墓碑状态；留空返回：").strip()
+        if action not in ("1", "2"):
+            return
+        try:
+            self._redaction_action(action)
+        except (Invalid, OSError, ValueError):
+            self.say("待核：未能核验原件、授权或清单；不交付正文、摘要或未经核验的状态。")
+
+    def _redaction_action(self, action):
+        w, scope = self.w, self.scope
+        require(w.config["levels"] == ["private"] and w.scope_active(scope), "unavailable")
+        authority = w.owner_authority(scope)
+        path = w.paths["private"]
+        if self._redaction is not None or action == "2":
+            if self._redaction is None:
+                self.say("本次终端没有已核验的清除清单；其他会话和备份状态未知。")
+                return
+            bound, original_head, clean, manifest, checkpoint = self._redaction
+            with locked(w.lockfile):
+                require(bound == (scope, authority) and w.scope_active(scope)
+                        and git_bridge.still_published(path, original_head)
+                        and redact.verify_manifest(manifest, expected_digest=checkpoint.digest) == scope
+                        and clean.revision == manifest["revision"], "unavailable")
+                count = sum(row["replacements"] for row in manifest["counts"])
+            self.say(f"本会话逻辑副本：已核验 {count} 处角色墓碑。只读，不覆盖旧清单；账本未清除。")
+            return
+        receipt = self.ask("输入当前作用域的文本原件回执（不是正文），留空取消：").strip()
+        if not receipt:
+            return
+        require(name(receipt), "unavailable")
+        with locked(w.lockfile):
+            require(w.scope_active(scope), "unavailable")
+            oid = git_bridge.pinned_snapshot(path)[0]
+            event = self.owner("receipt", id=receipt)  # existing trusted, scope-filtered entry
+            require(event["op"] == "capture" and event["scope"] == scope
+                    and type(event["data"].get("text")) is str and "attachment" not in event["data"]
+                    and git_bridge.still_published(path, oid), "unavailable")
+            snapshot = redact.Snapshot(scope, "v-"+oid, (
+                redact.Record(receipt, "original", (), event["data"]["text"]),))
+        roles = ("API_KEY", "CUSTOM_SECRET", "ID_NUMBER", "PASSWORD", "PRIVATE_KEY", "SESSION_TOKEN")
+        self.say("占位角色："+"，".join(f"{i} {role}" for i, role in enumerate(roles, 1)))
+        role = self.choose(roles)
+        if role is None:
+            return
+        reason = self.choose(("misfiled-credential", "misfiled-sensitive-value"),
+                             "原因：1 误入凭据  2 误写敏感值；留空取消：")
+        if reason is None:
+            return
+        literal = self.secret("输入要在副本中替换的精确值（不回显，留空取消）：")
+        if not literal:
+            return
+        rules = (redact.Rule(role, literal),)
+        self.say("已固定当前作用域中所选文本原件的副本。墓碑："+show("<REDACTED_"+role+">")+"，原因："+show(reason)+"。")
+        if not self.agree("确认用刚输入的精确规则不可逆地替换此内存副本？原账本和旧备份仍含原件。"):
+            return
+        decision = redact.HumanDecision("local-owner", uid(), reason,
+                                        datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "human")
+        approved = (decision, scope, snapshot.revision, rules)
+
+        def consume(d, s, revision, supplied):
+            nonlocal approved
+            matched = approved is not None and approved == (d, s, revision, supplied)
+            approved = None
+            return matched
+
+        with locked(w.lockfile):
+            require(w.scope_active(scope) and w.owner_authority(scope) == authority
+                    and git_bridge.still_published(path, oid), "unavailable")
+            key = token_bytes(32)
+            clean, manifest, checkpoint = redact.emergency_redact(
+                snapshot, rules, decision, confirm_owner=consume, control_key=key)
+            # Check the recovery boundary on the original input, using this
+            # controller's fresh material, never an anchor or rule from a backup.
+            require(clean == redact.apply_before_restore(snapshot, manifest, rules,
+                    checkpoint=checkpoint, control_key=key) and w.scope_active(scope)
+                    and git_bridge.still_published(path, oid), "unavailable")
+            self._redaction = ((scope, authority), oid, clean, manifest, checkpoint)
+        self.say("逻辑副本已净化，已核验本次清单；可在 11 → 2 查看。本次未写入账本、磁盘或备份。")
+
     def backup(self):
         kit = self.ask("独立保管的恢复凭证目录（绝对路径）：").strip()
         require(Path(kit).is_absolute(), "请使用绝对路径")
@@ -651,7 +747,7 @@ class Console:
             if not paused:
                 state = self.owner("status")
                 self.say(f"{self.scope}：版本 {state['version']}，待处理原件 {state['progress']['pending']} 条。")
-                self.say("1 待审  2 新增或纠错  3 查日期与撤回  4 待处理原件  5 检索  6 任务  7 备份  8 暂停  9 本机模型  10 人工保留原文")
+                self.say("1 待审  2 新增或纠错  3 查日期与撤回  4 待处理原件  5 检索  6 任务  7 备份  8 暂停  9 本机模型  10 人工保留原文  11 应急净化与墓碑（逻辑副本）")
             else:
                 self.say("已暂停，不能读写记忆。8 重新启用")
             option = self.ask("输入编号，留空退出：").strip()
@@ -663,6 +759,8 @@ class Console:
                         self.owner("resume" if paused else "pause", policy=self.w.policy)
                 elif not paused and option == "9":
                     self.model()
+                elif not paused and option == "11":
+                    self.redaction()
                 elif not paused and option == "10":
                     self.reserved()
                 elif not paused and option in "1234567" and len(option) == 1:
