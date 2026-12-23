@@ -58,6 +58,65 @@ class MultiScope(unittest.TestCase):
         self.assertEqual(mount_check(self.c, self.start()["snapshot"], hit["pin"], DAY), {"status": "denied"})
         self.assertEqual(self.c.session.taint, "private")
 
+    def test_protected_start_rechecks_the_same_snapshot_before_issuing_a_handle(self):
+        gate, session = self.c.gate, self.c.session
+        snapshot, revalidate = gate._snapshot, gate._revalidate_request
+        observed = {}
+
+        def capture(*, proof):
+            self.assertIsInstance(proof, dict)
+            books, heads = snapshot(proof=proof)
+            observed.update(heads=heads, proof=proof)
+            return books, heads
+
+        def verify(heads, proof):
+            self.assertIs(heads, observed["heads"])
+            self.assertIs(proof, observed["proof"])
+            self.assertEqual(set(proof), set(gate.stores))
+            self.assertFalse(session.mounts)
+            observed["verified"] = revalidate(heads, proof)
+            return observed["verified"]
+
+        with patch.object(gate, "_snapshot", side_effect=capture), \
+                patch.object(gate, "_revalidate_request", side_effect=verify) as check:
+            result = self.start()
+        check.assert_called_once()
+        self.assertTrue(observed["verified"])
+        self.assertEqual(result["status"], "selected")
+        self.assertIn(result["snapshot"], session.mounts)
+        self.assertEqual(result["bytes"], len(stable(result)))
+
+    def test_incomplete_protected_recheck_withholds_all_scoped_results(self):
+        fresh = Client(self.w, "unit")
+        self.addCleanup(fresh.close)
+        self.start()  # one warmed session and one with no issued navigation
+        for client in (fresh, self.c):
+            gate, session = client.gate, client.session
+            before, taint = dict(session.mounts), session.taint
+            for behavior in ({"return_value": False}, {"side_effect": OSError()}, {"new": None}):
+                for budget in (4096, 1):
+                    with self.subTest(warm=bool(before), behavior=behavior, budget=budget), \
+                            patch.object(gate, "_revalidate_request", **behavior), \
+                            patch("memorystrata.context.token_hex") as issue:
+                        result = mount_start(client, ("unit", "reference"), DAY, budget=budget)
+                        self.assertEqual(result, {"status": "pending"})
+                        issue.assert_not_called()
+                        self.assertEqual(session.mounts, before)
+                        self.assertEqual(session.taint, taint)
+
+    def test_private_only_start_keeps_the_existing_reference_check(self):
+        with TemporaryDirectory() as root:
+            w = Workspace.create(Path(root)/"vault", default_config("unit"))
+            c = Client(w, "unit")
+            try:
+                with patch.object(c.gate, "_revalidate_request",
+                                  side_effect=AssertionError("private-only workspace")), \
+                        patch.object(c.gate, "_current", wraps=c.gate._current) as current:
+                    self.assertEqual(mount_start(c, ("unit",), DAY)["status"], "selected")
+                    self.assertTrue(current.called)
+            finally:
+                c.close()
+
     def test_primary_write_and_single_scope_contract_are_unchanged(self):
         original = self.c.call({"action": "start", "day": DAY})
         self.assertEqual(set(r["value"] for r in original["items"]), {"blue"})
