@@ -15,6 +15,7 @@ adapters
 redact
 synthesis
 triage
+attention
 """.split()
 DOCS = """
 access authority calibration intake journal manual-markdown project-api
