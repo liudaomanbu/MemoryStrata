@@ -149,6 +149,23 @@ def normalize_hook(dialect, payload):
     require(False, "unsupported event")
 
 
+def public_start_hint(event):
+    """Static, non-authorizing guidance for adapters with a startup output.
+
+    A public adapter maps its actual native callback to a LifecycleEvent,
+    chooses whether the host supports displaying a startup hint, then wraps
+    the text in its native response. No workspace, record or capability is
+    accepted or returned here.
+    """
+    require(type(event) is LifecycleEvent and type(event.kind) is Kind, "invalid public lifecycle event")
+    if event.kind is Kind.STARTUP:
+        return START
+    if event.kind is Kind.COMPACTION_REMINDER:
+        require(valid_id(event.context_id), "missing root session ID")
+        return COMPACT
+    return None
+
+
 def _handle(c, tag, payload, event, dialect, selection):
     p = c.session.profile
     require(c.w.config["levels"] == ["private"] and p.automatic == p.limit == "private"
@@ -159,11 +176,10 @@ def _handle(c, tag, payload, event, dialect, selection):
     require(binding(c, here, dialect=dialect, selection=selection) == tag and isinstance(payload.get("cwd"), str)
             and os.path.normcase(payload["cwd"]) == os.path.normcase(str(here)), "wrong project")
     require(not payload.get("agent_id") and not payload.get("agent_type"), "use an independent root session")
-    if event.kind is Kind.STARTUP:
-        return _response("SessionStart", START)
-    if event.kind is Kind.COMPACTION_REMINDER and payload["hook_event_name"] == "SessionStart":
-        require(valid_id(event.context_id), "missing root session ID")
-        return _response("SessionStart", COMPACT)
+    if payload["hook_event_name"] == "SessionStart":
+        hint = public_start_hint(event)
+        require(hint is not None, "unsupported startup event")
+        return _response("SessionStart", hint)
     if event.kind in (Kind.TURN_END, Kind.COMPACTION_REMINDER):
         # These Claude Code callbacks are recognized but not a context output
         # channel. Do not attempt a rebind, rotate a scope or emit authority.
