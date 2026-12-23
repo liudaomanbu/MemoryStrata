@@ -124,6 +124,8 @@ def run_one_file(
         str(result_file),
     ]
     t0 = time.monotonic()
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
     proc = subprocess.run(
         cmd,
         stdout=subprocess.PIPE,
@@ -131,6 +133,7 @@ def run_one_file(
         text=True,
         encoding="utf-8",
         errors="replace",
+        env=env,
     )
     elapsed = time.monotonic() - t0
     output = proc.stdout or ""
