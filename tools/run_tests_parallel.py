@@ -100,6 +100,23 @@ def _run_worker(start_dir: Path, top_level: Path, pattern: str, result_file: Pat
     return 0 if payload["ok"] else 1
 
 
+def _read_worker_result(result_file: Path) -> tuple[dict, str]:
+    try:
+        meta = json.loads(result_file.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}, "worker result file is missing"
+    except (OSError, ValueError):
+        return {}, "worker result file is unreadable or contains invalid JSON"
+
+    counts = ("ran", "skipped", "failures", "errors", "expected_failures", "unexpected_successes")
+    if (not isinstance(meta, dict) or type(meta.get("ok")) is not bool
+            or any(type(meta.get(k)) is not int or meta[k] < 0 for k in counts)):
+        return {}, "worker result has invalid field types or counts"
+    if meta["ok"] and (meta["failures"] or meta["errors"] or meta["unexpected_successes"]):
+        return {}, "worker result contradicts its success status"
+    return meta, ""
+
+
 def run_one_file(
     test_file: Path,
     start_dir: Path,
@@ -126,30 +143,30 @@ def run_one_file(
     t0 = time.monotonic()
     env = dict(os.environ)
     env["PYTHONIOENCODING"] = "utf-8"
-    proc = subprocess.run(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        env=env,
-    )
-    elapsed = time.monotonic() - t0
-    output = proc.stdout or ""
-    if result_file.is_file():
-        try:
-            meta = json.loads(result_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            meta = {}
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+        )
+    except OSError as exc:
+        returncode, output, meta = None, f"worker launch failed ({type(exc).__name__})", {}
     else:
-        meta = {}
-    ran = int(meta.get("ran", 0))
-    skipped = int(meta.get("skipped", 0))
-    ok = proc.returncode == 0 and bool(meta.get("ok")) and ran > 0
+        returncode, output = proc.returncode, proc.stdout or ""
+        meta, problem = _read_worker_result(result_file)
+        if problem:
+            output = f"{output.rstrip()}\n{problem}".lstrip("\n")
+    elapsed = time.monotonic() - t0
+    ran = meta.get("ran", 0)
+    skipped = meta.get("skipped", 0)
+    ok = returncode == 0 and meta.get("ok") is True and ran > 0
     return {
         "file": test_file.as_posix(),
-        "returncode": proc.returncode,
+        "returncode": returncode,
         "ok": ok,
         "ran": ran,
         "skipped": skipped,
