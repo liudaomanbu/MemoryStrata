@@ -21,4 +21,4 @@ python3 -I tools/build_zipapp.py dist/memorystrata.pyz
 python3 -I tools/accept_cross_harness.py --program dist/memorystrata.pyz
 ```
 
-矩阵使用 GitHub 提供的 `ubuntu-latest`、`macos-15` 和 `windows-latest`，各作业独立运行，设有超时。PR 与推送到 main 使用相同的路径过滤，亦可单独手动触发；普通 CI 与已有宿主检查不受影响。新增工作流采用 YAML 的 JSON 子集，让标准库单测能直接校验触发器、文件集、平台、运行命令、只读权限和 Actions 固定提交，无需为了读取工作流安装新依赖。配置生成与各宿主使用说明见[多外壳接入](harness-adapters.md)。
+矩阵使用 GitHub 提供的 `ubuntu-latest`、`macos-15-intel` 和 `windows-latest`，各作业独立运行，设有超时。PR 与推送到 main 使用相同的路径过滤，亦可单独手动触发；普通 CI 与已有宿主检查不受影响。新增工作流采用 YAML 的 JSON 子集，让标准库单测能直接校验触发器、文件集、平台、运行命令、只读权限和 Actions 固定提交，无需为了读取工作流安装新依赖。配置生成与各宿主使用说明见[多外壳接入](harness-adapters.md)。

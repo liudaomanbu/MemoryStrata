@@ -35,7 +35,7 @@ class WorkflowContract(unittest.TestCase):
     def test_three_platform_jobs_fail_independently_and_run_the_same_built_package(self):
         self.assertEqual(self.job["runs-on"], "${{ matrix.os }}")
         self.assertEqual(set(self.job["strategy"]["matrix"]["os"]),
-                         {"ubuntu-latest", "macos-15", "windows-latest"})
+                         {"ubuntu-latest", "macos-15-intel", "windows-latest"})
         self.assertIs(self.job["strategy"]["fail-fast"], False)
         self.assertIn(self.job["timeout-minutes"], range(5, 21))
         self.assertNotIn("continue-on-error", self.job)

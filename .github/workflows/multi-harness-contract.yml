@@ -38,7 +38,7 @@
       "name": "Claude Code / Antigravity 配置契约（合成） / ${{ matrix.os }}",
       "strategy": {
         "fail-fast": false,
-        "matrix": {"os": ["ubuntu-latest", "macos-15", "windows-latest"]}
+        "matrix": {"os": ["ubuntu-latest", "macos-15-intel", "windows-latest"]}
       },
       "runs-on": "${{ matrix.os }}",
       "timeout-minutes": 15,
