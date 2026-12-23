@@ -78,8 +78,13 @@
 - **(e) 不触及高危红线**：未修改以下任一受保护目标：
   - `AGENTS.md`
   - `docs/collaboration.md`
-  - 安全/权限/隔离核心：`memorystrata/security.py`、`memorystrata/access.py`、`memorystrata/isolation.py`
+  - 安全/权限/隔离核心策略：`memorystrata/security.py`、`memorystrata/access.py`、`memorystrata/isolation.py`
   - 破坏性存储或持久化格式变更。
+  - **明确 Bug 修复 / 防御性契约补齐豁免**：若 PR 同时满足以下 4 项，则不视为触及安全/隔离红线，允许巡检直接自动转正并合入 `main`（即使涉及受保护路径或在草稿正文/历史备注中习惯性写有“待所有者授权”）：
+    1. **性质明确**：属于明确的 bug 修复、回归修复或防御性补齐既有安全/完整性契约（如补漏既有校验），不涉及方案取舍；
+    2. **只收紧不放宽**：未放宽安全/权限/隔离边界，未变更授权/撤权语义、信任边界或存储格式；
+    3. **不触及治理文件**：仍未修改 `AGENTS.md` 与 `docs/collaboration.md`；
+    4. **双验证完备**：全部正式 CI 满绿（0 失败、0 取消、0 待跑），且已有至少 1 份独立复核通过（且无未解决阻塞意见）。
 
 > **严禁自动关闭 PR 或自动关闭 Issue。**
 
@@ -95,7 +100,7 @@
   ```
   （向下兼容不含 `decisions=` 的既有锚点；仅巡检协调员可写入。）
 - **必须上报仓库所有者拍板的 5 类事项**：
-  1. 触及安全/权限/隔离/存储格式/`AGENTS.md`/`docs/collaboration.md` 红线且已就绪待合的 PR；
+  1. 触及安全/权限/隔离/存储格式/`AGENTS.md`/`docs/collaboration.md` 红线且已就绪待合的 PR（满足第 4 步 (e)「明确 Bug 修复 / 防御性契约补齐豁免」的除外）；
   2. 存在方案取舍、多模型协调分歧或风险例外的 PR/Issue；
   3. 因外部 runner 容量取消导致 CI 未满绿、需决定是否豁免合入的 PR；
   4. 需本机真机实测或人工业务确认的阻塞项；
