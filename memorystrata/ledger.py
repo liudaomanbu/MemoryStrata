@@ -80,6 +80,40 @@ def attachment(src):
     return b
 
 
+def synthesis_inputs(book, scope, upstream):
+    """Closed, typed lineage for compiled views; navigation never enters here.
+
+    Resolve each pointer against the actual primitive in the pinned project
+    book. Project control-event receipts are not layer-three capture evidence.
+    """
+    require(type(upstream) is list and upstream, "synthesis needs direct evidence")
+    seen = set()
+    for ref in upstream:
+        require(type(ref) is dict, "invalid upstream evidence")
+        kind, uid = ref.get("kind"), ref.get("id")
+        require(type(kind) is str and kind in ("source", "state", "event", "pattern")
+                and type(uid) is str and ids(uid), "unsupported upstream evidence kind")
+        expected = {"kind", "id", "revision"} if kind == "pattern" else {"kind", "id"}
+        require(ref.keys() == expected and (kind, uid) not in seen, "invalid upstream evidence pointer")
+        seen.add((kind, uid))
+        if kind == "source":
+            book._original(scope, uid)
+        elif kind == "pattern":
+            pattern = book.pattern_view(scope, uid)
+            require(pattern.get("revision") == ref["revision"] and pattern["status"] == "accepted", "pattern no longer confirmed at this revision")
+        else:
+            claim = book.claims.get(uid)
+            require(claim and claim["kind"] == kind and claim["key"][0] == scope,
+                    "missing base primitive")
+            key = claim["key"]
+            card = book.effective(key)
+            require(card["status"] == "ready" and uid in card.get("support", ())
+                    and not book.pending(scope, key[1])
+                    and not book.requires_verification(scope, key[1], key[2], card),
+                    "base primitive is not ready")
+            book._original(scope, claim["receipt"])
+
+
 class Ledger:
     """An in-memory, version-pinned projection built from immutable operations."""
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import dataclass, field
 from secrets import token_hex
 
 from .book import name, names
@@ -9,7 +10,11 @@ from .ledger import effective_time
 from .journal import stable
 from .security import DENIED, PENDING, highest, protected as protected_level, rank, screen
 from .tasks import status
-from .wire import require, sha
+from .wire import Invalid, require, sha
+from .workspace import locked
+
+
+_DEFAULT_TASK_MODE = object()
 
 
 def _extra_lines(obj):
@@ -52,10 +57,12 @@ def refresh(client, snapshot, day):
     return {"status": "ready"} if g._live(s, scope) else DENIED.copy()
 
 
-def startup(client, day, *, required=(), lines=8, budget=4096, task=None):
+def startup(client, day, *, required=(), lines=8, budget=4096, task=None, task_mode=_DEFAULT_TASK_MODE):
+    exact_task = task_mode is not _DEFAULT_TASK_MODE
     require(effective_time(day) and type(required) in (list, tuple) and names(list(required)) and
             type(lines) is int and 1 <= lines <= 1000 and type(budget) is int and 1 <= budget <= 1048576
             and (task is None or name(task)), "invalid startup budget")
+    require(not exact_task or (task_mode == "exact" and name(task)), "invalid startup task selection")
     s, scope, g, w = client.session, client.scope, client.gate, client.w
     # Protected workspaces do not keep verified books across requests. Hold
     # this fully verified view only until this startup response is assembled.
@@ -71,20 +78,27 @@ def startup(client, day, *, required=(), lines=8, budget=4096, task=None):
         return guidance
     # Consider only visible partitions. Never disclose their names or an
     # inaccessible task count as part of a general startup scan.
+    runnable = ("planned", "active", "awaiting_evidence")
     task_rows, open_levels = [], []
-    for level, b in books.items():
-        if g._access(s, scope, level):
-            continue
+    visible_books = [(level, b) for level, b in books.items() if not g._access(s, scope, level)]
+    # A task that cannot currently resume is still part of a visible name
+    # collision. Check uniqueness before inspecting routes or phases.
+    unique = not exact_task or sum((scope, task) in b.tasks for _, b in visible_books) == 1
+    for level, b in visible_books:
         if any(b.events[rid]["scope"] == scope for rid in b.queue):
             open_levels.append(level)
+        if not unique:
+            continue
         for (domain, uid), t in b.tasks.items():
-            if domain != scope:
+            if domain != scope or (exact_task and uid != task):
                 continue
             if any(g._route(books, scope, key) != [level] for key in t["requirements"]):
                 continue
+            if exact_task and t["phase"] not in runnable:
+                continue
             current = status(b, scope, uid, day)
             phase = current["effective_phase"]
-            if phase not in ("planned", "active", "awaiting_evidence"):
+            if phase not in runnable:
                 continue
             row = {"task": uid, "level": level, "goal": t["goal"], "phase": phase,
                    "missing": current["missing"]}
@@ -100,6 +114,8 @@ def startup(client, day, *, required=(), lines=8, budget=4096, task=None):
         s.taint = baseline
     if found["status"] != "selected":
         return found
+    if exact_task and not task_rows:
+        return PENDING.copy()
     required_rows = [r for r in found["items"] if r["anchor"] in required or r["status"] == "disputed"]
     optional = [r for r in found["items"] if r["anchor"] not in required and r["status"] != "disputed"]
     # A keyword miss or a capacity cut is not proof a warning is absent.
@@ -111,7 +127,8 @@ def startup(client, day, *, required=(), lines=8, budget=4096, task=None):
             return {"status": "budget_exceeded"}
     key = token_hex(20)
     result = {"status": "selected", "snapshot": key, "guidance": guidance,
-              "items": required_rows, "tasks": [], "pending": bool(open_levels), "truncated": False}
+              "items": required_rows, "tasks": task_rows if exact_task else [],
+              "pending": bool(open_levels), "truncated": False}
 
     def fits():
         units, used = size(result)
@@ -119,7 +136,7 @@ def startup(client, day, *, required=(), lines=8, budget=4096, task=None):
 
     if not fits():
         return {"status": "budget_exceeded"}
-    for field, rows in (("tasks", task_rows[:3]), ("items", optional)):
+    for field, rows in (("tasks", [] if exact_task else task_rows[:3]), ("items", optional)):
         for entry in rows:
             result[field].append(entry)
             if not fits():
@@ -136,3 +153,194 @@ def startup(client, day, *, required=(), lines=8, budget=4096, task=None):
         s.snapshots.pop(next(iter(s.snapshots)))
     s.snapshots[key] = (scope, day, heads, deepcopy(result["tasks"]), _work(w, scope, result["tasks"]))
     return result
+
+
+# Host-side read-only API. There is no scope parameter on the ordinary
+# transport's write operations and none of these calls issues a new session.
+@dataclass
+class _Mount:
+    scopes: tuple
+    level: str
+    day: str
+    heads: dict
+    work: tuple
+    pins: dict = field(default_factory=dict)
+    stale: bool = False
+
+
+def _mount_size(result):
+    result["lines"] = 1 + len(result["items"]) + _extra_lines(result)
+    result["bytes"] = 0
+    while result["bytes"] != (used := len(stable(result))):
+        result["bytes"] = used
+    return result["lines"], used
+
+
+def _mounted_rows(g, s, books, scopes, level, day, navigation):
+    book = books[level]
+    mandatory, tasks, landmarks = [], [], []
+    for i, scope in enumerate(scopes):
+        pending = any(book.events[r]["scope"] == scope for r in book.queue)
+        for anchor in sorted({k[1] for k in book.by_key if k[0] == scope}):
+            if g._route(books, scope, anchor) != [level]:
+                continue  # never show a lower copy of a mixed-level fact
+            result, _ = g._resolve(s, books, scope, anchor, day)
+            if result["status"] == "pending" or result.get("action_status"):
+                pending = True  # a scope-level notice, never a candidate value or name
+            elif result["status"] == "disputed":
+                mandatory.append({"scope": scope, "kind": "disputed", "anchor": anchor})
+            elif result["status"] == "ready" and not result.get("action_status"):
+                row = {"scope": scope, "kind": "landmark", "anchor": anchor}
+                landmarks.append((anchor not in navigation.get(scope, {}).get("pinned", []), i, anchor, row))
+        if pending:
+            mandatory.append({"scope": scope, "kind": "pending"})
+        phases = {"awaiting_evidence": 0, "active": 1, "planned": 2}
+        for (domain, uid), task in book.tasks.items():
+            if domain != scope or any(g._route(books, scope, k) != [level] for k in task["requirements"]):
+                continue
+            phase = status(book, scope, uid, day)["effective_phase"]
+            if phase in phases:
+                row = {"scope": scope, "kind": "task", "task": uid, "phase": phase, "goal": task["goal"]}
+                tasks.append((phases[phase], i, uid, row))
+    tasks.sort()
+    landmarks.sort()
+    return mandatory, [t[-1] for t in tasks[:3]] + [item[-1] for item in landmarks], len(tasks) > 3
+
+
+def mount_start(client, scopes, day, *, lines=8, budget=4096):
+    """Build an ephemeral same-level navigation slice; never install a grant."""
+    g, s, primary, w = client.gate, client.session, client.scope, client.w
+    if not (effective_time(day) and type(scopes) in (tuple, list) and 1 <= len(scopes) <= 32
+            and type(lines) is int and 1 <= lines <= 1000
+            and type(budget) is int and 1 <= budget <= 1048576):
+        return DENIED.copy()
+    scopes = tuple(scopes)
+    level = g.defaults.get(primary)
+    try:
+        with locked(w.lockfile), g.lock:
+            if not g._mount_allowed(s, primary, scopes, level):
+                return DENIED.copy()
+            books, heads = g._snapshot()
+            mandatory, optional, truncated = _mounted_rows(g, s, books, scopes, level, day,
+                                                          w.config.get("navigation", {}))
+            if not g._mount_allowed(s, primary, scopes, level):
+                return DENIED.copy()
+            if not g._current(heads):
+                return PENDING.copy()
+            token = token_hex(20)
+            out = {"status": "selected", "snapshot": token, "items": mandatory, "truncated": truncated or bool(optional)}
+
+            def fits():
+                n, b = _mount_size(out)
+                return n <= lines and b <= budget
+            if not fits():
+                s.taint = highest(s.taint, level)  # even a budget warning is scoped metadata
+                return {"status": "budget_exceeded"}
+            omitted = truncated
+            for i, row in enumerate(optional):
+                out["truncated"] = omitted or i < len(optional) - 1
+                out["items"].append(row)
+                if not fits():
+                    out["items"].pop()
+                    omitted = out["truncated"] = True
+            if not fits():
+                s.taint = highest(s.taint, level)  # even a budget warning is scoped metadata
+                return {"status": "budget_exceeded"}
+            if rank(screen(out["items"])) > rank(level) or not g._mount_allowed(s, primary, scopes, level):
+                return DENIED.copy()
+            if not g._current(heads):
+                return PENDING.copy()
+            work = tuple((r["scope"], r["task"], _work(w, r["scope"], [{"level": level, "task": r["task"]}])[0])
+                         for r in out["items"] if r["kind"] == "task")
+            if len(s.mounts) >= 64:
+                s.mounts.pop(next(iter(s.mounts)))
+            s.mounts[token] = _Mount(scopes, level, day, heads, work)
+            s.taint = highest(s.taint, level)
+            return out
+    except (Invalid, OSError):
+        return PENDING.copy()
+
+
+def _mount_status(client, m, day):
+    g, s = client.gate, client.session
+    if not m or not g._mount_allowed(s, client.scope, m.scopes, m.level):
+        return DENIED.copy()
+    if m.day != day or m.stale:
+        return PENDING.copy()
+    if not g._current(m.heads) or any(
+            _work(client.w, scope, [{"level": m.level, "task": task}]) != [stamp]
+            for scope, task, stamp in m.work):
+        m.stale = True
+        m.pins.clear()
+        return PENDING.copy()
+    return None
+
+
+def _mount_use(client, snapshot, day, op, *, scope=None, anchor=None, pin=None):
+    g, s = client.gate, client.session
+    if type(snapshot) is not str or not effective_time(day):
+        return DENIED.copy()
+    try:
+        with locked(client.w.lockfile), g.lock:
+            m = s.mounts.get(snapshot)
+            # No lookup or indication of existence for a scope not selected.
+            if not m or (op == "read" and (not name(scope) or scope not in m.scopes or not name(anchor))):
+                return DENIED.copy()
+            blocked = _mount_status(client, m, day)
+            if blocked:
+                return blocked
+            if op == "refresh":
+                return {"status": "ready"}
+            if op == "check":
+                if type(pin) is not str or pin not in m.pins:
+                    return DENIED.copy()
+                scope, anchor, digest = m.pins[pin]
+            books, heads = g._snapshot()
+            if m.heads != heads:
+                return PENDING.copy()
+            if g._route(books, scope, anchor) != [m.level]:
+                return DENIED.copy()
+            answer, _ = g._resolve(s, books, scope, anchor, day)
+            blocked = _mount_status(client, m, day)
+            if blocked:
+                return blocked
+            state = answer["status"]
+            if state == "absent":
+                # A miss and an unreadable routed dependency have the same
+                # shape. This optional API does not serve as a key directory.
+                return DENIED.copy()
+            if state == "ready" and answer.get("action_status"):
+                return PENDING.copy()
+            if state != "ready":
+                # No old value, evidence, field name or prior scope is returned.
+                if state == "disputed":
+                    s.taint = highest(s.taint, m.level)
+                return {"status": state}
+            if rank(screen(answer)) > rank(m.level):
+                return DENIED.copy()
+            current = sha(stable(answer))
+            if op == "check":
+                return {"status": "ready"} if current == digest else PENDING.copy()
+            if len(m.pins) >= 64:
+                m.pins.pop(next(iter(m.pins)))
+            receipt = token_hex(20)
+            m.pins[receipt] = (scope, anchor, current)
+            s.taint = highest(s.taint, m.level)
+            return {**answer, "scope": scope, "anchor": anchor, "pin": receipt}
+    except (Invalid, OSError):
+        return PENDING.copy()
+
+
+def mount_refresh(client, snapshot, day):
+    """Recheck the entire explicit selection, not only the primary scope."""
+    return _mount_use(client, snapshot, day, "refresh")
+
+
+def mount_read(client, snapshot, scope, anchor, day):
+    """Read one exact authorized scope/anchor; an accepted value gets a scoped pin."""
+    return _mount_use(client, snapshot, day, "read", scope=scope, anchor=anchor)
+
+
+def mount_check(client, snapshot, pin, day):
+    """Use only if this same session, grant set, day, publication and answer still match."""
+    return _mount_use(client, snapshot, day, "check", pin=pin)
