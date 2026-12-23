@@ -1,21 +1,23 @@
 """Run unittest modules in parallel across worker processes using only stdlib.
 
-Each test file is executed in an isolated ``python -m unittest discover``
-subprocess so module-level fixtures, working directories, mocks, and sys.path
-mutations cannot bleed across files while preserving standard discovery
-semantics on Linux, macOS, and Windows.
+Each test file is executed in an isolated worker subprocess using
+``unittest.defaultTestLoader.discover`` and reports structured ``TestResult``
+counts via a dedicated JSON result file so nested test stdout/stderr can never
+corrupt outer pass/skip counts.
 """
 
 from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import time
+import unittest
 
 
 # Measured relative cost hints for heavy Git-backed test modules so long files
@@ -46,12 +48,9 @@ HEAVY_HINTS = {
     "test_owner_capture_basis": 54,
 }
 
-_RAN_RE = re.compile(r"^Ran (\d+) tests? in ([0-9.]+)s$", re.MULTILINE)
-_SKIP_RE = re.compile(r"\bskipped=(\d+)\b")
 
-
-def discover_test_files(start_dir: Path, pattern: str = "test_*.py") -> list[Path]:
-    """Return all matching test files under start_dir, sorted heaviest-first."""
+def discover_test_files(start_dir: Path, pattern: str = "test*.py") -> list[Path]:
+    """Return matching test files under start_dir, sorted heaviest-first."""
     files = sorted(p for p in start_dir.rglob(pattern) if p.is_file())
     if not files:
         return []
@@ -79,36 +78,50 @@ def default_workers() -> int:
     return max(1, min(cpus, cap))
 
 
-def parse_unittest_summary(output: str) -> tuple[int, int]:
-    """Extract (tests_run, skipped) from unittest stderr/stdout output."""
-    ran = 0
-    for match in _RAN_RE.finditer(output):
-        ran += int(match.group(1))
-    skipped = 0
-    for match in _SKIP_RE.finditer(output):
-        skipped += int(match.group(1))
-    return ran, skipped
+def _run_worker(start_dir: Path, top_level: Path, pattern: str, result_file: Path) -> int:
+    """Execute one discovered unit in a child process and write structured counts."""
+    loader = unittest.TestLoader()
+    suite = loader.discover(
+        start_dir=str(start_dir),
+        pattern=pattern,
+        top_level_dir=str(top_level),
+    )
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    payload = {
+        "ran": result.testsRun,
+        "skipped": len(result.skipped),
+        "failures": len(result.failures),
+        "errors": len(result.errors),
+        "expected_failures": len(result.expectedFailures),
+        "unexpected_successes": len(result.unexpectedSuccesses),
+        "ok": result.wasSuccessful() and result.testsRun > 0,
+    }
+    result_file.write_text(json.dumps(payload), encoding="utf-8")
+    return 0 if payload["ok"] else 1
 
 
 def run_one_file(
     test_file: Path,
     start_dir: Path,
+    result_dir: Path,
+    index: int,
     python_exe: str = sys.executable,
 ) -> dict:
-    """Execute a single test file via unittest discover in a child process."""
-    rel_parent = test_file.parent
+    """Execute a single test file in an isolated child process."""
+    result_file = result_dir / f"result_{index}.json"
     cmd = [
         python_exe,
         "-m",
-        "unittest",
-        "discover",
-        "-s",
-        str(rel_parent),
-        "-t",
+        "tools.run_tests_parallel",
+        "--worker",
+        "--start-dir",
+        str(test_file.parent),
+        "--top-level-dir",
         str(start_dir),
-        "-p",
+        "--pattern",
         test_file.name,
-        "-v",
+        "--result-file",
+        str(result_file),
     ]
     t0 = time.monotonic()
     proc = subprocess.run(
@@ -116,11 +129,21 @@ def run_one_file(
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     elapsed = time.monotonic() - t0
     output = proc.stdout or ""
-    ran, skipped = parse_unittest_summary(output)
-    ok = proc.returncode == 0 and ran > 0
+    if result_file.is_file():
+        try:
+            meta = json.loads(result_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            meta = {}
+    else:
+        meta = {}
+    ran = int(meta.get("ran", 0))
+    skipped = int(meta.get("skipped", 0))
+    ok = proc.returncode == 0 and bool(meta.get("ok")) and ran > 0
     return {
         "file": test_file.as_posix(),
         "returncode": proc.returncode,
@@ -135,7 +158,7 @@ def run_one_file(
 def run_all(
     start_dir: Path,
     *,
-    pattern: str = "test_*.py",
+    pattern: str = "test*.py",
     workers: int | None = None,
     python_exe: str = sys.executable,
     verbose: bool = False,
@@ -157,24 +180,26 @@ def run_all(
     results: list[dict] = []
     failures: list[dict] = []
 
-    with ThreadPoolExecutor(max_workers=worker_count) as pool:
-        future_map = {
-            pool.submit(run_one_file, path, start_dir, python_exe): path
-            for path in files
-        }
-        for future in as_completed(future_map):
-            res = future.result()
-            results.append(res)
-            status = "PASS" if res["ok"] else "FAIL"
-            skip_note = f", skipped={res['skipped']}" if res["skipped"] else ""
-            print(
-                f"[{status}] {res['file']} ({res['ran']} tests{skip_note}, {res['elapsed']:.1f}s)",
-                flush=True,
-            )
-            if verbose and res["ok"]:
-                print(res["output"], flush=True)
-            if not res["ok"]:
-                failures.append(res)
+    with TemporaryDirectory(prefix="ms_parallel_tests_") as tmp:
+        result_dir = Path(tmp)
+        with ThreadPoolExecutor(max_workers=worker_count) as pool:
+            future_map = {
+                pool.submit(run_one_file, path, start_dir, result_dir, idx, python_exe): path
+                for idx, path in enumerate(files)
+            }
+            for future in as_completed(future_map):
+                res = future.result()
+                results.append(res)
+                status = "PASS" if res["ok"] else "FAIL"
+                skip_note = f", skipped={res['skipped']}" if res["skipped"] else ""
+                print(
+                    f"[{status}] {res['file']} ({res['ran']} tests{skip_note}, {res['elapsed']:.1f}s)",
+                    flush=True,
+                )
+                if verbose and res["ok"]:
+                    print(res["output"], flush=True)
+                if not res["ok"]:
+                    failures.append(res)
 
     wall = time.monotonic() - t0
     total_ran = sum(r["ran"] for r in results)
@@ -208,17 +233,23 @@ def main(argv: list[str] | None = None) -> int:
         help="Directory to start discovery (default: tests)",
     )
     parser.add_argument(
+        "-t",
+        "--top-level-dir",
+        default=None,
+        help="Top-level directory for unittest discovery (default: same as --start-dir)",
+    )
+    parser.add_argument(
         "-p",
         "--pattern",
-        default="test_*.py",
-        help="Filename pattern to match test files (default: test_*.py)",
+        default="test*.py",
+        help="Filename pattern to match test files (default: test*.py)",
     )
     parser.add_argument(
         "-j",
         "--workers",
         type=int,
         default=None,
-        help="Number of parallel worker processes (default: min(cpu_count, 8))",
+        help="Number of parallel worker processes (default: min(cpu_count, 4) on Linux, min(cpu_count, 2) on macOS/Windows)",
     )
     parser.add_argument(
         "-v",
@@ -226,9 +257,25 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Print full per-file unittest output even on success",
     )
+    parser.add_argument(
+        "--worker",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--result-file",
+        default=None,
+        help=argparse.SUPPRESS,
+    )
     args = parser.parse_args(argv)
+    start_dir = Path(args.start_dir)
+    if args.worker:
+        if not args.result_file:
+            parser.error("--result-file is required with --worker")
+        top_level = Path(args.top_level_dir) if args.top_level_dir else start_dir
+        return _run_worker(start_dir, top_level, args.pattern, Path(args.result_file))
     code, _ = run_all(
-        Path(args.start_dir),
+        start_dir,
         pattern=args.pattern,
         workers=args.workers,
         verbose=args.verbose,
