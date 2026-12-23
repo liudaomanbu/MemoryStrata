@@ -16,6 +16,7 @@ redact
 synthesis
 triage
 attention
+loops
 """.split()
 DOCS = """
 access authority calibration intake journal manual-markdown project-api
