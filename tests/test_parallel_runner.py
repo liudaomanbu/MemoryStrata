@@ -1,8 +1,11 @@
 """Unit tests for the stdlib parallel unittest runner."""
 
+import os
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from tools import run_tests_parallel as runner
 
@@ -47,12 +50,15 @@ class ParallelRunnerTests(unittest.TestCase):
                 "        print('中文输出验证')\n",
                 encoding="utf-8",
             )
-            code, results = runner.run_all(tdir, workers=1)
+            # Emulate a non-UTF-8 inherited worker stream on any platform.
+            with patch.dict(os.environ, {"PYTHONIOENCODING": "cp1252"}):
+                code, results = runner.run_all(tdir, workers=1)
             self.assertEqual(code, 0)
             self.assertEqual(len(results), 1)
             self.assertEqual(results[0]["ran"], 1)
             self.assertEqual(results[0]["skipped"], 0)
             self.assertTrue(results[0]["ok"])
+            self.assertIn("中文输出验证", results[0]["output"].splitlines())
 
     def test_reports_nonzero_on_test_failure_and_error(self):
         with TemporaryDirectory() as root:
@@ -88,6 +94,44 @@ class ParallelRunnerTests(unittest.TestCase):
             self.assertFalse(by_name["test_empty.py"]["ok"])
             self.assertEqual(by_name["test_empty.py"]["ran"], 0)
             self.assertFalse(by_name["test_broken.py"]["ok"])
+
+    def test_worker_launch_error_remains_a_named_file_failure(self):
+        with TemporaryDirectory() as root:
+            tdir = Path(root)
+            (tdir / "test_worker.py").touch()
+            with patch.object(runner.subprocess, "run", side_effect=FileNotFoundError):
+                code, results = runner.run_all(tdir, workers=1)
+            self.assertEqual(code, 1)
+            self.assertEqual(len(results), 1)
+            self.assertFalse(results[0]["ok"])
+            self.assertIsNone(results[0]["returncode"])
+            self.assertEqual(Path(results[0]["file"]).name, "test_worker.py")
+            self.assertIn("worker launch failed", results[0]["output"])
+
+    def test_missing_or_malformed_worker_result_is_a_named_file_failure(self):
+        with TemporaryDirectory() as root:
+            tdir = Path(root)
+            (tdir / "test_worker.py").touch()
+            for payload, expected in (
+                (None, "file is missing"),
+                ("{", "invalid JSON"),
+                ("[]", "invalid field types"),
+                ('{"ran": "invalid", "skipped": 0, "ok": true}', "invalid field types"),
+            ):
+                with self.subTest(payload=payload):
+                    def fake_worker(cmd, **kwargs):
+                        if payload is not None:
+                            Path(cmd[-1]).write_text(payload, encoding="utf-8")
+                        return subprocess.CompletedProcess(cmd, 0, stdout="child finished")
+
+                    with patch.object(runner.subprocess, "run", side_effect=fake_worker):
+                        code, results = runner.run_all(tdir, workers=1)
+                    self.assertEqual(code, 1)
+                    self.assertEqual(len(results), 1)
+                    self.assertFalse(results[0]["ok"])
+                    self.assertEqual(results[0]["ran"], 0)
+                    self.assertEqual(Path(results[0]["file"]).name, "test_worker.py")
+                    self.assertIn(expected, results[0]["output"])
 
     def test_reports_nonzero_when_no_tests_discovered(self):
         with TemporaryDirectory() as root:
