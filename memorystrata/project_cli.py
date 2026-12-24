@@ -25,6 +25,8 @@ def register(commands):
         ("health", "read scoped health diagnostics; never an action proof"),
         ("triage", "inspect scoped review suggestions without sending or deciding"),
         ("send", "one scoped JSON request on stdin; no owner actions"),
+        ("handoff", "read or explicitly replace the exact task checkpoint"),
+        ("revalidate", "reload current navigation in a new ordinary session; not an action proof"),
         ("serve", "scoped JSON Lines session on stdin/stdout"),
         ("mcp", "scoped MCP tools on stdin/stdout"),
         ("worker", "digest the private queue, structured-only unless a local endpoint is approved"),
@@ -54,6 +56,16 @@ def register(commands):
         if verb == "connect":
             p.add_argument("--format", choices=(*RENDERERS, "hooks"), default="json")
             p.add_argument("--root", type=Path, help="approved project directory for optional hook config")
+        if verb == "handoff":
+            p.add_argument("--task", required=True)
+            p.add_argument("--level", required=True)
+            p.add_argument("--write", action="store_true", help="replace the five fields from JSON stdin")
+            p.add_argument("--previous", help="the previously read checkpoint version")
+        if verb == "revalidate":
+            p.add_argument("--day", required=True)
+            selection = p.add_mutually_exclusive_group()
+            selection.add_argument("--task", help="reload only the named active task")
+            selection.add_argument("--snapshot", help="verify only; an old connection's handle cannot transfer")
         if verb == "hook":
             p.add_argument("--binding", required=True)
         if verb == "calibrate":
@@ -97,7 +109,7 @@ def register(commands):
         if verb == "health":
             p.add_argument("--reference-day", required=True)
             p.add_argument("--candidate-age-days", type=int, required=True)
-        if verb in ("send", "serve", "mcp", "worker", "connect", "triage", "health"):
+        if verb in ("send", "serve", "mcp", "worker", "connect", "triage", "health", "handoff", "revalidate"):
             p.add_argument("--profile", default="local")
         if verb in ("admin", "send"):
             p.add_argument("--from", dest="input", type=Path, help="explicit JSON request file instead of stdin")
@@ -132,7 +144,41 @@ def connection(c, program, interpreter):
         args += ["--profile", c.profile]
     require(all(unicodedata.category(ch) not in ("Cc", "Cf", "Cs", "Zl", "Zp")
                 for value in [str(py), *args] for ch in value), "unsupported path characters")
+    require(all("${" not in value for value in [str(py), *args]),
+            "host setup requires literal paths and arguments")
     return {"command": str(py), "args": args}
+
+
+def _one_shot_handoff(c, args):
+    req = {"action": "handoff", "task": args.task, "level": args.level}
+    if args.write:
+        content = request(None, MAX_REQUEST)
+        require(type(content) is dict, "handoff write requires a JSON object")
+        req.update(content=content, previous=args.previous)
+    else:
+        require(args.previous is None, "--previous requires --write")
+    return c.call(req)
+
+
+def _one_shot_revalidate(c, args):
+    # A fresh Client owns no snapshots from earlier processes. Never
+    # replace a failed verification with a successful unrelated reload.
+    if args.snapshot is not None:
+        result = c.call({"action": "refresh", "snapshot": args.snapshot, "day": args.day})
+        return {"status": result["status"]}
+    req = {"action": "start", "day": args.day}
+    if args.task is not None:
+        req.update(task=args.task, task_mode="exact")
+    loaded = c.call(req)
+    if loaded["status"] != "selected":
+        return {"status": loaded["status"]}
+    result = c.call({"action": "refresh", "snapshot": loaded["snapshot"], "day": args.day})
+    if result["status"] != "ready":
+        return {"status": result["status"]}
+    # The process will now close the Client. No reusable snapshot, pin or
+    # inherited authorization leaves this command. This is navigation only.
+    return {"status": "reloaded", **{k: loaded[k] for k in
+            ("tasks", "items", "guidance", "pending", "truncated")}}
 
 
 def run(args):
@@ -180,6 +226,8 @@ def run(args):
             c = Client(w, args.scope, args.profile)
             try:
                 entry = connection(c, getattr(__loader__, "archive", None), sys.executable)
+                if args.root is not None:
+                    require("${" not in str(args.root), "host setup requires literal paths")
                 if args.format == "hooks":
                     require(c.profile == "local", "hooks accept only the ordinary profile")
                     from .hook import template
@@ -196,6 +244,19 @@ def run(args):
         if args.verb == "worker":
             from .worker import run as run_worker
             return run_worker(c, args)
+        if args.verb in ("handoff", "revalidate"):
+            try:
+                # A fresh process cannot carry earlier session taint,
+                # including public/private mixtures below protected.
+                require(len(w.config["levels"]) == 1
+                        and not protected(w.config["levels"][0])
+                        and not protected(c.session.profile.limit),
+                        "mixed or sensitive requests need a stateful broker")
+                if args.verb == "handoff":
+                    return _one_shot_handoff(c, args)
+                return _one_shot_revalidate(c, args)
+            finally:
+                c.close()
         if args.verb in ("send", "health", "triage"):
             try:
                 require(not protected(c.session.profile.limit), "sensitive requests need a stateful broker")
