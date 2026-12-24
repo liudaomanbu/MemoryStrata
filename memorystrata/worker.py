@@ -6,7 +6,7 @@ from contextlib import nullcontext
 from http.client import HTTPConnection
 import re
 from secrets import SystemRandom
-from time import sleep
+from time import monotonic, sleep
 
 from .book import challenges, check_claim, covers_targets, date_ok, exact, name, option, qualified
 from .journal import parse, stable
@@ -858,12 +858,17 @@ def assessed(reply, raw, rid):
 class Worker:
     """Rescan the actual source, never treating a wake-up as the queue."""
 
-    def __init__(self, client, processor=structured, *, assessment_trace=None):
+    def __init__(self, client, processor=structured, *, assessment_trace=None, idle_interval=None):
+        require(idle_interval is None or type(idle_interval) is int and 1 <= idle_interval <= 3600,
+                "idle interval must be 1–3600 seconds")
         self.client = client
         self.processor = processor
         self.assessment_trace = assessment_trace
         self.last_retry = None
         self.retry_before_sample = False
+        self._idle_interval = idle_interval
+        self._sample_after = None
+        self._arrival_mark = None
         self._demand_remaining = READ_DIGEST_BUDGET
         p = client.session.profile
         require(client.w.config["levels"] == ["private"] and p.process
@@ -905,6 +910,27 @@ class Worker:
     @staticmethod
     def _fresh(book, allowed):
         return [rid for rid in allowed if rid in book.queue and book.queue[rid]["status"] == "received"]
+
+    def _audit_due(self, current, allowed):
+        """Observe the admitted original stream, not just its remaining queue."""
+        if self._idle_interval is None:
+            return not current
+        # Capture IDs are append-only in the verified book and persist after
+        # assessment. A receipt another worker consumed between observations
+        # still changes this mark. Hash ONLY the existing admitted IDs, not
+        # the whole partition version, bodies, or other scopes' activity.
+        mark = sha(stable(allowed))
+        changed = mark != self._arrival_mark
+        self._arrival_mark = mark
+        now = monotonic()
+        if current or changed or self._sample_after is None:
+            self._sample_after = now + self._idle_interval
+            return False
+        return now >= self._sample_after
+
+    def _defer_audit(self):
+        if self._idle_interval is not None:
+            self._sample_after = monotonic() + self._idle_interval
 
     @staticmethod
     def _demand_target(book, rid, focus):
@@ -1012,10 +1038,13 @@ class Worker:
     def _sample(self, rid):
         c = self.client
         b, allowed = self._snapshot()
+        if not self._audit_due(self._fresh(b, allowed), allowed):
+            return "sample_yielded"
         if rid not in allowed or rid in b.queue or rid in b.spotchecks:
             return "superseded"
         try:
-            proposal = self.processor(self._input(b, allowed, rid, sample=True))
+            item = self._input(b, allowed, rid, sample=True)
+            proposal = self.processor(parse(stable(item)))
             exact(proposal, "result")
             require(proposal["result"] in ("consistent", "uncertain", "check"), "bad audit result")
         except Exception:
@@ -1024,9 +1053,13 @@ class Worker:
         with locked(c.w.lockfile):
             require(c.gate._access(c.session, c.scope, "private") is None, "worker revoked")
             event_id = "sample-"+sha(stable([c.scope, data]))[:48]
-            fresh, _ = self._snapshot(held=True)
-            if rid in fresh.spotchecks:
+            fresh, ids = self._snapshot(held=True)
+            if not self._audit_due(self._fresh(fresh, ids), ids):
+                return "sample_yielded"
+            if rid not in ids or rid in fresh.queue or rid in fresh.spotchecks:
                 return "superseded"
+            if item != self._input(fresh, ids, rid, sample=True):
+                return "sample_deferred"
             reply = c.gate._commit(c.session, c.scope, "private", event_id, "spotcheck", data)
             if reply["status"] != data["outcome"]:
                 return "sample_deferred"
@@ -1047,12 +1080,20 @@ class Worker:
         # A permanently ambiguous old receipt must not monopolize all idle
         # attempts. Never delay fresh receipts; dispatch one class per step
         # so that the caller's remaining attempt budget is still a hard cap.
-        if checks and not current and (not failures or not self.retry_before_sample):
+        audit_due = self._audit_due(current, allowed)
+        if checks and audit_due and (not failures or not self.retry_before_sample):
             ready = [r for r in allowed if r not in book.queue and r not in book.spotchecks]
             if ready:
                 self.retry_before_sample = bool(failures)
                 chosen = SystemRandom().sample(ready, min(checks, len(ready)))
-                return dict(Counter(self._sample(rid) for rid in chosen))
+                counts = Counter()
+                for rid in chosen:
+                    result = self._sample(rid)
+                    counts[result] += 1
+                    if result == "sample_yielded":
+                        break
+                self._defer_audit()
+                return dict(counts)
         if focus is not None:
             # Scope, profile and freshness were checked before this stable sort.
             # Never infer priority from the source text or reorder human review.
@@ -1077,7 +1118,7 @@ def run(client, args):
             "undated review requires an approved local model")
     processor = (LocalModel(client, args.local_port, args.timeout, review_undated=args.review_undated)
                  if args.local_port is not None else structured)
-    worker = Worker(client, processor)
+    worker = Worker(client, processor, idle_interval=None if args.once else args.interval)
     remaining = args.budget
     require(remaining is None or 1 <= remaining <= 100000, "invalid attempt budget")
     require(args.once or processor is structured or remaining is not None,
