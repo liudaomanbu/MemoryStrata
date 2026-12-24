@@ -19,6 +19,7 @@ attention
 loops
 health
 persona
+guidance_sync
 """.split()
 DOCS = """
 access authority calibration intake journal manual-markdown persona project-api
