@@ -47,13 +47,13 @@
 ### 第 1 步：动态署名与“极速早退”（控额度核心，必做第一步）
 1. 确认本轮真实会话短 ID 与实际运行模型名称。
 2. **快速比对锚点**：读取当前治理总控 Issue（当前为 `#196`）中最新一条包含 `<!-- patrol-anchor: ... -->` 标记的巡检留言（作为上次已处理状态；**仅巡检协调员可写入或更新该锚点**），并一次性拉取以下轻量快照：
-   - 当前 `main` 最新 SHA 及其最新 `push` CI 聚合终态（`main_ci`）；
+   - 当前 `main` 最新 SHA 及其全部适用 `push` 工作流的运行明细（`main_ci`，逐项含 `run_id`、`run_attempt` 与状态/结论）；
    - 所有 Open PR（编号、head SHA、是否 Draft、`updatedAt`、CI 状态）；
    - 所有 Open `status:ready` Issue；
    - 待拍板清单涉及的 Issue / PR 以及总控 Issue（`#196`）的最新评论状态（避免漏检仓库所有者的最新拍板回复）。
 3. **极速早退条件**：若对比锚点后，以下各项**同时满足**：
    - 活跃 PR 的提交与 CI 状态无实质变化；
-   - 主干 `main` 基线及其 `push` CI 终态无实质变化，**且上次锚点已包含 `audit=<sha>` 并与当前 `main` 最新 SHA 一致**（若历史锚点尚无 `audit=` 字段，或 `audit` 落后于当前 `main` SHA，则不得早退，须进入第 5 步完成首次全仓基线审计或主干增量对齐审计）；
+   - 主干 `main` 基线及其全部适用 `push` 工作流终态无实质变化（**若 `main_ci` 无法查证、任一适用工作流尚未达终态、旧锚点缺失 `main_ci=` / `audit=` 字段或仅含粗粒度单汇总词、或仍存在未耗尽自动补跑额度 / 待处置的外因取消，均严禁当作“已处理”早退**），**且上次锚点已包含 `audit=<sha>` 并与当前 `main` 最新 SHA 一致**（若历史锚点尚无 `audit=` 字段，或 `audit` 落后于当前 `main` SHA，则不得早退，须进入第 5 步完成首次全仓基线审计或主干增量对齐审计）；
    - `status:ready` 任务池与冻结/暂缓条目的提交状态无变化；
    - 待拍板条目与总控 Issue 无新的仓库所有者拍板回复（包括无显式重审指令）；
    - 且无新满足合入条件或新解锁的已批准路线图补池项；
@@ -73,14 +73,26 @@
 - **已授权自主协调范围**：
   - 对不修改核心逻辑、不越架构红线、不放宽安全边界的极小共享清单协调（例如允许并行新模块各自在 `tools/build_zipapp.py` 的 `MODULES` 白名单中仅追加自己的单个模块名）以及已完成任务的执行位释放，可直接裁定回复并在对应 Issue 与总控 Issue（`#196`）留档；
   - **受控分批同步主干（`Update branch`）**：当已批准主线 PR（`status:ready` / `status:retained`）仅因基线过期或此前外部 runner 取消而未满绿、且确认无合并冲突（`mergeable=true`）时，巡检协调员可直接调用 GitHub `update-branch` 接口为其同步最新 `main` 以触发新 CI；**单轮最多同步 2 个 PR**（避免超出 GitHub 托管 5 个 macOS 并发槽位），严禁强推或改写提交历史。
-  - **受控自动补跑托管池零步骤未领取取消（`runner_id=0` 且 `steps=0`）**：当 `main` push 或活跃已批准主线 PR 的工作流仅因 GitHub 托管 runner 池容量未分配机器而取消（核实失败作业 `runner_id=0`、`steps=0`，确非任何测试步骤执行失败或超时）且当前仓库 Actions 运行/排队槽位空闲时，巡检协调员可直接调用 `gh run rerun <run_id> --failed` 自动触发补跑（同一运行最多自动补跑 2 次；补跑未通过前绝不将取消视作 CI 通过）。此外，若前序合入 `main` 的 PR 自身 `pull_request` 正式 CI 已全绿通过，仅合并后 `main` 的 `push` CI 遭遇上述 `runner_id=0` 零步骤外因取消，巡检在触发补跑（或队列空闲）的同时，**不阻塞**队首下一顺位任务推送其自身完整 `pull_request` Draft PR（该新 PR 合入前自身正式 CI 仍须 100% 满绿，一项不豁免）。
+  - **受控自动补跑托管池未分配取消（严格五重核验，跨巡检限额）**：仅当同时核实以下 5 项条件时，巡检协调员方可调用 `gh run rerun <run_id> --failed` 自动触发补跑（**严禁自动升级为重跑整组工作流**；若 `--failed` 不接受该取消状态、可能联动重跑无关重型依赖作业或目标不明，立即停止并转报仓库所有者）：
+    1. 目标运行对应**当前最新 `main` 的 `push` SHA** 或**活跃已批准主线 PR（`status:ready` / `status:retained`）的当前最新 `head` SHA**（未被后续新提交替代）；
+    2. 该运行内**每一个非 `success`（且非按设计 `skipped`）作业**均满足 `conclusion="cancelled"`、`runner_id=0`（`runner_name=""`）、`steps=0`，**且** GitHub 官方作业注解（Annotation）明确证实为托管 runner 多次尝试未领取（如 `"The job was not acquired by Runner of type hosted even after multiple attempts"`），排除人为取消、并发取代取消、执行超时、真实测试失败及元数据缺失；
+    3. 当前全仓 Actions 运行与排队槽位完全空闲（`in_progress=0`、`queued=0`、`waiting=0`）；
+    4. **跨巡检轮次查重限额**：按该 `run_id` 的 `run_attempt` 跨轮次累计，同一 `run_id` **最多自动补跑 2 次**（即 `run_attempt >= 3` 时自动补跑额度已耗尽，严禁再次触发补跑，须转报仓库所有者；新生成的 `job_id` 在完整执行至 `completed/success` 前绝不视作实跑证据）；
+    5. 补跑未达 `completed/success` 前，绝不将取消状态视作 CI 通过。
+  - **前序 PR 已满绿合入后的队首下一份 Draft PR 错峰放推（仅放行入队复核，绝不豁免合入门禁）**：仅当同时满足以下 4 项硬前提时，`main` 的 `push` CI 遭遇上述托管池未领取取消才不冻结队首下一顺位任务推送独立 `pull_request` **Draft PR**：
+    1. **整树相等证明**：核实当前 `main` 合入提交的根 Git `tree` SHA 与前序合入 PR 已 100% 正式 CI 满绿的合并预览整树 SHA 完全一致（对不同树、新基线或直接推送到 `main` 的提交，严禁借用前序绿灯）；
+    2. **全适用工作流枚举无缺口**：已枚举该 `main` `push` 的**全部适用工作流**，除已按上款五重核验确证的托管池未领取取消作业外，其余所有适用工作流与作业均已达终态 `completed/success`（按路径过滤未触发或按设计 `skipped` 的单列注明），无未完成、无缺报、无真实失败；
+    3. **防抢位与唯一派发**：严禁在主干补跑仍在途时同步放推新 PR（不同 PR `ref` 与 `main` 不会通过 `concurrency` 互取消，但共享托管 macOS 5 并发槽位）；须确认当前无在途重跑且全仓槽位 `0/0/0`，记录唯一放推通知防多轮巡检重复派发，保持单批错峰；
+    4. **严格限定放行边界**：仅放行下一顺位推送 **Draft PR** 进入独立复核与正式 CI 队列，**绝不允许**越过主干未结风险直接将该新 PR 转正合入，且该新 PR 合入前自身全部适用正式 CI 仍须 100% 满绿（一项不豁免）。
 - **CI 核查**：精准区分真实测试回归与外部 runner 容量取消；不得将外部取消视作通过。
 
 ### 第 4 步：分级自动转正与合并门禁（严格执行）
 当某个 Open PR **同时满足以下全部 5 条硬条件**时，若为 Draft 且正文/评论已明确标注完成验收待复核，先转为正式 PR（`ready for review`），再发表简明审查通过留言（顶行用真实署名，含精确 commit SHA、diff 与蓝图一致性核对结论、CI 结果），最后合入 `main` 并删除源分支：
 
 - **(a) 属于已批准主线**：关联 `status:ready` 新主线或带 `status:retained` 标签；严禁转正或合并 `status:frozen` / `status:deferred` / 未完工 WIP 草稿；
-- **(b) 全部正式 CI 检查均已通过**：0 失败、0 取消、0 待跑（纯文档变更 PR 在 `Local ledger CI` 的 `preflight` 校验 `SUCCESS` 且 `smoke` 按设计 `SKIPPED` 时视为满足本条）；若因外部 runner 容量取消经自动补跑后仍未满绿，不得自行豁免，转报仓库所有者；
+- **(b) 全部适用正式 CI 检查均已通过**：0 失败、0 取消、0 待跑；
+  - **纯普通 Markdown 文档免跑 `Local ledger CI` 重型矩阵的严格边界**：仅当全部变更经禁用重命名检测的原始路径与文件模式核验均为常规 `100644` 普通 Markdown 文档（根目录 `README.md` 或除 `docs/collaboration.md` 外的 `docs/**/*.md`；**不含** `AGENTS.md`、`CONTRIBUTING.md`、`docs/collaboration.md` 等治理/指令文件，不含跨目录移动、非 `.md` 文件、可执行文件或符号链接），且 `Local ledger CI` 的 `preflight`（含源码 `doctor`、成品包构建及 `tests.test_bundle` / `tests.test_architecture_inventory` 交付契约测试）`SUCCESS`、`smoke` 按设计 `SKIPPED` 时，视为 `Local ledger CI` 满足本条；**该免矩阵规则仅适用于 `Local ledger CI` 的 `smoke` 作业**——凡命中其他独立工作流触发路径（如 `docs/harness-ci.md`、`docs/harness-adapters.md` 触发 `multi-harness-contract.yml`），所触发的全部正式工作流仍须 100% `SUCCESS`，严禁一并豁免；
+  - **矩阵覆盖诚实分层**：现行 `Local ledger CI` 为 Ubuntu `preflight` + 5 路 `smoke`（`ubuntu-latest` 3.11/3.14、`windows-latest` 3.11/3.14、`macos-15-intel` 3.11），**未覆盖** `macos-15-intel / Python 3.14` 与 `macos-arm64`；汇报时须如实区分，不得宣称等价覆盖，亦严禁任何 Agent 擅自修改仓库分支保护或 Ruleset 设置。若因外部 runner 容量取消经受控自动补跑后仍未满绿，不得自行豁免，转报仓库所有者；
 - **(c) 已通读完整 PR diff 并确认质量与蓝图对齐**：严守对应 Issue 独占文件范围（含已批准的极小共享白名单）、符合 [AGENTS.md](../AGENTS.md) 护栏与蓝图核心语义（**无设计目标偏离、无明显代码缺陷或悬浮未集成实现、无空心化伪验收**）、无隐私/凭据/本机路径泄露、证据分层诚实；
 - **(d) 无未解决的阻塞评论、未决冲突或不同模型协调分歧**；
 - **(e) 不触及高危红线**：未修改以下任一受保护目标：
@@ -122,9 +134,9 @@
 ### 第 7 步：写入云端锚点与三段精简汇报
 - 仅当本轮有实质处理、状态变化、执行了第 5 步主干审计或首次建立锚点时，在总控 Issue（`#196`）发表一条简洁的增量同步留言，并在末尾附上一行隐藏锚点供下轮极速早退比对：
   ```html
-  <!-- patrol-anchor: main=<latest_main_sha> main_ci=<state> audit=<audited_main_sha> prs=<pr:sha:state,...> ready=<issue,...> decisions=<issue:comment_id,...> -->
+  <!-- patrol-anchor: main=<latest_main_sha> main_ci=<run_id:a<attempt>:state[+...]> audit=<audited_main_sha> prs=<pr:sha:state,...> ready=<issue,...> decisions=<issue:comment_id,...> -->
   ```
-  （向下兼容不含 `main_ci=`、`audit=` 或 `decisions=` 的既有历史锚点；仅巡检协调员可写入。）
+  （`main_ci` 须逐项覆盖当前 `main` SHA 全部适用 `push` 工作流的 `run_id`、`a<run_attempt>` 与状态/结论，禁止仅写单个粗粒度汇总词掩盖不同 `attempt`、剩余重试额度或工作流差异；向下兼容读取既有历史锚点，但遇到旧锚点缺字段或非终态时不得早退；仅巡检协调员可写入。）
 - **必须上报仓库所有者拍板的 6 类事项**：
   1. 触及安全/权限/隔离/存储格式/`AGENTS.md`/`docs/collaboration.md` 红线且已就绪待合的 PR（满足第 4 步 (e)「明确 Bug 修复 / 防御性契约补齐豁免」的除外）；
   2. **主干或路线图与蓝图/设计目标存在方向偏离，或第 5 步审计发现存量明显代码缺陷、主链路集成断层、核心架构/入口文档（如 `docs/architecture.md`、`README.md`）账实不符，需拍板纠偏方案或批准建单修复的事项**；
