@@ -23,8 +23,9 @@ def parser():
     p = argparse.ArgumentParser(prog="memorystrata", description=__doc__)
     p.add_argument("--version", action="version", version=__version__)
     cmds = p.add_subparsers(dest="command", required=True)
-    from . import project_cli
+    from . import persona, project_cli
     project_cli.register(cmds)
+    persona.register_cli(cmds)
     cmds.add_parser("doctor", help="show runtime prerequisites and SQLite version")
     d = cmds.add_parser("demo", help="run the synthetic acceptance scenario")
     d.add_argument("--out", type=Path, help="keep databases in a new directory")
@@ -112,6 +113,9 @@ def _run(args):
     if cmd == "project":
         from . import project_cli
         return project_cli.run(args)
+    if cmd == "persona":
+        from . import persona
+        return persona.run_cli(args)
     if cmd == "doctor":
         try:
             import sqlite3

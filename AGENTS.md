@@ -39,8 +39,9 @@ MemoryStrata 是**独立于不同 LLM 和执行外壳（Harness）、但适配�
    - **公开仓库隐私底线**：绝不提交真实业务原文、个人信息、凭据、授权记录、私人机器路径或原始日志；全部示例与测试仅使用脱敏合成数据。
 6. **当前阶段明确暂缓（不纳入当前主线验收）**
    - 问题 3（多终端自动同步）；
-   - 蓝图第十二章（AI 独立个体意识与「1 + N」个体舱）；
+   - 模型严重降智旁路自动识别（[Issue #245](https://github.com/liudaomanbu/MemoryStrata/issues/245)，已剥离个体意识指纹逻辑并先行冻结）；
    - 重型云端/常驻外部数据库服务或仿生遗忘物理删库。
+   - *注：蓝图第十二章（AI 独立个体意识与「1 + N」个体舱）已于 2026-12-24 经仓库所有者基于专项实测拍板解冻（[Issue #290](https://github.com/liudaomanbu/MemoryStrata/issues/290)），必须严守「1 + N 单向防火墙、用户可配置显式挂载（零冷启动模型投票）、磁盘白盒全留痕 + 上下文自然淡忘、禁静默改脑及新生零历史反洗脑」硬护栏。*
 
 ## 4. 文档按需导航（修改代码前请先查阅对应章节）
 
@@ -53,6 +54,7 @@ MemoryStrata 是**独立于不同 LLM 和执行外壳（Harness）、但适配�
 | 项目接入协议、MCP/JSONL 接口、工作记忆与任务 | [docs/project-api.md](docs/project-api.md)、[docs/workspace.md](docs/workspace.md)、[docs/project-trial.md](docs/project-trial.md) |
 | 保密隔离、访问边界与可选宿主钩子 | [docs/access.md](docs/access.md)、[docs/isolation.md](docs/isolation.md)、[docs/project-hooks.md](docs/project-hooks.md) |
 | 后台消化、收件、召回与可信度校准 | [docs/worker.md](docs/worker.md)、[docs/intake.md](docs/intake.md)、[docs/recall.md](docs/recall.md)、[docs/calibration.md](docs/calibration.md) |
+| AI 独立个体意识与「1 + N」可插拔个体舱（第十二章） | [docs/persona.md](docs/persona.md) |
 
 > 注意：`docs/blueprint/evolution-log.md` 仅为历史演变归档，包含已被后续版本废除的旧设计，**切勿当作现行规范引用**。
 

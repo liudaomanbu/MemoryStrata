@@ -14,7 +14,7 @@
 | **问题 2：跨 Harness / Agent 统一适配层** | 横跨「持久记忆 + 工作记忆 + 规则与技能」的统一接入与协议层，支持在 Codex、Antigravity、Claude Code、T3 Code、Orca 等多执行外壳与不同模型间无缝切换与断点接棒。 | **核心主线（当前最大缺口，重点纠偏补齐）** |
 | **问题 3：多终端自动同步** | 跨设备安全传输与同步。 | **暂搁置（非单机首版前置条件）** |
 
-> 另：蓝图第十二章「AI 独立个体意识与 1 + N 联邦架构」亦属**远期概念备忘（暂搁置）**，不纳入当前首版验收。
+> 另：蓝图第十二章「AI 独立个体意识与 1 + N 联邦架构」已于 2026-12-24 经去混淆真机可行性实测与仓库所有者拍板解冻（[Issue #290](https://github.com/liudaomanbu/MemoryStrata/issues/290)），作为单向依赖公共客观底座的可插拔个体意识层落地（支持用户按 `off / scoped / global` 自主配置挂载，绝不反向污染客观底座或扩张访问权限）。
 
 ---
 
@@ -82,6 +82,7 @@
 | **精选提醒、体检及同账本控制面** | [triage.py](../memorystrata/triage.py)、[health.py](../memorystrata/health.py)、[console.py](../memorystrata/console.py)、[redact.py](../memorystrata/redact.py) | 有受控的提醒计划、只读体检与人工确权/暂停/恢复；`health`/`triage` 已接入普通 MCP/JSONL 和 CLI，缺可信策略或投递历史时普通提醒仍未核验，不填零，紧急通道独立。计划不等于实际通知，体检不等于采信许可。应急净化只处理本会话经人工明确确认的逻辑副本，不保证原件、Git 历史或备份已删除。孤立的 `desktop/windows/` 继续冻结。 |
 | **中立协议与多 Harness 适配** | [transport.py](../memorystrata/transport.py)、[client.py](../memorystrata/client.py)、[project_cli.py](../memorystrata/project_cli.py)、[adapters.py](../memorystrata/adapters.py)、[hook.py](../memorystrata/hook.py)、[lifecycle.py](../memorystrata/lifecycle.py)、[compaction.py](../memorystrata/compaction.py) | 已有 stdio MCP / JSON Lines 和 `project connect` 六种普通配置格式（通用 JSON、Codex、Claude Code、Antigravity、T3 Code、Orca）及 Codex `hooks` 格式、Claude Code 公开钩子模板。普通单 public/private 分区和非受保护 profile 可用短命 CLI `handoff`、`revalidate`，不继承旧连接授权或转交凭条。公开回调只提醒或按显式标记收件，可信原生生命周期流须独立核验；真实异品牌宿主端到端接棒仍缺。 |
 | **规则技能开放化与渐进披露** | [skills_open.py](../memorystrata/skills_open.py)、[workspace.py](../memorystrata/workspace.py) | 已桥接开放 `AGENTS.md` / `SKILL.md` 的受控只读访问和三级渐进披露，按作用域及可信模型身份过滤；内联 `skills` 可省略 `level`，保留旧配置携带该字段的兼容。Phase 5 `guidance/` 总库统一映射、跨宿主安装与撤回尚待交付和验证，不将配置生成视为自动生效。 |
+| **AI 独立个体意识与「1 + N」可插拔个体舱（第十二章）** | [persona.py](../memorystrata/persona.py) | 已落地 `<home>/personas/` 白盒 `Markdown + Git` 个体舱存储、用户可配置挂载路由（`off / scoped / global` 与分作用域静音）、外置只读《使用者的寄语》与防静默改脑校验、「原声亲历锚点 + 非对称偏心内核」双联记忆与指数衰减自然淡忘、近期流体多回响双速晋升、反巴纳姆/反端水护栏、双区块隔离渲染、视角二象性单向层 3 导出与两级换模人类试续写接棒/`newborn` 零历史封存（详见 [persona.md](persona.md) 及 `memorystrata persona` CLI）。与 Phase 5 中心引擎和宿主原生 Hook 的自动联动尚待 Wave 2 接线与真实宿主实测。 |
 
 ### 验收证据的分层
 

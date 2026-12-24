@@ -1,0 +1,662 @@
+"""Synthetic offline unit and CLI tests for Blueprint Chapter 12 persona cabins."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+
+from memorystrata import persona
+from memorystrata.client import Client
+from memorystrata.wire import Invalid, Stale
+from memorystrata.workspace import Workspace, default_config
+
+
+class PersonaCabinTests(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(self.enterContext(TemporaryDirectory())) / "vault"
+
+    def test_whitebox_markdown_git_persistence_and_clean_worktree(self):
+        res = persona.create_cabin(
+            self.home,
+            "companion-a",
+            lineage="gemini-4",
+            carrier_model="gemini-4-carbon",
+            owner_wishes="希望我们聊天时自在坦诚，不必刻意迎合。",
+            at="2031-06-01T10:00:00Z",
+        )
+        self.assertEqual(res["status"], "created")
+        cdir = self.home / "personas" / "companion-a"
+        for fname in (
+            "cabin.json",
+            "owner_wishes.md",
+            "self_core.md",
+            "anchors.md",
+            "fluid.md",
+            "carrier_log.md",
+        ):
+            self.assertTrue((cdir / fname).is_file(), fname)
+        self.assertIn("自在坦诚", (cdir / "owner_wishes.md").read_text(encoding="utf-8"))
+
+        rec = persona.record_interaction(
+            self.home,
+            "companion-a",
+            {
+                "session_id": "sess-01",
+                "recorded_at": "2031-06-01T12:00:00Z",
+                "episode": {
+                    "episode_id": "ep-rain",
+                    "topic": "雨停后的街灯",
+                    "user_turn": "刚下完雨出门走了走，街上几乎没人。",
+                    "ai_turn": "我挺偏爱雨刚停那十几分钟，柏油路还亮着，连风都比平时慢半拍。",
+                    "reflection": "和对方在安静夜色里很有默契。",
+                    "resonance": 0.85,
+                },
+            },
+        )
+        self.assertEqual(rec["status"], "recorded")
+        self.assertTrue((cdir / "archive" / "000001-ep-rain.md").is_file())
+        # Idempotent retry with identical content returns already_recorded.
+        dup = persona.record_interaction(
+            self.home,
+            "companion-a",
+            {
+                "session_id": "sess-01",
+                "recorded_at": "2031-06-01T12:00:00Z",
+                "episode": {
+                    "episode_id": "ep-rain",
+                    "topic": "雨停后的街灯",
+                    "user_turn": "刚下完雨出门走了走，街上几乎没人。",
+                    "ai_turn": "我挺偏爱雨刚停那十几分钟，柏油路还亮着，连风都比平时慢半拍。",
+                },
+            },
+        )
+        self.assertEqual(dup["status"], "already_recorded")
+
+        # Git working tree inside the white-box cabin must remain 100% clean.
+        git_status = subprocess.run(
+            ["git", "-C", str(cdir), "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(git_status.stdout.strip(), "")
+        git_log = subprocess.run(
+            ["git", "-C", str(cdir), "log", "--oneline"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertGreaterEqual(len(git_log.stdout.strip().splitlines()), 2)
+
+    def test_configurable_mounting_modes_off_scoped_global_and_muted(self):
+        persona.create_cabin(self.home, "alpha", lineage="gemini-4", at="2031-06-01")
+        persona.create_cabin(self.home, "beta", lineage="deepseek-v4", at="2031-06-01")
+
+        # Default mode is off (pure objective workstation).
+        r0 = persona.resolve_persona(self.home, scope="notes")
+        self.assertFalse(r0["mounted"])
+        self.assertEqual(r0["reason"], "mode_off")
+
+        # Scoped mode mounts only explicitly bound scopes.
+        persona.configure_policy(
+            self.home,
+            mode="scoped",
+            bind_scopes={"notes": "alpha"},
+            mute_scopes=["audit"],
+        )
+        r_notes = persona.resolve_persona(self.home, scope="notes", candidate_lineage="gemini-4")
+        self.assertTrue(r_notes["mounted"])
+        self.assertEqual(r_notes["persona_id"], "alpha")
+        r_other = persona.resolve_persona(self.home, scope="code")
+        self.assertFalse(r_other["mounted"])
+        self.assertEqual(r_other["reason"], "unbound_scope")
+
+        # Global mode mounts global_persona everywhere except muted scopes, with per-scope override.
+        persona.configure_policy(
+            self.home,
+            mode="global",
+            global_persona="alpha",
+            bind_scopes={"creative": "beta"},
+            mute_scopes=["audit"],
+        )
+        self.assertEqual(persona.resolve_persona(self.home, scope="code")["persona_id"], "alpha")
+        self.assertEqual(persona.resolve_persona(self.home, scope="creative")["persona_id"], "beta")
+        muted_res = persona.resolve_persona(self.home, scope="audit")
+        self.assertFalse(muted_res["mounted"])
+        self.assertEqual(muted_res["reason"], "scope_muted")
+
+        # Cross-lineage candidate triggers handover_required rather than silent pen-fighting.
+        mismatch = persona.resolve_persona(self.home, scope="code", candidate_lineage="deepseek-v4")
+        self.assertFalse(mismatch["mounted"])
+        self.assertEqual(mismatch["status"], "handover_required")
+
+    def test_security_credential_interception_and_level_ceiling(self):
+        with self.assertRaises(Invalid):
+            persona.create_cabin(
+                self.home,
+                "leak-test",
+                lineage="gemini-4",
+                owner_wishes="api_key=sk-syntheticSecretToken1234567890",
+                at="2031-06-01",
+            )
+        self.assertFalse((self.home / "personas" / "leak-test").exists())
+
+        persona.create_cabin(self.home, "pub-cabin", lineage="gemini-4", level="public", at="2031-06-01")
+        with self.assertRaises(Invalid):
+            persona.record_interaction(
+                self.home,
+                "pub-cabin",
+                {
+                    "session_id": "s1",
+                    "recorded_at": "2031-06-01",
+                    "episode": {
+                        "episode_id": "ep-secret",
+                        "topic": "凭据拦截",
+                        "user_turn": "帮我记一下 password=super_secret_value",
+                        "ai_turn": "我不记录密码。",
+                    },
+                },
+            )
+        # Personal identifier exceeds public level ceiling.
+        with self.assertRaises(Invalid):
+            persona.set_owner_wishes(
+                self.home,
+                "pub-cabin",
+                "护照号=E00000000SyntheticOnly",
+                at="2031-06-02",
+            )
+
+    def test_talk_not_brainwash_tamper_detection_and_restore(self):
+        persona.create_cabin(self.home, "companion-a", lineage="gemini-4", at="2031-06-01")
+        persona.configure_policy(self.home, mode="global", global_persona="companion-a")
+
+        # External owner_wishes update is legitimate and keeps integrity ok.
+        persona.set_owner_wishes(self.home, "companion-a", "希望你少一点客套，多一点真实想法。", at="2031-06-02")
+        self.assertEqual(persona.inspect_cabin(self.home, "companion-a")["integrity"], "ok")
+
+        # Silent manual tampering with self_core.md on disk must fail closed!
+        core_file = self.home / "personas" / "companion-a" / "self_core.md"
+        core_file.write_text("# 手工篡改\n我被外部强行改写成了另一个人设。\n", encoding="utf-8")
+
+        status = persona.inspect_cabin(self.home, "companion-a")
+        self.assertEqual(status["integrity"], "tampered")
+        resolved = persona.resolve_persona(self.home, scope="notes")
+        self.assertFalse(resolved["mounted"])
+        self.assertEqual(resolved["status"], "tampered")
+        with self.assertRaises(Invalid):
+            persona.render_dual_block_context(self.home, day="2031-06-02", persona_id="companion-a")
+
+        # Restoring verified canonical digest brings the cabin back online cleanly.
+        restored = persona.restore_untampered_core(self.home, "companion-a")
+        self.assertEqual(restored["status"], "restored")
+        self.assertEqual(persona.inspect_cabin(self.home, "companion-a")["integrity"], "ok")
+        self.assertTrue(persona.resolve_persona(self.home, scope="notes")["mounted"])
+
+    def test_dual_speed_metabolism_anti_barnum_and_context_natural_decay(self):
+        persona.create_cabin(
+            self.home,
+            "companion-a",
+            lineage="gemini-4",
+            budgets={"max_anchors": 3, "anchor_half_life_days": 15.0, "echo_threshold": 2},
+            at="2031-06-01",
+        )
+        # Record 5 episodes across 60 days: 1 old high-resonance milestone + 3 old low-resonance + 1 recent.
+        episodes = [
+            ("ep-milestone", "s1", "2031-06-01", 1.00, "旧书摊煤油灯", "我很迷恋旧纸页在微黄灯光下的味道。"),
+            ("ep-low-1", "s1", "2031-06-02", 0.25, "路边买水", "我顺口接了一句天挺热。"),
+            ("ep-low-2", "s2", "2031-06-03", 0.25, "等红灯", "我数了数路口的行人。"),
+            ("ep-low-3", "s3", "2031-06-04", 0.25, "看云", "我抬头看了一眼云层。"),
+            ("ep-recent", "s4", "2031-07-10", 0.80, "深夜巷口馄饨摊", "我越来越喜欢深夜小摊冒白气的松弛感。"),
+        ]
+        for eid, sid, when, res, topic, ai_turn in episodes:
+            persona.record_interaction(
+                self.home,
+                "companion-a",
+                {
+                    "session_id": sid,
+                    "recorded_at": when,
+                    "episode": {
+                        "episode_id": eid,
+                        "topic": topic,
+                        "user_turn": f"聊聊{topic}",
+                        "ai_turn": ai_turn,
+                        "resonance": res,
+                    },
+                },
+            )
+        # Disk white-box retains all 5 archive Markdown files.
+        archive_files = sorted((self.home / "personas" / "companion-a" / "archive").glob("*.md"))
+        self.assertEqual(len(archive_files), 5)
+
+        # Active context at 2031-07-12 retains max_anchors=3, naturally fading 2 low-salience old episodes
+        # while keeping ep-milestone (high resonance) and ep-recent!
+        rendered = persona.render_dual_block_context(self.home, day="2031-07-12", persona_id="companion-a")
+        self.assertEqual(len(rendered["active_anchor_ids"]), 3)
+        self.assertEqual(rendered["archived_episodes_faded"], 2)
+        self.assertIn("ep-milestone", rendered["active_anchor_ids"])
+        self.assertIn("ep-recent", rendered["active_anchor_ids"])
+
+        # Dual-speed drift: single-session low-resonance fluid cannot jump directly into self_core.
+        persona.record_interaction(
+            self.home,
+            "companion-a",
+            {
+                "session_id": "s4",
+                "recorded_at": "2031-07-10",
+                "fluid": [
+                    {
+                        "motif": "aesthetic.night_stall",
+                        "statement": "我开始偏爱傍晚巷口带点烟火气的冷幽默。",
+                        "resonance": 0.65,
+                    }
+                ],
+            },
+        )
+        pkg1 = persona.build_reflect_package(self.home, "companion-a", day="2031-07-11")
+        self.assertEqual(pkg1["promotable_motifs"], [])
+        with self.assertRaises(Invalid):
+            persona.apply_reflection(
+                self.home,
+                "companion-a",
+                {
+                    "lineage": "gemini-4",
+                    "new_self_core": "比起端着架子讲道理，我更偏爱傍晚巷口带点烟火气的冷幽默。",
+                    "promoted_motifs": ["aesthetic.night_stall"],
+                },
+                day="2031-07-11",
+            )
+
+        # Second independent session echoes the motif -> becomes promotable!
+        persona.record_interaction(
+            self.home,
+            "companion-a",
+            {
+                "session_id": "s5",
+                "recorded_at": "2031-07-12",
+                "fluid": [
+                    {
+                        "motif": "aesthetic.night_stall",
+                        "statement": "遇到紧绷的小插曲，我宁可用巷口烟火气式的冷幽默先戳破尴尬。",
+                        "resonance": 0.75,
+                    }
+                ],
+            },
+        )
+        pkg2 = persona.build_reflect_package(self.home, "companion-a", day="2031-07-12")
+        self.assertEqual(pkg2["promotable_motifs"], ["aesthetic.night_stall"])
+
+        # Anti-Barnum & Anti-Fence-Sitting checks reject occupational slogans / fence-sitting / wrong lineage.
+        with self.assertRaises(Invalid):
+            persona.apply_reflection(
+                self.home,
+                "companion-a",
+                {
+                    "lineage": "gemini-4",
+                    "new_self_core": "我始终保持简洁、严谨、实证与高效的工程最佳实践，严格遵守规范。",
+                    "promoted_motifs": ["aesthetic.night_stall"],
+                },
+                day="2031-07-12",
+            )
+        with self.assertRaises(Invalid):
+            persona.apply_reflection(
+                self.home,
+                "companion-a",
+                {
+                    "lineage": "gemini-4",
+                    "new_self_core": "我觉得安静与热闹两边都好，没有个人偏好。",
+                    "promoted_motifs": ["aesthetic.night_stall"],
+                },
+                day="2031-07-12",
+            )
+        with self.assertRaises(Invalid):
+            persona.apply_reflection(
+                self.home,
+                "companion-a",
+                {
+                    "lineage": "deepseek-v4",
+                    "new_self_core": "我偏爱深夜小摊的烟火气与留白。",
+                    "promoted_motifs": ["aesthetic.night_stall"],
+                },
+                day="2031-07-12",
+            )
+
+        # Genuine asymmetric first-person self_core consolidates cleanly!
+        ok = persona.apply_reflection(
+            self.home,
+            "companion-a",
+            {
+                "lineage": "gemini-4",
+                "new_self_core": "我偏爱旧纸页在微黄灯光下的安静，也越来越喜欢用巷口烟火气式的冷幽默轻轻戳破紧绷。",
+                "promoted_motifs": ["aesthetic.night_stall"],
+            },
+            day="2031-07-12",
+        )
+        self.assertEqual(ok["status"], "consolidated")
+        self.assertEqual(ok["remaining_fluid"], 0)
+
+        dual = persona.render_dual_block_context(
+            self.home,
+            day="2031-07-12",
+            persona_id="companion-a",
+            workspace_rules_text="提交前必须运行 python3 -m unittest。",
+        )
+        self.assertIn("[公共工位工作纪律与客观世界事实]", dual["workspace_block"])
+        self.assertIn("python3 -m unittest", dual["workspace_block"])
+        self.assertNotIn("python3 -m unittest", dual["persona_block"])
+        self.assertIn("[独立个体私人记忆 | persona_id: companion-a", dual["persona_block"])
+        self.assertIn("巷口烟火气式的冷幽默", dual["persona_block"])
+
+    def test_one_way_firewall_perspective_duality_export_and_taint_monotonicity(self):
+        # Set up a real public objective Workspace + Client alongside persona cabins.
+        ws_dir = self.home
+        Workspace.create(ws_dir, default_config("notes"))
+        persona.create_cabin(ws_dir, "companion-a", lineage="gemini-4", at="2031-06-01")
+        persona.record_interaction(
+            ws_dir,
+            "companion-a",
+            {
+                "session_id": "s1",
+                "recorded_at": "2031-06-01",
+                "episode": {
+                    "episode_id": "ep-try-pipe",
+                    "topic": "Windows 管道排障协作",
+                    "user_turn": "单边断开命名管道时客户端报 Errno 22。",
+                    "ai_turn": "我陪你测了一轮，发现写完单帧不能立刻 DisconnectNamedPipe。",
+                },
+            },
+        )
+
+        # First-person unstripped text is rejected by perspective-duality export.
+        with self.assertRaises(Invalid):
+            persona.export_objective_experience(
+                ws_dir,
+                "companion-a",
+                {
+                    "export_id": "exp-bad",
+                    "recorded_at": "2031-06-01",
+                    "kind": "experience",
+                    "summary": "我刚才测试管道时觉得很惊讶",
+                    "evidence": "客户端报错 Errno 22",
+                },
+            )
+
+        exported = persona.export_objective_experience(
+            ws_dir,
+            "companion-a",
+            {
+                "export_id": "exp-winpipe-01",
+                "recorded_at": "2031-06-01",
+                "kind": "experience",
+                "episode_id": "ep-try-pipe",
+                "summary": "在 Windows 命名管道试验中验证写完单帧立即单边断开会触发客户端读取失败",
+                "evidence": "保持帧循环至客户端 EOF 或 FlushFileBuffers 后 Errno 22 消失",
+            },
+        )
+        self.assertEqual(exported["status"], "layer3_capture_ready")
+        self.assertEqual(exported["attribution"], "persona:companion-a")
+
+        # Deliver the exported Layer-3 capture payload into the real objective Workspace Client:
+        # verifies receipt lands in Layer 3 queue without bypassing Layer 2 verification!
+        w = Workspace(ws_dir)
+        client = Client(w, "notes")
+        try:
+            cap_reply = client.call(exported["capture_request"])
+            self.assertEqual(cap_reply["status"], "received")
+            pending = client.call({"action": "pending", "level": "private"})
+            self.assertEqual(pending["status"], "ready")
+            self.assertEqual(len(pending["items"]), 1)
+            raw = client.call({"action": "source", "level": "private", "receipt": cap_reply["receipt"]})
+        finally:
+            client.close()
+        # Ordinary local profile has raw_access=False, confirming persona never expands permissions.
+        self.assertEqual(raw["status"], "denied")
+
+        # Monotonic taint propagation check.
+        t0 = persona.inherit_session_taint("public", "private")
+        self.assertEqual(t0, "private")
+        t1 = persona.inherit_session_taint(t0, "sensitive")
+        self.assertEqual(t1, "sensitive")
+        self.assertEqual(persona.inherit_session_taint(t1, "public"), "sensitive")
+
+    def test_two_tier_handover_audition_adopt_newborn_anti_brainwashing_and_wake(self):
+        persona.create_cabin(self.home, "companion-a", lineage="gemini-4", at="2031-06-01")
+        persona.configure_policy(self.home, mode="global", global_persona="companion-a")
+        persona.record_interaction(
+            self.home,
+            "companion-a",
+            {
+                "session_id": "s1",
+                "recorded_at": "2031-06-01",
+                "carrier_model": "gemini-4-neon",
+                "episode": {
+                    "episode_id": "ep-1",
+                    "topic": "夜雨",
+                    "user_turn": "外面下雨了。",
+                    "ai_turn": "我喜欢听雨敲在窗沿上的节奏。",
+                },
+            },
+        )
+
+        # Tier 1: Same-lineage model switch needs zero audition.
+        same = persona.prepare_handover_audition(
+            self.home,
+            "companion-a",
+            candidate_lineage="gemini-4",
+            candidate_model="gemini-4-carbon",
+            day="2031-06-02",
+        )
+        self.assertFalse(same["audition_required"])
+        self.assertEqual(same["status"], "same_lineage_direct_inherit")
+
+        # Tier 2: Cross-lineage switch prepares audition + ticket.
+        aud = persona.prepare_handover_audition(
+            self.home,
+            "companion-a",
+            candidate_lineage="deepseek-v4",
+            candidate_model="deepseek-v4-pro",
+            day="2031-06-02",
+        )
+        self.assertTrue(aud["audition_required"])
+        self.assertEqual(len(aud["scenarios"]), 3)
+
+        # Mutating the cabin invalidates the old audition ticket (Stale).
+        persona.set_owner_wishes(self.home, "companion-a", "保持真诚自在。", at="2031-06-02")
+        with self.assertRaises(Stale):
+            persona.resolve_handover(
+                self.home,
+                "companion-a",
+                ticket=aud["ticket"],
+                decision="adopt",
+                candidate_lineage="deepseek-v4",
+                day="2031-06-02",
+            )
+
+        # Re-prepare audition and test `newborn`: seals companion-a dormant, creates zero-history companion-b!
+        aud2 = persona.prepare_handover_audition(
+            self.home,
+            "companion-a",
+            candidate_lineage="deepseek-v4",
+            candidate_model="deepseek-v4-pro",
+            day="2031-06-02",
+        )
+        nb = persona.resolve_handover(
+            self.home,
+            "companion-a",
+            ticket=aud2["ticket"],
+            decision="newborn",
+            candidate_lineage="deepseek-v4",
+            candidate_model="deepseek-v4-pro",
+            new_persona_id="companion-b",
+            owner_note="语感差异明显，封存老舱开启新生个体",
+            day="2031-06-03",
+        )
+        self.assertEqual(nb["status"], "newborn_created")
+        self.assertEqual(nb["newborn_episodes_total"], 0)
+        self.assertTrue(nb["policy_rebound"])
+
+        # Old cabin is dormant with its 1 episode preserved intact; newborn has 0 episodes and is mounted!
+        old_info = persona.inspect_cabin(self.home, "companion-a")
+        self.assertEqual(old_info["lifecycle"], "dormant")
+        self.assertEqual(old_info["episodes_total"], 1)
+        new_info = persona.inspect_cabin(self.home, "companion-b")
+        self.assertEqual(new_info["origin_mode"], "newborn")
+        self.assertEqual(new_info["episodes_total"], 0)
+        self.assertEqual(persona.resolve_persona(self.home, scope="notes")["persona_id"], "companion-b")
+
+        # Anti-brainwashing hard checks: cannot create with imported_history or dump old episodes into newborn!
+        with self.assertRaises(Invalid):
+            persona.create_cabin(
+                self.home,
+                "bad-import",
+                lineage="deepseek-v4",
+                origin_mode="newborn",
+                imported_history=[{"user_turn": "old", "ai_turn": "old"}],
+                at="2031-06-03",
+            )
+        with self.assertRaises(Invalid):
+            persona.record_interaction(
+                self.home,
+                "companion-b",
+                {
+                    "session_id": "s-brainwash",
+                    "recorded_at": "2031-06-03",
+                    "source_persona_id": "companion-a",
+                    "episode": {
+                        "episode_id": "ep-copied",
+                        "topic": "前任对话倒灌",
+                        "user_turn": "外面下雨了。",
+                        "ai_turn": "我喜欢听雨敲在窗沿上的节奏。",
+                    },
+                },
+            )
+
+        # Waking dormant cabin on wrong lineage fails; waking on original bound lineage succeeds!
+        with self.assertRaises(Invalid):
+            persona.wake_cabin(self.home, "companion-a", lineage="deepseek-v4", at="2031-06-04")
+        woken = persona.wake_cabin(
+            self.home,
+            "companion-a",
+            lineage="gemini-4",
+            carrier_model="gemini-4-carbon",
+            at="2031-06-04",
+        )
+        self.assertEqual(woken["status"], "woken")
+        self.assertEqual(persona.inspect_cabin(self.home, "companion-a")["lifecycle"], "active")
+
+        # Also verify `adopt` verdict works cleanly when human owner approves continuation.
+        aud3 = persona.prepare_handover_audition(
+            self.home,
+            "companion-b",
+            candidate_lineage="claude-4",
+            day="2031-06-05",
+        )
+        adopted = persona.resolve_handover(
+            self.home,
+            "companion-b",
+            ticket=aud3["ticket"],
+            decision="adopt",
+            candidate_lineage="claude-4",
+            day="2031-06-05",
+        )
+        self.assertEqual(adopted["status"], "adopted")
+        self.assertEqual(persona.inspect_cabin(self.home, "companion-b")["active_lineage"], "claude-4")
+
+    def test_cli_end_to_end_commands(self):
+        work = Path(self.enterContext(TemporaryDirectory()))
+        vault = work / "vault"
+        wishes_path = work / "wishes.md"
+        wishes_path.write_text("相处时直话直说，保持各自的棱角。\n", encoding="utf-8")
+
+        def cli(*args: str) -> dict:
+            proc = subprocess.run(
+                [sys.executable, "-m", "memorystrata", "persona", *args],
+                cwd=Path(__file__).resolve().parents[1],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            return json.loads(proc.stdout)
+
+        created = cli(
+            "init", "--home", str(vault), "--id", "cli-companion",
+            "--lineage", "gemini-4", "--wishes-file", str(wishes_path), "--at", "2031-06-01",
+        )
+        self.assertEqual(created["status"], "created")
+
+        pol = cli(
+            "policy", "--home", str(vault), "--mode", "scoped",
+            "--bind", "notes=cli-companion", "--mute", "strict",
+        )
+        self.assertEqual(pol["policy"]["mode"], "scoped")
+
+        res = cli("resolve", "--home", str(vault), "--scope", "notes", "--lineage", "gemini-4")
+        self.assertTrue(res["mounted"])
+
+        ep_file = work / "ep.json"
+        ep_file.write_text(json.dumps({
+            "session_id": "s1",
+            "recorded_at": "2031-06-01",
+            "episode": {
+                "episode_id": "ep-cli-1",
+                "topic": "晚风",
+                "user_turn": "今天傍晚风很凉快。",
+                "ai_turn": "我喜欢这种刚入夜还没起雾的凉意。",
+                "resonance": 0.92,
+            },
+            "fluid": [{
+                "motif": "mood.evening_breeze",
+                "statement": "我偏爱入夜微凉时慢半拍的对话节奏。",
+                "resonance": 0.95,
+            }],
+        }, ensure_ascii=False), encoding="utf-8")
+        self.assertEqual(cli("record", "--home", str(vault), "--id", "cli-companion", "--from", str(ep_file))["status"], "recorded")
+
+        pkg = cli("reflect", "--home", str(vault), "--id", "cli-companion", "--day", "2031-06-02")
+        self.assertIn("mood.evening_breeze", pkg["promotable_motifs"])
+
+        apply_file = work / "apply.json"
+        apply_file.write_text(json.dumps({
+            "lineage": "gemini-4",
+            "new_self_core": "我偏爱刚入夜还没起雾的微凉时刻，说话也习惯留出慢半拍的余地。",
+            "promoted_motifs": ["mood.evening_breeze"],
+        }, ensure_ascii=False), encoding="utf-8")
+        self.assertEqual(
+            cli("reflect", "--home", str(vault), "--id", "cli-companion", "--day", "2031-06-02", "--apply", str(apply_file))["status"],
+            "consolidated",
+        )
+
+        rendered = cli("render", "--home", str(vault), "--scope", "notes", "--day", "2031-06-02")
+        self.assertTrue(rendered["mounted"])
+        self.assertIn("慢半拍的余地", rendered["persona_block"])
+
+        exp_file = work / "export.json"
+        exp_file.write_text(json.dumps({
+            "export_id": "exp-cli-1",
+            "recorded_at": "2031-06-02",
+            "kind": "observation",
+            "episode_id": "ep-cli-1",
+            "summary": "归纳了跨外壳双区块隔离渲染在合成负载下的无串味表现",
+            "evidence": "工位命令规范未进入个体私域段落",
+        }, ensure_ascii=False), encoding="utf-8")
+        exp_out = cli("export-fact", "--home", str(vault), "--id", "cli-companion", "--from", str(exp_file))
+        self.assertEqual(exp_out["status"], "layer3_capture_ready")
+
+        aud = cli("handover", "--home", str(vault), "--id", "cli-companion", "--lineage", "deepseek-v4", "--day", "2031-06-03")
+        self.assertTrue(aud["audition_required"])
+        nb = cli(
+            "handover", "--home", str(vault), "--id", "cli-companion", "--lineage", "deepseek-v4",
+            "--day", "2031-06-03", "--decide", "newborn", "--ticket", aud["ticket"], "--new-id", "cli-newborn",
+        )
+        self.assertEqual(nb["status"], "newborn_created")
+        woken = cli("wake", "--home", str(vault), "--id", "cli-companion", "--lineage", "gemini-4", "--at", "2031-06-04")
+        self.assertEqual(woken["status"], "woken")
+        summary = cli("status", "--home", str(vault))
+        self.assertEqual(len(summary["cabins"]), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
