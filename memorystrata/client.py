@@ -45,6 +45,11 @@ SCHEMA = {
                "Read a verified diagnostic report for this partition. Never a fact or action pin."),
     "triage": ("level cap", "", "Read review suggestions for this partition; cap can only reduce ordinary "
                "suggestions, not urgent warnings. Missing delivery history is not zero. Never approves or sends."),
+    "loop_phase": ("task day", "", "Read only the named task's current navigation phase. Not an action pin."),
+    "mount_start": ("day", "lines budget", "Open a read-only slice of the host-bound members; never grants scope."),
+    "mount_refresh": ("snapshot day", "", "Revalidate this connection's whole bound slice before using it."),
+    "mount_read": ("snapshot member anchor day", "", "Read by zero-based member index on this bound slice."),
+    "mount_check": ("snapshot pin day", "", "Recheck this slice's own read receipt; stop on any non-ready result."),
     "tasks": ("day level", "task", "Inspect authorized work items or a named task; a step is not completion."),
     "handoff": ("task level", "content previous", "Read or replace a scoped five-field checkpoint by version."),
 }
@@ -53,7 +58,7 @@ SCHEMA = {
 class Client:
     """Per transport connection. Do not reissue it to evade a taint or revoke."""
 
-    def __init__(self, workspace, scope, profile="local", *, triage_source=None):
+    def __init__(self, workspace, scope, profile="local", *, triage_source=None, mount_scopes=()):
         self.w = workspace
         self.profile = profile
         self.scope = scope
@@ -64,6 +69,34 @@ class Client:
         self._demand_worker = None
         # Optional trusted host callback; not a tool argument, sender, or model callback.
         self._triage_source = triage_source
+
+        # A trusted constructor input, never populated by a transport request.
+        # An invalid or partial binding disables the whole optional interface.
+        self._mount_scopes = ()
+        self._wire_mounts = set()
+        self._loop_enabled = self._private_processor()
+        if (type(mount_scopes) is tuple and self._private_processor()
+                and self.gate._mount_allowed(self.session, self.scope, mount_scopes, "private")):
+            self._mount_scopes = mount_scopes
+
+    def _private_processor(self):
+        return (self.session.profile.process and self.w.config["levels"] == ["private"]
+                and set(self.gate.stores) == {"private"} and rank(self.session.taint) <= rank("private")
+                and not self.gate._access(self.session, self.scope, "private"))
+
+    def extension_listed(self, op):
+        # Discovery is fixed for this connection. Authorization is live on every use.
+        if op == "loop_phase":
+            return self._loop_enabled
+        return not op.startswith("mount_") or bool(self._mount_scopes)
+
+    def _extension_allowed(self, op):
+        if op == "loop_phase":
+            return self._loop_enabled and self._private_processor()
+        if op.startswith("mount_"):
+            return (bool(self._mount_scopes) and self._private_processor()
+                    and self.gate._mount_allowed(self.session, self.scope, self._mount_scopes, "private"))
+        return True
 
     def close(self):
         self.gate.revoke(self.session)
@@ -77,6 +110,11 @@ class Client:
             exact(args, *SCHEMA[op][:2])
             if not self.gate._live(self.session, self.scope):
                 return DENIED.copy()
+            if not self._extension_allowed(op):
+                return DENIED.copy()
+            if op.startswith("mount_"):
+                # The native APIs acquire the workspace lock themselves.
+                return self._mount_call(op, args)
             if op == "handoff":
                 return self.w.handoff(self.session, args.pop("level"), self.scope, **args)
             with locked(self.w.lockfile):
@@ -91,6 +129,8 @@ class Client:
 
     def _run(self, op, a):
         s, scope, g = self.session, self.scope, self.gate
+        if op == "loop_phase":
+            return self._loop_phase(a)
         if op in ("health", "triage"):
             return self._review_report(op, a)
         if op == "start":
@@ -125,6 +165,57 @@ class Client:
         if op in ("pending", "tasks"):
             return self._inspect(op, a)
         return DENIED.copy()
+
+    def _loop_phase(self, args):
+        g = self.gate
+        with g.lock:
+            if not self._private_processor() or not name(args["task"]) or not effective_time(args["day"]):
+                return DENIED.copy()
+            path = g.stores["private"].path
+            oid, _ = pinned_snapshot(path)
+            view = self._inspect("tasks", {**args, "level": "private"})
+            if not self._private_processor():
+                return DENIED.copy()
+            if not still_published(path, oid) or view.get("status") != "ready":
+                return PENDING.copy()
+            items = view["items"]
+            if len(items) != 1 or items[0]["missing"] or items[0]["effective_phase"] == "awaiting_evidence":
+                return PENDING.copy()
+            return {"status": "navigation_only", "navigation_only": True, "phase": items[0]["effective_phase"]}
+
+    def _mount_call(self, op, args):
+        from .context import mount_start, mount_refresh, mount_read, mount_check
+
+        members = self._mount_scopes
+        if op == "mount_start":
+            reply = mount_start(self, members, **args)
+        else:
+            token = args.get("snapshot")
+            if type(token) is not str or token not in self._wire_mounts:
+                return DENIED.copy()
+            if op == "mount_refresh":
+                reply = mount_refresh(self, **args)
+            elif op == "mount_read":
+                member = args.pop("member")
+                if type(member) is not int or not 0 <= member < len(members):
+                    return DENIED.copy()
+                reply = mount_read(self, scope=members[member], **args)
+            else:
+                reply = mount_check(self, **args)
+        if reply.get("status") not in ("selected", "ready"):
+            return reply
+        with self.gate.lock:
+            if not self._extension_allowed(op):
+                return DENIED.copy()
+            token = reply["snapshot"] if op == "mount_start" else args["snapshot"]
+            view = self.session.mounts.get(token)
+            if (view is None or view.stale or view.scopes != members or view.level != "private"
+                    or not still_published(self.gate.stores["private"].path, view.heads["private"])):
+                return PENDING.copy()
+            if op == "mount_start":
+                self._wire_mounts.intersection_update(self.session.mounts)
+                self._wire_mounts.add(token)
+            return reply
 
     def _review_report(self, op, args):
         g, s, scope, level = self.gate, self.session, self.scope, args["level"]
