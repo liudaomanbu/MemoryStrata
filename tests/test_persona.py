@@ -90,28 +90,34 @@ class PersonaCabinTests(unittest.TestCase):
                     },
                 },
             )
-        with self.assertRaises(Invalid):
-            persona.record_interaction(
-                self.home,
-                "companion-a",
-                {
-                    "session_id": "sess-01",
-                    "recorded_at": "2031-06-01T12:00:00Z",
-                    "episode": {
-                        "episode_id": "ep-rain",
-                        "topic": "雨停后的街灯",
-                        "user_turn": "刚下完雨出门走了走，街上几乎没人。",
-                        "ai_turn": "我挺偏爱雨刚停那十几分钟，柏油路还亮着，连风都比平时慢半拍。",
-                    },
-                    "fluid": [{"motif": "m.extra", "statement": "我不该被幂等早退静默吞掉。"}],
-                },
-            )
+        for bad_fluid in (
+            [{"motif": "m.extra", "statement": "我不该被幂等早退静默吞掉。"}],
+            False,
+        ):
+            with self.subTest(bad_fluid=bad_fluid):
+                with self.assertRaises(Invalid):
+                    persona.record_interaction(
+                        self.home,
+                        "companion-a",
+                        {
+                            "session_id": "sess-01",
+                            "recorded_at": "2031-06-01T12:00:00Z",
+                            "episode": {
+                                "episode_id": "ep-rain",
+                                "topic": "雨停后的街灯",
+                                "user_turn": "刚下完雨出门走了走，街上几乎没人。",
+                                "ai_turn": "我挺偏爱雨刚停那十几分钟，柏油路还亮着，连风都比平时慢半拍。",
+                            },
+                            "fluid": bad_fluid,
+                        },
+                    )
 
         # Git working tree inside the white-box cabin must remain 100% clean.
         git_status = subprocess.run(
             ["git", "-C", str(cdir), "status", "--porcelain"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
             check=True,
         )
         self.assertEqual(git_status.stdout.strip(), "")
@@ -119,6 +125,7 @@ class PersonaCabinTests(unittest.TestCase):
             ["git", "-C", str(cdir), "log", "--oneline"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
             check=True,
         )
         self.assertGreaterEqual(len(git_log.stdout.strip().splitlines()), 2)
@@ -732,11 +739,10 @@ class PersonaCabinTests(unittest.TestCase):
                 [sys.executable, "-m", "memorystrata", "persona", *args],
                 cwd=Path(__file__).resolve().parents[1],
                 capture_output=True,
-                text=True,
                 timeout=30,
             )
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            return json.loads(proc.stdout)
+            self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace"))
+            return json.loads(proc.stdout.decode("utf-8"))
 
         created = cli(
             "init", "--home", str(vault), "--id", "cli-companion",

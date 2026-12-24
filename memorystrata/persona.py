@@ -28,7 +28,9 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
+import sys
 from tempfile import NamedTemporaryFile
 
 from .book import exact, text
@@ -115,6 +117,24 @@ def _finite_pos(value, *, max_val: float | None = None) -> bool:
 
 def _no_symlink(path: Path, label: str = "persona path"):
     require(not path.is_symlink(), f"refusing symlinked {label}")
+
+
+def _cleanup_dir(path: Path):
+    """Remove a half-initialized cabin directory, clearing Windows read-only Git object bits."""
+    if not path.exists() and not path.is_symlink():
+        return
+
+    def _fix_readonly(func, target, _exc):
+        try:
+            os.chmod(target, stat.S_IWRITE | stat.S_IREAD)
+            func(target)
+        except OSError:
+            pass
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_fix_readonly)
+    else:
+        shutil.rmtree(path, onerror=_fix_readonly)
 
 
 def _ensure_private_dir(path: Path, label: str = "persona directory") -> Path:
@@ -684,7 +704,7 @@ def create_cabin(
                 init_git=True,
             )
         except Exception:
-            shutil.rmtree(cdir, ignore_errors=True)
+            _cleanup_dir(cdir)
             raise
         return {
             "status": "created",
@@ -1083,6 +1103,11 @@ def record_interaction(home: Path | str, persona_id: str, payload: dict) -> dict
         carrier_model = payload.get("carrier_model")
         if carrier_model is not None:
             require(type(carrier_model) is str and ids(carrier_model), "invalid carrier_model")
+        if has_fluid:
+            require(
+                type(payload["fluid"]) is list and len(payload["fluid"]) <= 8,
+                "fluid must be a list of up to 8 items",
+            )
 
         _screen_for_level(payload, cabin["level"])
 
@@ -1738,7 +1763,7 @@ def resolve_handover(
                 commit_message=f"Seal persona cabin {persona_id} dormant; spawn zero-history newborn {new_persona_id}",
             )
         except Exception:
-            shutil.rmtree(new_cdir, ignore_errors=True)
+            _cleanup_dir(new_cdir)
             raise
 
         policy_rebound = False
