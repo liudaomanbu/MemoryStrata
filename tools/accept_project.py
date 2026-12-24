@@ -526,10 +526,11 @@ w = Workspace(home)
 if operation in ("mount-mcp","mount-jsonl"):
     c = Client(w, "sample", mount_scopes=("sample","reference"))
     serve(c, sys.stdin.buffer, sys.stdout.buffer, mcp=operation=="mount-mcp")
-elif operation == "resource":
+elif operation in ("resource", "resource-crlf"):
     s = w.issue()
     try:
-        print(json.dumps(w.guidance(s,"sample",skill="fixture-manual",resource="references/sample.txt")))
+        resource = "references/sample.txt" if operation=="resource" else "references/sample-crlf.txt"
+        print(json.dumps(w.guidance(s,"sample",skill="fixture-manual",resource=resource)))
     finally:
         w.broker.revoke(s)
 elif operation in ("round-start","round-finish"):
@@ -668,8 +669,11 @@ class HarnessTrial(Trial):
         skill = self.work/".agents"/"skills"/"fixture-manual"
         (skill/"references").mkdir(parents=True)
         (skill/"SKILL.md").write_text("---\nname: fixture-manual\ndescription: Verify tile.\n---\n"
-                                     "Compare tiles; see [sample](references/sample.txt).\n",encoding="utf8")
-        (skill/"references"/"sample.txt").write_text("Synthetic resource note.\n",encoding="utf8")
+                                     "Compare tiles; see [sample](references/sample.txt) and "
+                                     "[sample CRLF](references/sample-crlf.txt).\n",encoding="utf8")
+        # Preserve deliberate source bytes instead of inheriting the host's text newline convention.
+        (skill/"references"/"sample.txt").write_bytes(b"Synthetic resource note.\n")
+        (skill/"references"/"sample-crlf.txt").write_bytes(b"Synthetic resource note.\r\n")
         self.original_files = snapshot_files(self.work)
         settings = self.root/"settings.json"
         settings.write_bytes(line(self.trusted("settings")))
@@ -710,6 +714,7 @@ class HarnessTrial(Trial):
 
     def rules(self):
         before = snapshot_files(self.home)
+        project_before = snapshot_files(self.work)
         with self.ordinary() as (call,_,__):
             g = call("start",day=LATE,lines=64,budget=8192)["guidance"]
             catalog = {v["name"]:v for v in g["skills"]}
@@ -723,9 +728,12 @@ class HarnessTrial(Trial):
             for name, value in (("old-procedure","Old fixture instructions."),
                                 ("new-procedure","New fixture instructions.")):
                 check(call("skill",name=name)=={"status":"ready","body":value}, "inline skill compatibility")
-        third = self.trusted("resource")
-        check(third=={"status":"ready","body":"Synthetic resource note.\n"} and
-              snapshot_files(self.home)==before, "third level resource or read-only guidance failed")
+        check(self.trusted("resource")=={"status":"ready","body":"Synthetic resource note.\n"},
+              "third level LF resource changed or unavailable")
+        check(self.trusted("resource-crlf")=={"status":"ready","body":"Synthetic resource note.\r\n"},
+              "third level CRLF resource changed or unavailable")
+        check(snapshot_files(self.home)==before and snapshot_files(self.work)==project_before,
+              "read-only guidance changed workspace or project bytes")
         self.checks.append("open_rules_and_three_level_skills")
 
     def seed(self):
