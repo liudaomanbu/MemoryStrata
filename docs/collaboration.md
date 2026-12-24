@@ -43,13 +43,13 @@
 ### 第 1 步：动态署名与“极速早退”（控额度核心，必做第一步）
 1. 确认本轮真实会话短 ID 与实际运行模型名称。
 2. **快速比对锚点**：读取当前治理总控 Issue（当前为 `#196`）中最新一条包含 `<!-- patrol-anchor: ... -->` 标记的巡检留言（作为上次已处理状态；**仅巡检协调员可写入或更新该锚点**），并一次性拉取以下轻量快照：
-   - 当前 `main` 最新 SHA；
+   - 当前 `main` 最新 SHA 及其最新 `push` CI 聚合终态（`main_ci`）；
    - 所有 Open PR（编号、head SHA、是否 Draft、`updatedAt`、CI 状态）；
    - 所有 Open `status:ready` Issue；
    - 待拍板清单涉及的 Issue / PR 以及总控 Issue（`#196`）的最新评论状态（避免漏检仓库所有者的最新拍板回复）。
 3. **极速早退条件**：若对比锚点后，以下各项均无实质变化：
    - 活跃 PR 的提交与 CI 状态；
-   - 主干 `main` 基线；
+   - 主干 `main` 基线及其 `push` CI 终态；
    - `status:ready` 任务池与冻结/暂缓条目的提交状态；
    - 待拍板条目与总控 Issue 无新的仓库所有者拍板回复；
    - 且无新满足合入条件或新解锁的已批准路线图补池项；
@@ -66,13 +66,14 @@
 - **已授权自主协调范围**：
   - 对不修改核心逻辑、不越架构红线、不放宽安全边界的极小共享清单协调（例如允许并行新模块各自在 `tools/build_zipapp.py` 的 `MODULES` 白名单中仅追加自己的单个模块名）以及已完成任务的执行位释放，可直接裁定回复并在对应 Issue 与总控 Issue（`#196`）留档；
   - **受控分批同步主干（`Update branch`）**：当已批准主线 PR（`status:ready` / `status:retained`）仅因基线过期或此前外部 runner 取消而未满绿、且确认无合并冲突（`mergeable=true`）时，巡检协调员可直接调用 GitHub `update-branch` 接口为其同步最新 `main` 以触发新 CI；**单轮最多同步 2 个 PR**（避免超出 GitHub 托管 5 个 macOS 并发槽位），严禁强推或改写提交历史。
+  - **受控自动补跑托管池零步骤未领取取消（`runner_id=0` 且 `steps=0`）**：当 `main` push 或活跃已批准主线 PR 的工作流仅因 GitHub 托管 runner 池容量未分配机器而取消（核实失败作业 `runner_id=0`、`steps=0`，确非任何测试步骤执行失败或超时）且当前仓库 Actions 运行/排队槽位空闲时，巡检协调员可直接调用 `gh run rerun <run_id> --failed` 自动触发补跑（同一运行最多自动补跑 2 次；补跑未通过前绝不将取消视作 CI 通过）。此外，若前序合入 `main` 的 PR 自身 `pull_request` 正式 CI 已全绿通过，仅合并后 `main` 的 `push` CI 遭遇上述 `runner_id=0` 零步骤外因取消，巡检在触发补跑（或队列空闲）的同时，**不阻塞**队首下一顺位任务推送其自身完整 `pull_request` Draft PR（该新 PR 合入前自身正式 CI 仍须 100% 满绿，一项不豁免）。
 - **CI 核查**：精准区分真实测试回归与外部 runner 容量取消；不得将外部取消视作通过。
 
 ### 第 4 步：分级自动转正与合并门禁（严格执行）
 当某个 Open PR **同时满足以下全部 5 条硬条件**时，若为 Draft 且正文/评论已明确标注完成验收待复核，先转为正式 PR（`ready for review`），再发表简明审查通过留言（顶行用真实署名，含精确 commit SHA、diff 核对结论与 CI 结果），最后合入 `main` 并删除源分支：
 
 - **(a) 属于已批准主线**：关联 `status:ready` 新主线或带 `status:retained` 标签；严禁转正或合并 `status:frozen` / `status:deferred` / 未完工 WIP 草稿；
-- **(b) 全部正式 CI 检查均已通过**：0 失败、0 取消、0 待跑；若因外部 runner 容量取消未满绿，不得自行豁免，转报仓库所有者；
+- **(b) 全部正式 CI 检查均已通过**：0 失败、0 取消、0 待跑（纯文档变更 PR 在 `Local ledger CI` 的 `preflight` 校验 `SUCCESS` 且 `smoke` 按设计 `SKIPPED` 时视为满足本条）；若因外部 runner 容量取消经自动补跑后仍未满绿，不得自行豁免，转报仓库所有者；
 - **(c) 已通读完整 PR diff 确认**：严守对应 Issue 独占文件范围（含已批准的极小共享白名单）、符合 [AGENTS.md](../AGENTS.md) 架构护栏、无隐私/凭据/本机路径泄露、证据分层诚实；
 - **(d) 无未解决的阻塞评论、未决冲突或不同模型协调分歧**；
 - **(e) 不触及高危红线**：未修改以下任一受保护目标：
@@ -96,9 +97,9 @@
 ### 第 6 步：写入云端锚点与三段精简汇报
 - 仅当本轮有实质处理、状态变化或首次建立锚点时，在总控 Issue（`#196`）发表一条简洁的增量同步留言，并在末尾附上一行隐藏锚点供下轮极速早退比对：
   ```html
-  <!-- patrol-anchor: main=<main_sha> prs=<pr:sha:state,...> ready=<issue,...> decisions=<issue:comment_id,...> -->
+  <!-- patrol-anchor: main=<main_sha> main_ci=<state> prs=<pr:sha:state,...> ready=<issue,...> decisions=<issue:comment_id,...> -->
   ```
-  （向下兼容不含 `decisions=` 的既有锚点；仅巡检协调员可写入。）
+  （向下兼容不含 `main_ci=` 或 `decisions=` 的既有锚点；仅巡检协调员可写入。）
 - **必须上报仓库所有者拍板的 5 类事项**：
   1. 触及安全/权限/隔离/存储格式/`AGENTS.md`/`docs/collaboration.md` 红线且已就绪待合的 PR（满足第 4 步 (e)「明确 Bug 修复 / 防御性契约补齐豁免」的除外）；
   2. 存在方案取舍、多模型协调分歧或风险例外的 PR/Issue；

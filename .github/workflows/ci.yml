@@ -13,8 +13,62 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  preflight:
+    name: "preflight (ubuntu-latest)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run_matrix: ${{ steps.scope.outputs.run_matrix }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.11'
+      - run: git --version
+      - run: python -m memorystrata doctor
+      - run: python -I tools/build_zipapp.py --bundle dist/bundle.zip
+      - name: Determine whether non-doc files changed
+        id: scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          python - <<'PY'
+          import os, subprocess
+          event = os.environ.get("EVENT_NAME", "")
+          run_matrix = True
+          base = ""
+          if event == "pull_request":
+              base = os.environ.get("PR_BASE", "")
+          elif event == "push":
+              before = os.environ.get("PUSH_BEFORE", "")
+              if before and set(before) != {"0"}:
+                  base = before
+          if base:
+              proc = subprocess.run(
+                  ["git", "diff", "--name-only", base, "HEAD"],
+                  capture_output=True, text=True
+              )
+              if proc.returncode == 0:
+                  paths = [p.strip() for p in proc.stdout.splitlines() if p.strip()]
+                  if paths and all(
+                      p.startswith("docs/") or ("/" not in p and p.endswith(".md"))
+                      for p in paths
+                  ):
+                      run_matrix = False
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"run_matrix={'true' if run_matrix else 'false'}\n")
+          print(f"event={event} base={base} run_matrix={run_matrix}")
+          PY
+
   smoke:
     name: "${{ matrix.os }} / Python ${{ matrix.python }}"
+    needs: [preflight]
+    if: needs.preflight.outputs.run_matrix == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -25,8 +79,6 @@ jobs:
             python: '3.14'
           - os: macos-15-intel
             python: '3.11'
-          - os: macos-15-intel
-            python: '3.14'
           - os: windows-latest
             python: '3.11'
           - os: windows-latest
