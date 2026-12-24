@@ -489,6 +489,451 @@ class Trial:
                 "elapsed_ms": round((perf_counter()-start)*1000, 2)}
 
 
+
+# These are fixed owner-side synthetic operations executed from the actual zipapp,
+# never tool-request-selected code, external paths, or real host event streams.
+_TRUSTED_HARNESS = r"""
+import json
+import sys
+from pathlib import Path
+program, home, root, operation = sys.argv[1:]
+sys.path.insert(0, program)
+from memorystrata.workspace import Workspace, default_config
+from memorystrata.client import Client
+from memorystrata.transport import serve
+from memorystrata.operator import operate
+from memorystrata.loops import LoopRef
+from memorystrata.tasks import prepare_round_start, prepare_round_finish
+from memorystrata.compaction import OwnedLifecycleAdapter
+from memorystrata.lifecycle import Kind, LifecycleEvent
+
+if operation == "settings":
+    cfg = default_config("sample")
+    cfg["scopes"]["reference"] = "private"
+    cfg["profiles"]["local"]["scopes"].append("reference")
+    cfg["profiles"]["alternate"] = {**cfg["profiles"]["local"], "model":"fixture-b"}
+    cfg["profiles"]["limited"] = {**cfg["profiles"]["local"], "clearance":"public", "automatic":"public"}
+    cfg["open_guidance"] = {"sample":{"root":root}}
+    cfg["skills"] = [
+        {"name":"old-procedure", "scope":"sample", "trigger":"Old fixture", "body":"Old fixture instructions.",
+         "kind":"procedure", "satisfied_by":[], "level":"private"},
+        {"name":"new-procedure", "scope":"sample", "trigger":"New fixture", "body":"New fixture instructions.",
+         "kind":"procedure", "satisfied_by":[]}]
+    print(json.dumps(cfg))
+    raise SystemExit
+
+w = Workspace(home)
+if operation in ("mount-mcp","mount-jsonl"):
+    c = Client(w, "sample", mount_scopes=("sample","reference"))
+    serve(c, sys.stdin.buffer, sys.stdout.buffer, mcp=operation=="mount-mcp")
+elif operation in ("resource", "resource-crlf"):
+    s = w.issue()
+    try:
+        resource = "references/sample.txt" if operation=="resource" else "references/sample-crlf.txt"
+        print(json.dumps(w.guidance(s,"sample",skill="fixture-manual",resource=resource)))
+    finally:
+        w.broker.revoke(s)
+elif operation in ("round-start","round-finish"):
+    p = LoopRef("sample","private","long-task")
+    if operation == "round-start":
+        plan = prepare_round_start(w,p,"round-one",goal="Check synthetic tile")
+    else:
+        plan = prepare_round_finish(w,p,"round-one",event="round-finish",phase="completed",
+                                    confirm=True,reason="Synthetic round verified")
+    print(json.dumps(operate(w,plan["scope"],plan["request"])))
+elif operation == "compact":
+    # Dedicated local, synthetic owned source; no real vendor stream.
+    source = object()
+    def decoder(row, ctx):
+        phase, context, turn, op = row
+        if context != ctx:
+            return None
+        kind = {"begin":Kind.COMPACTION_START,"end":Kind.COMPACTION_END,"done":Kind.TURN_END}[phase]
+        return LifecycleEvent(kind,context,turn_id=turn,operation_id=op,
+                              terminal="completed" if phase=="done" else None)
+    bridge = OwnedLifecycleAdapter(w,"sample","fixture-session",source=source,decode=decoder)
+    def emit(p):
+        return bridge.observe((p,"fixture-session","turn","operation"),source=source)
+    old = Client(w,"sample")
+    def need(condition):
+        if not condition:
+            raise RuntimeError("synthetic owned lifecycle guard")
+    try:
+        need(old.call({"action":"start","day":"2020-04-02"})["status"]=="selected")
+        need(emit("begin") and not bridge.safe_to_dispatch())
+        need(old.call({"action":"start","day":"2020-04-02"})=={"status":"denied"})
+        need(not emit("end") and not emit("done") and not bridge.safe_to_dispatch())
+        fresh = Client(Workspace(home),"sample")
+        try:
+            bridge.rebind(fresh.w)
+            need(bridge.safe_to_dispatch() and fresh.call({"action":"start","day":"2020-04-02"})["status"]=="selected")
+            need(old.call({"action":"start","day":"2020-04-02"})=={"status":"denied"})
+        finally:
+            fresh.close()
+        print(json.dumps({"status":"rebind_verified"}))
+    finally:
+        old.close()
+else:
+    raise RuntimeError("unknown fixture operation")
+"""
+
+
+def snapshot_files(root):
+    return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+@contextmanager
+def harness_wire(argv, cwd, mcp):
+    # The RPC response is checked rather than treating a transport error
+    # as successful business-state withholding.
+    from threading import Timer
+    with sp.Popen(argv, cwd=cwd, stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.DEVNULL) as child:
+        timer = Timer(180, child.kill)
+        timer.daemon = True
+        timer.start()
+        serial = 0
+
+        def raw(frame, reply=True):
+            child.stdin.write(line(frame))
+            child.stdin.flush()
+            if reply:
+                data = child.stdout.readline()
+                check(bool(data), "fixture process disconnected")
+                return json.loads(data)
+
+        def rpc(method, **params):
+            nonlocal serial
+            serial += 1
+            frame = raw({"jsonrpc":"2.0","id":serial,"method":method,"params":params})
+            check(frame.get("id")==serial, "RPC response did not match")
+            return frame
+
+        def call(action, **args):
+            if not mcp:
+                return raw({"action":action, **args})
+            response = rpc("tools/call",name="memory_"+action,arguments=args)
+            check("result" in response, "expected a listed tool")
+            block = response["result"]
+            check(type(block["isError"]) is bool, "missing MCP error boundary")
+            answer = json.loads(block["content"][0]["text"])
+            if action in ("loop_phase","mount_start","mount_refresh","mount_read","mount_check"):
+                okay = {"loop_phase":"navigation_only","mount_start":"selected"}.get(action,"ready")
+                check(block["isError"] is (answer.get("status")!=okay), "extension error boundary")
+            return answer
+
+        def unavailable(action, **args):
+            if mcp:
+                check("memory_"+action not in listed, "unavailable tool was registered")
+                reply = rpc("tools/call",name="memory_"+action,arguments=args)
+                check(reply.get("error",{}).get("code")==-32602, "unlisted tool was invoked")
+            else:
+                check(call(action,**args)=={"status":"denied"}, "unavailable operation was invoked")
+
+        try:
+            listed = set()
+            if mcp:
+                hello = rpc("initialize",protocolVersion="2025-11-25")
+                check(hello["result"]["protocolVersion"]=="2025-11-25", "wrong protocol")
+                raw({"jsonrpc":"2.0","method":"notifications/initialized"},False)
+                description = rpc("tools/list")["result"]["tools"]
+                listed = {t["name"] for t in description}
+                check(all(not t["inputSchema"]["additionalProperties"] for t in description),
+                      "ordinary tool permits unknown inputs")
+            yield call, unavailable, listed
+            child.stdin.close()
+            check(child.wait(timeout=30)==0, "fixture process did not exit cleanly")
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=10)
+            timer.cancel()
+
+
+class HarnessTrial(Trial):
+    """One integrated synthetic scenario, plus independent trusted host fixtures."""
+    def trusted_args(self, operation, *, home=None):
+        return [sys.executable,"-I","-c",_TRUSTED_HARNESS,str(self.program),
+                str(home or self.home),str(self.work),operation]
+
+    def trusted(self, operation):
+        result = sp.run(self.trusted_args(operation), cwd=self.work,
+                        capture_output=True, timeout=120)
+        check(result.returncode==0, "trusted fixture step failed: "+operation)
+        return json.loads(result.stdout)
+
+    def ordinary(self, mcp=True, profile="local"):
+        return harness_wire(self.args("mcp" if mcp else "serve")+["--profile",profile],self.work,mcp)
+
+    def setup(self):
+        (self.work/"AGENTS.md").write_text("Use synthetic tiles only.\n",encoding="utf8")
+        skill = self.work/".agents"/"skills"/"fixture-manual"
+        (skill/"references").mkdir(parents=True)
+        (skill/"SKILL.md").write_text("---\nname: fixture-manual\ndescription: Verify tile.\n---\n"
+                                     "Compare tiles; see [sample](references/sample.txt) and "
+                                     "[sample CRLF](references/sample-crlf.txt).\n",encoding="utf8")
+        # Preserve deliberate source bytes instead of inheriting the host's text newline convention.
+        (skill/"references"/"sample.txt").write_bytes(b"Synthetic resource note.\n")
+        (skill/"references"/"sample-crlf.txt").write_bytes(b"Synthetic resource note.\r\n")
+        self.original_files = snapshot_files(self.work)
+        settings = self.root/"settings.json"
+        settings.write_bytes(line(self.trusted("settings")))
+        check(self.command("init",None,"--config",str(settings))["authority"]=="markdown-git",
+              "fixture init did not use authoritative ledger")
+
+    def wiring(self):
+        expected = self.args("mcp")
+        for kind in ("json","codex","claude-code","antigravity","t3-code","orca","hooks"):
+            argv = self.args("connect")+["--format",kind]
+            if kind=="hooks":
+                argv.extend(["--root",str(self.work)])
+            res = sp.run(argv,cwd=self.work,capture_output=True,timeout=60)
+            check(res.returncode==0,"ordinary configuration failed")
+            if kind=="hooks":
+                check({"SessionStart","UserPromptSubmit"}<=set(json.loads(res.stdout)["hooks"]),
+                      "ordinary hook configuration incomplete")
+                continue
+            if kind=="codex":
+                obj = tomllib.loads(res.stdout.decode("utf8"))["mcp_servers"]
+            else:
+                obj = json.loads(res.stdout)["mcpServers"]
+            entry = obj["memorystrata"]
+            check(Path(entry["command"]).samefile(expected[0]) and entry["args"]==expected[1:],
+                  "host configuration changed ordinary invocation")
+            if kind in ("claude-code","antigravity"):
+                with harness_wire([entry["command"],*entry["args"]],self.work,True) as (call,_,__):
+                    check(call("start",day=LATE,lines=64,budget=8192)["status"]=="selected",
+                          "rendered configuration did not launch an ordinary connection")
+        for mcp in (True,False):
+            with self.ordinary(mcp) as (call, unavailable, listed):
+                for kind in ("mount_start","mount_refresh","mount_read","mount_check",
+                             "synthesis","synthesis_read","read_page","prepare_page","prepare_transition"):
+                    unavailable(kind,day=LATE)
+                check(call("start",day=LATE,lines=64,budget=8192)["status"]=="selected",
+                      "ordinary protocol startup failed")
+        self.checks.append("seven_configurations_and_default_transports")
+
+    def rules(self):
+        before = snapshot_files(self.home)
+        project_before = snapshot_files(self.work)
+        with self.ordinary() as (call,_,__):
+            g = call("start",day=LATE,lines=64,budget=8192)["guidance"]
+            catalog = {v["name"]:v for v in g["skills"]}
+            check(set(catalog)=={"fixture-manual","old-procedure","new-procedure"}
+                  and all(set(v)=={"name","trigger"} for v in catalog.values())
+                  and "Compare tiles" not in str(g) and "Synthetic resource note" not in str(g)
+                  and "Use synthetic tiles" in str(g["rules"]), "wrong startup skill disclosure")
+            body = call("skill",name="fixture-manual")
+            check(body["status"]=="ready" and "Compare tiles" in body["body"]
+                  and "Synthetic resource note" not in body["body"], "wrong skill body")
+            for name, value in (("old-procedure","Old fixture instructions."),
+                                ("new-procedure","New fixture instructions.")):
+                check(call("skill",name=name)=={"status":"ready","body":value}, "inline skill compatibility")
+        check(self.trusted("resource")=={"status":"ready","body":"Synthetic resource note.\n"},
+              "third level LF resource changed or unavailable")
+        check(self.trusted("resource-crlf")=={"status":"ready","body":"Synthetic resource note.\r\n"},
+              "third level CRLF resource changed or unavailable")
+        check(snapshot_files(self.home)==before and snapshot_files(self.work)==project_before,
+              "read-only guidance changed workspace or project bytes")
+        self.checks.append("open_rules_and_three_level_skills")
+
+    def seed(self):
+        for scope, value, uid in (("sample","blue","main-blue"),("reference","amber","ref-amber")):
+            suggestion = self.command("send",dict(action="suggest",id=uid,anchor=KEY,day=EARLY,
+                                                 text="Use "+value,value=value),"--scope",scope)
+            check(suggestion["status"]=="assessed","synthetic proposal failed")
+            args = {"anchor":KEY,"when":EARLY}
+            ticket = self.command("admin",dict(action="review",**args),"--scope",scope)["ticket"]
+            result = self.command("admin",dict(action="decide",**args,ticket=ticket,choose=suggestion["claim"],
+                                               reason="Checked synthetic tile"),"--scope",scope)
+            check(result["status"]=="recorded","synthetic confirmation failed")
+
+    def turns(self):
+        self.publish({"id":"long-open","op":"task","data":{"task":"long-task","phase":"active",
+                      "previous":None,"reason":"Synthetic project", "goal":"Finish prototype","requirements":{}}})
+        self.trusted("round-start")
+        note = {"goal":"Check synthetic tile","next":"Compare width","ruled_out":"Color only",
+                "constraints":"Offline fixture","pointers":"First tile checked"}
+        args = {"task":"round-one","level":"private"}
+        with self.ordinary() as (a,_,__):
+            pin = a("read",anchor=KEY,day=LATE)["pin"]
+            check(a("check",pin=pin,day=LATE)=={"status":"ready"}, "initial pin not checked")
+            first = a("handoff",**args,content=note)
+            check(first["status"]=="ready","round checkpoint failed")
+            original = a("start",day=LATE,task="round-one",task_mode="exact",lines=64,budget=8192)
+            check(self.command("handoff",None,"--task","round-one","--level","private")==first
+                  and self.command("revalidate",None,"--day",LATE,"--task","round-one")["status"]=="reloaded"
+                  and self.command("revalidate",None,"--day",LATE,"--snapshot",original["snapshot"])=={"status":"pending"},
+                  "new CLI did not distinguish exact reload from old connection")
+            with self.ordinary(False,"alternate") as (b,_,__):
+                check(b("handoff",**args)==first and b("check",pin=pin,day=LATE)=={"status":"denied"},
+                      "profile handoff lost or inherited old proof")
+                now = b("read",anchor=KEY,day=LATE)
+                check(now["value"]=="blue" and b("check",pin=now["pin"],day=LATE)=={"status":"ready"},
+                      "new connection did not independently verify")
+                next_note = {**note,"next":"Confirm width"}
+                second = b("handoff",**args,content=next_note,previous=first["version"])
+                check(second["content"]==next_note and a("handoff",**args)==second
+                      and a("handoff",**args,content=note,previous=first["version"])=={"status":"denied"},
+                      "checkpoint not propagated or old write accepted")
+                prior = b("loop_phase",task="long-task",day=LATE)
+                check(prior=={"status":"navigation_only","navigation_only":True,"phase":"active"},
+                      "long-term phase is not just a route")
+                self.trusted("round-finish")
+                check(b("handoff",**args)=={"status":"denied"}
+                      and b("loop_phase",task="long-task",day=LATE)==prior,
+                      "round completion incorrectly closed long-term task")
+        check(not list((self.home/"work").iterdir()),"closed checkpoint retained")
+        self.checks.append("loop_and_versioned_cross_profile_handoff")
+
+    def mounting(self):
+        before = snapshot_files(self.home)
+        for mcp in (True,False):
+            with harness_wire(self.trusted_args("mount-mcp" if mcp else "mount-jsonl"),self.work,mcp) as (a,_,__):
+                v = a("mount_start",day=LATE,lines=64,budget=8192)
+                check(v["status"]=="selected","trusted same-level mount unavailable")
+                token = v["snapshot"]
+                check(a("mount_refresh",snapshot=token,day=LATE)=={"status":"ready"}, "mount refresh failed")
+                for name, value in (("scope","reference"),("grant","private"),("profile","alternate"),
+                                    ("mount_scopes",["sample","reference"]),("scopes",["sample","reference"])):
+                    check(a("mount_start",day=LATE,**{name:value})=={"status":"denied"},
+                          "mount accepts request-side binding")
+                for member,value in enumerate(("blue","amber")):
+                    read = a("mount_read",snapshot=token,member=member,anchor=KEY,day=LATE)
+                    check(read["status"]=="ready" and read["value"]==value
+                          and a("mount_check",snapshot=token,pin=read["pin"],day=LATE)=={"status":"ready"},
+                          "same-level mount member or check failed")
+                # A different, equally qualified bound connection must still
+                # acquire its own handles. This is not just an unlisted tool.
+                with harness_wire(self.trusted_args("mount-mcp" if mcp else "mount-jsonl"),
+                                  self.work,mcp) as (b,_,__):
+                    other = b("mount_start",day=LATE,lines=64,budget=8192)
+                    check(other["status"]=="selected" and
+                          b("mount_refresh",snapshot=token,day=LATE)=={"status":"denied"} and
+                          b("mount_check",snapshot=other["snapshot"],pin=read["pin"],day=LATE)=={"status":"denied"},
+                          "bound connections shared handles")
+                    newer = b("mount_read",snapshot=other["snapshot"],member=1,anchor=KEY,day=LATE)
+                    check(newer["status"]=="ready" and newer["value"]=="amber"
+                          and b("mount_check",snapshot=other["snapshot"],pin=newer["pin"],day=LATE)=={"status":"ready"},
+                          "independent bound connection did not recheck its own value")
+                with self.ordinary(mcp) as (other,unavailable,_):
+                    unavailable("mount_refresh",snapshot=token,day=LATE)
+        check(snapshot_files(self.home)==before,"read-only mount mutated vault")
+        # The same trusted constructor does not open extensions in a mixed
+        # ordinary inventory, even when the named member scopes remain private.
+        mixed = self.root/"ordinary-mixed"
+        cfg = self.trusted("settings")
+        cfg["levels"] = ["public","private"]
+        config = self.root/"mixed.json"
+        config.write_bytes(line(cfg))
+        self.command("init",None,"--home",str(mixed),"--config",str(config))
+        before = snapshot_files(mixed)
+        with harness_wire(self.trusted_args("mount-mcp",home=mixed),self.work,True) as (_,unavailable,__):
+            unavailable("mount_start",day=LATE)
+        check(snapshot_files(mixed)==before,"mixed inventory changed during refused mount")
+        self.checks.append("trusted_same_level_mount_only")
+
+    def review_guards(self):
+        # First compare one already confirmed low-risk field to a fresh
+        # proposal, without any real user material or model.
+        with self.ordinary() as (a,_,__):
+            previous = a("read",anchor=KEY,day=LATE)
+            check(a("check",day=LATE,pin=previous["pin"])=={"status":"ready"}, "old synthetic value not ready")
+            pending = a("suggest",id="main-green",anchor=KEY,day=LATE,text="Use green",value="green")
+            check(pending["status"]=="assessed","new candidate missing")
+            hint = a("recall",query="green",day=LATE,include_hints=True,lines=64,budget=8192)
+            check(any(h["intake_id"]==pending["receipt"] for h in hint["candidate_hints"])
+                  and "不可作为已采信事实" in hint["candidate_hints_notice"],"candidate hint not review-only")
+            with self.ordinary(False,"alternate") as (b,_,__):
+                fresh = b("read",anchor=KEY,day=LATE)
+                check(fresh=={"status":"pending","reason":"verify_change","action_status":"verify_change"}
+                      and a("check",pin=previous["pin"],day=LATE)=={"status":"pending"}, "pending change leaked old value")
+            self.decide(LATE,pending["claim"])
+            third = a("suggest",id="main-violet",anchor=KEY,day=LATE,text="Use violet",value="violet")
+            self.decide(LATE,third["claim"])
+            self.admin("withdraw",id="withdraw-violet",claims=[third["claim"]],expected=self.version(),
+                       reason="Synthetic correction")
+            outcome = a("read",anchor=KEY,day=LATE)
+            check(outcome["status"]=="disputed" and "value" not in outcome and "pin" not in outcome,
+                  "dispute did not stop current answer")
+            before = snapshot_files(self.home)
+            triage = a("triage",level="private",cap=0)
+            check(triage["status"]=="review_only" and triage["ordinary_status"]=="unverified"
+                  and any(row["reason"]=="disputed" for row in triage["urgent"])
+                  and snapshot_files(self.home)==before, "review-only report or urgent path failed")
+            self.decide(LATE,pending["claim"])
+        with self.ordinary(False,"limited") as (low,_,__):
+            check(low("read",anchor=KEY,day=LATE)=={"status":"permission_required","required_level":"private"},
+                  "lower profile did not return minimal permission status")
+        self.checks.append("candidate_hint_triage_and_acceptance_guards")
+
+    def compaction(self):
+        with self.ordinary() as (old,_,__):
+            start = old("start",day=LATE,lines=64,budget=8192)
+            current = old("read",anchor=KEY,day=LATE)
+            check(start["status"]=="selected" and current["value"]=="green"
+                  and old("check",pin=current["pin"],day=LATE)=={"status":"ready"}, "initial context not verified")
+            check(self.trusted("compact")=={"status":"rebind_verified"},"owned lifecycle not verified")
+            check(old("refresh",snapshot=start["snapshot"],day=LATE)=={"status":"denied"}
+                  and old("check",pin=current["pin"],day=LATE)=={"status":"denied"},"old context survived compaction")
+            with self.ordinary(False,"alternate") as (new,_,__):
+                fresh = new("read",anchor=KEY,day=LATE)
+                check(fresh["value"]=="green" and new("check",pin=fresh["pin"],day=LATE)=={"status":"ready"}
+                      and new("check",pin=current["pin"],day=LATE)=={"status":"denied"}, "fresh context did not recheck")
+        self.checks.append("owned_lifecycle_retires_and_rechecks")
+
+    def health_recovery(self):
+        before = snapshot_files(self.home)
+        with self.ordinary() as (a,_,__):
+            health = a("health",level="private",reference_day=LATE,candidate_age_days=7)
+            check(health["status"]=="verified" and "pin" not in health and snapshot_files(self.home)==before,
+                  "health is not verified read-only")
+        kit, archive = str(self.root/"kit"), str(self.root/"backup")
+        self.admin("kit",path=kit)
+        saved = self.admin("backup",kit=kit,destination=archive)
+        result = sp.run([sys.executable,"-I",str(self.program),"project","verify-backup",
+                         "--kit",kit,"--archive",archive],cwd=self.work,capture_output=True,timeout=120)
+        check(result.returncode==0,"ordinary backup preflight failed")
+        preflight = json.loads(result.stdout)
+        check(preflight["status"]=="preflight_ok" and preflight["counts"]==saved["counts"],
+              "ordinary backup not verified")
+        self.home = self.root/"recovered"
+        check(self.command("restore",None,"--kit",kit,"--archive",archive)["status"]=="verified_paused",
+              "restored workspace not paused")
+        cfg = self.admin("config")
+        check(cfg["paused"],"restore not isolated")
+        paused = snapshot_files(self.home)
+        # Verify the paused gate using the actual installed request entry,
+        # not merely the owner configuration's paused flag.
+        self.command("send",{"action":"read","anchor":KEY,"day":LATE},fails=True)
+        self.command("send",{"action":"start","day":LATE},fails=True)
+        check(snapshot_files(self.home)==paused,"refused restore reads changed the paused vault")
+        self.admin("resume",policy=cfg["policy"])
+        with self.ordinary() as (a,unavailable,_):
+            for when, value in ((EARLY,"blue"),(LATE,"green")):
+                got = a("read",anchor=KEY,day=when)
+                check(got["value"]==value and a("check",pin=got["pin"],day=when)=={"status":"ready"},
+                      "restored history/verification mismatch")
+            unavailable("mount_start",day=LATE)
+            unavailable("synthesis",day=LATE)
+        check(snapshot_files(self.work)==self.original_files,"synthetic project was changed")
+        self.checks.append("health_backup_restore_and_unavailable_boundaries")
+
+    def run(self):
+        self.setup()
+        self.wiring()
+        self.rules()
+        self.seed()
+        self.turns()
+        self.mounting()
+        self.review_guards()
+        self.compaction()
+        self.health_recovery()
+        return {"result":"passed","synthetic":True,"checks":self.checks,
+                "real_harnesses":[],"model_calls":0,
+                "not_verified":["external_harnesses","real_model_turns","gui","real_business",
+                                "phase5_guidance_ipc_cache_plugins","model_synthesis"]}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--program", type=Path, help="trusted local memorystrata.pyz; otherwise build from checkout")
@@ -502,6 +947,9 @@ def main():
             sp.run([sys.executable, "-I", str(Path(__file__).with_name("build_zipapp.py")), str(program)],
                    check=True, timeout=60)
         report = Trial(root, program).run()
+        harness = root / 'harness-fixture'
+        harness.mkdir()
+        report['harness_acceptance'] = HarnessTrial(harness, program).run()
     print(json.dumps(report, indent=2, sort_keys=True))
 
 
