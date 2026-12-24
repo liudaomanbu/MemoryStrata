@@ -18,9 +18,10 @@ triage
 attention
 loops
 health
+persona
 """.split()
 DOCS = """
-access authority calibration intake journal manual-markdown project-api
+access authority calibration intake journal manual-markdown persona project-api
 project-hooks project-trial recall recovery worker workspace
 """.split()
 APP_FILES = ["LICENSE", "memorystrata/data/late-v3.json"] + [
