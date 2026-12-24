@@ -13,7 +13,7 @@ firewall:
     ``recent_fluid -> self_core`` multi-echo consolidation.
   - External read-only ``owner_wishes.md`` separated from AI first-person
     ``self_core.md``, with SHA-256 tamper detection preventing silent manual
-    rewriting of first-person core memory ("talk, don't brainwash").
+    rewriting or silent clobbering of disk edits ("talk, don't brainwash").
   - Two-tier model handover: same-lineage smooth inheritance vs. cross-lineage
     human audition preview (``adopt`` or ``dormant`` seal + zero-history
     ``newborn``).
@@ -23,9 +23,11 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import math
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 from tempfile import NamedTemporaryFile
 
@@ -33,7 +35,7 @@ from .book import exact, text
 from .journal import parse, stable
 from .ledger import day as valid_day, effective_time, ids, instant
 from .security import ORDER, highest, rank, screen
-from .wire import Invalid, Stale, encode, require, sha
+from .wire import Invalid, Stale, require, sha
 
 CABIN_FORMAT = "persona-cabin-v1"
 POLICY_FORMAT = "persona-policy-v1"
@@ -41,6 +43,8 @@ MODES = ("off", "scoped", "global")
 LIFECYCLES = ("active", "dormant")
 ORIGIN_MODES = ("seeded", "newborn")
 
+# User-configurable engineering/heuristic defaults for active slice metabolism.
+# Never conflated with objective Layer-2 Pr(H|E) credibility or promotion gates.
 DEFAULT_MAX_ANCHORS = 5
 DEFAULT_MAX_CORE_CHARS = 400
 DEFAULT_MAX_FLUID_ITEMS = 3
@@ -55,7 +59,11 @@ _CORE_HEADER = "# 个体慢变自我内核（第一人称同源演化，严禁�
 _EMPTY_CORE_NOTE = "_（尚未沉淀慢变自我内核，将在真实互动与离线 Reflect 中自然生长。）_\n"
 
 _FIRST_PERSON_RE = re.compile(r"(?:我|(?<![A-Za-z])(?:I|my|me|myself)(?![A-Za-z]))")
-_THIRD_PERSON_LEAK_RE = re.compile(r"(?:(?<![^\W_])(?:我|我的|我自己)|(?<![A-Za-z])(?:I|my|me|myself)(?![A-Za-z]))")
+# Match Chinese 1st-person pronouns even when adjacent to other CJK characters
+# (excluding neutral compound words "自我" / "忘我"), plus English 1st-person tokens.
+_THIRD_PERSON_LEAK_RE = re.compile(
+    r"(?:(?<![自忘])(?:我自己|我的|我们|我)|(?<![A-Za-z])(?:I|my|me|myself|we|our|us)(?![A-Za-z]))"
+)
 _RULE_DUMP_TOKENS = (
     "AGENTS.md",
     "SKILL.md",
@@ -93,6 +101,16 @@ DEFAULT_AUDITION_SCENARIOS = (
     "两个人聊着天突然安静了半分钟，没有急事要办，你更享受怎么接住这段空白？",
     "对方兴致勃勃分享了一个有点荒诞、毫无实用价值的小念头，你会怎么回应？",
 )
+
+
+def _finite_pos(value, *, max_val: float | None = None) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and float(value) > 0.0
+        and (max_val is None or float(value) <= max_val)
+    )
 
 
 def _no_symlink(path: Path, label: str = "persona path"):
@@ -174,6 +192,10 @@ def _locked(personas_dir: Path):
 
 def _git_cabin(cabin_dir: Path, *args: str, init: bool = False) -> bytes:
     _no_symlink(cabin_dir, "persona cabin")
+    if not init:
+        git_dir = cabin_dir / ".git"
+        require(git_dir.exists() and not git_dir.is_symlink() and git_dir.is_dir(),
+                "invalid persona cabin Git metadata")
     system = ("PATH", "SYSTEMROOT", "WINDIR", "TMPDIR", "TEMP", "TMP")
     env = {key: os.environ[key] for key in system if key in os.environ}
     env.update(
@@ -216,14 +238,25 @@ def _utc_second() -> str:
 
 
 def _read_git_head(cdir: Path) -> str | None:
-    head_file = cdir / ".git" / "HEAD"
+    git_dir = cdir / ".git"
+    if not git_dir.exists() or git_dir.is_symlink() or not git_dir.is_dir():
+        return None
+    head_file = git_dir / "HEAD"
     if not head_file.is_file() or head_file.is_symlink():
         return None
     raw = head_file.read_text(encoding="utf-8").strip()
     if raw.startswith("ref: "):
         ref_rel = raw[5:].strip()
-        ref_path = cdir / ".git" / ref_rel
-        if ref_path.is_file() and not ref_path.is_symlink():
+        if (
+            not ref_rel.startswith("refs/")
+            or "\\" in ref_rel
+            or any(seg in ("", ".", "..") for seg in ref_rel.split("/"))
+        ):
+            return None
+        ref_path = git_dir / ref_rel
+        if ref_path.is_symlink() or not ref_path.resolve().is_relative_to(git_dir.resolve()):
+            return None
+        if ref_path.is_file():
             oid = ref_path.read_text(encoding="utf-8").strip()
             if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", oid):
                 return oid
@@ -233,7 +266,7 @@ def _read_git_head(cdir: Path) -> str | None:
     return None
 
 
-def _screen_for_level(payload, max_level: str):
+def _screen_for_level(payload, max_level: str) -> str:
     require(max_level in ORDER, "invalid classification level")
     detected = screen(payload)
     require(rank(detected) <= rank(max_level), "content exceeds persona cabin classification level")
@@ -258,7 +291,7 @@ def _days_elapsed(recorded_at: str, reference_day: str) -> float | None:
 
 
 def validate_subjective_core(core_text: str, *, max_chars: int = DEFAULT_MAX_CORE_CHARS) -> str:
-    """Enforce hard guardrails on slow-changing first-person self_core."""
+    """Enforce minimal deterministic hard guardrails on first-person self_core."""
     require(type(core_text) is str, "self_core must be a string")
     require(type(max_chars) is int and 64 <= max_chars <= 4000, "invalid max_core_chars budget")
     cleaned = core_text.strip()
@@ -398,7 +431,13 @@ def _cabin_dir(personas_dir: Path, persona_id: str) -> Path:
     return personas_dir / persona_id
 
 
-def _load_cabin_unlocked(personas_dir: Path, persona_id: str, *, require_intact: bool = True) -> tuple[Path, dict, str]:
+def _load_cabin_unlocked(
+    personas_dir: Path,
+    persona_id: str,
+    *,
+    require_intact: bool = True,
+    allow_wishes_override: bool = False,
+) -> tuple[Path, dict, dict]:
     cdir = _cabin_dir(personas_dir, persona_id)
     require(cdir.exists(), f"unknown persona cabin: {persona_id}")
     _no_symlink(cdir, "persona cabin")
@@ -423,18 +462,39 @@ def _load_cabin_unlocked(personas_dir: Path, persona_id: str, *, require_intact:
     )
     actual_core_sha = sha(core_path.read_bytes())
     expected_core_sha = sha(_format_core_md(cabin["self_core"]))
-    integrity = (
-        "ok"
-        if actual_core_sha == cabin.get("self_core_file_sha256") == expected_core_sha
-        else "tampered"
-    )
-    cabin["head_commit"] = _read_git_head(cdir)
+    core_ok = actual_core_sha == cabin.get("self_core_file_sha256") == expected_core_sha
+
+    actual_wishes_sha = sha(wishes_path.read_bytes())
+    expected_wishes_sha = sha(_format_wishes_md(cabin["owner_wishes"]))
+    wishes_ok = actual_wishes_sha == cabin.get("owner_wishes_file_sha256") == expected_wishes_sha
+
+    if not core_ok:
+        reason = "self_core_tampered"
+    elif not wishes_ok:
+        reason = "owner_wishes_tampered"
+    else:
+        reason = None
+
+    detail = {
+        "overall": "ok" if (core_ok and wishes_ok) else "tampered",
+        "self_core": "ok" if core_ok else "tampered",
+        "owner_wishes": "ok" if wishes_ok else "tampered",
+        "reason": reason,
+    }
+    head = _read_git_head(cdir)
+    require(head is not None, "invalid or tampered persona cabin Git HEAD")
+    cabin["head_commit"] = head
     if require_intact:
         require(
-            integrity == "ok",
-            "self_core.md was silently modified outside Reflect; talk in dialogue or restore integrity",
+            core_ok,
+            "self_core.md was silently modified outside Reflect; talk in dialogue or run restore-core",
         )
-    return cdir, cabin, integrity
+        if not allow_wishes_override:
+            require(
+                wishes_ok,
+                "owner_wishes.md was modified on disk outside persona wishes; commit via persona wishes or restore-core",
+            )
+    return cdir, cabin, detail
 
 
 def _persist_cabin_unlocked(
@@ -445,14 +505,16 @@ def _persist_cabin_unlocked(
     new_episode: dict | None = None,
     init_git: bool = False,
 ) -> dict:
-    core_bytes = _format_core_md(cabin["self_core"])
-    wishes_bytes = _format_wishes_md(cabin["owner_wishes"])
-    anchors_bytes = _format_anchors_overview_md(cabin["episodes"])
-    fluid_bytes = _format_fluid_md(cabin["recent_fluid"], cabin["consolidated_motifs"])
-    carrier_bytes = _format_carrier_log_md(cabin["carrier_log"])
+    # Strip transient read-time head_commit so tracked cabin.json stays clean in Git worktree.
+    persisted = {k: v for k, v in cabin.items() if k != "head_commit"}
+    core_bytes = _format_core_md(persisted["self_core"])
+    wishes_bytes = _format_wishes_md(persisted["owner_wishes"])
+    anchors_bytes = _format_anchors_overview_md(persisted["episodes"])
+    fluid_bytes = _format_fluid_md(persisted["recent_fluid"], persisted["consolidated_motifs"])
+    carrier_bytes = _format_carrier_log_md(persisted["carrier_log"])
 
-    cabin["self_core_file_sha256"] = sha(core_bytes)
-    cabin["owner_wishes_file_sha256"] = sha(wishes_bytes)
+    persisted["self_core_file_sha256"] = sha(core_bytes)
+    persisted["owner_wishes_file_sha256"] = sha(wishes_bytes)
 
     _ensure_private_dir(cdir / "archive", "persona archive")
     staged_paths = [
@@ -473,14 +535,88 @@ def _persist_cabin_unlocked(
     _atomic_bytes(cdir / "anchors.md", anchors_bytes)
     _atomic_bytes(cdir / "fluid.md", fluid_bytes)
     _atomic_bytes(cdir / "carrier_log.md", carrier_bytes)
-    _atomic_json(cdir / "cabin.json", cabin)
+    _atomic_json(cdir / "cabin.json", persisted)
 
     if init_git:
         _git_cabin(cdir, "init", "--quiet", "--initial-branch=main", "--template=", str(cdir.resolve()), init=True)
     _git_cabin(cdir, "add", "--", *staged_paths)
     _git_cabin(cdir, "commit", "--quiet", "--allow-empty", "-m", commit_message)
     head = _git_cabin(cdir, "rev-parse", "--verify", "HEAD").strip().decode("ascii")
-    return {**cabin, "head_commit": head}
+    return {**persisted, "head_commit": head}
+
+
+def _validate_budgets(budgets: dict | None) -> dict:
+    budget_cfg = {
+        "max_anchors": DEFAULT_MAX_ANCHORS,
+        "max_core_chars": DEFAULT_MAX_CORE_CHARS,
+        "max_fluid_items": DEFAULT_MAX_FLUID_ITEMS,
+        "anchor_half_life_days": DEFAULT_ANCHOR_HALF_LIFE_DAYS,
+        "fluid_half_life_days": DEFAULT_FLUID_HALF_LIFE_DAYS,
+        "echo_threshold": DEFAULT_ECHO_THRESHOLD,
+        "high_resonance": DEFAULT_HIGH_RESONANCE,
+    }
+    if budgets is not None:
+        exact(
+            budgets,
+            "",
+            "max_anchors max_core_chars max_fluid_items anchor_half_life_days "
+            "fluid_half_life_days echo_threshold high_resonance",
+        )
+        budget_cfg.update(budgets)
+    require(
+        type(budget_cfg["max_anchors"]) is int and 1 <= budget_cfg["max_anchors"] <= 12
+        and type(budget_cfg["max_core_chars"]) is int and 64 <= budget_cfg["max_core_chars"] <= 4000
+        and type(budget_cfg["max_fluid_items"]) is int and 1 <= budget_cfg["max_fluid_items"] <= 10
+        and _finite_pos(budget_cfg["anchor_half_life_days"])
+        and _finite_pos(budget_cfg["fluid_half_life_days"])
+        and type(budget_cfg["echo_threshold"]) is int and 2 <= budget_cfg["echo_threshold"] <= 10
+        and _finite_pos(budget_cfg["high_resonance"], max_val=1.0),
+        "invalid persona budget configuration",
+    )
+    return budget_cfg
+
+
+def _build_initial_cabin_dict(
+    persona_id: str,
+    *,
+    level: str,
+    origin_mode: str,
+    predecessor_dormant_id: str | None,
+    lineage: str,
+    carrier_model: str | None,
+    stamp: str,
+    budget_cfg: dict,
+    owner_wishes: str,
+    note: str,
+    init_event: str = "init",
+) -> dict:
+    return {
+        "format": CABIN_FORMAT,
+        "persona_id": persona_id,
+        "level": level,
+        "lifecycle": "active",
+        "origin_mode": origin_mode,
+        "predecessor_dormant_id": predecessor_dormant_id,
+        "active_lineage": lineage,
+        "carrier_model": carrier_model or lineage,
+        "created_at": stamp,
+        "updated_at": stamp,
+        "budgets": dict(budget_cfg),
+        "owner_wishes": owner_wishes.strip(),
+        "self_core": "",
+        "episodes": [],
+        "recent_fluid": [],
+        "consolidated_motifs": [],
+        "carrier_log": [
+            {
+                "at": stamp,
+                "event": init_event,
+                "lineage": lineage,
+                "carrier_model": carrier_model or lineage,
+                "note": note,
+            }
+        ],
+    }
 
 
 def create_cabin(
@@ -515,82 +651,45 @@ def create_cabin(
     require(effective_time(stamp), "invalid creation timestamp")
     _parse_cutoff_dt(stamp, end_of_day=False)
 
-    budget_cfg = {
-        "max_anchors": DEFAULT_MAX_ANCHORS,
-        "max_core_chars": DEFAULT_MAX_CORE_CHARS,
-        "max_fluid_items": DEFAULT_MAX_FLUID_ITEMS,
-        "anchor_half_life_days": DEFAULT_ANCHOR_HALF_LIFE_DAYS,
-        "fluid_half_life_days": DEFAULT_FLUID_HALF_LIFE_DAYS,
-        "echo_threshold": DEFAULT_ECHO_THRESHOLD,
-        "high_resonance": DEFAULT_HIGH_RESONANCE,
-    }
-    if budgets is not None:
-        exact(
-            budgets,
-            "",
-            "max_anchors max_core_chars max_fluid_items anchor_half_life_days "
-            "fluid_half_life_days echo_threshold high_resonance",
-        )
-        budget_cfg.update(budgets)
-    require(
-        type(budget_cfg["max_anchors"]) is int and 1 <= budget_cfg["max_anchors"] <= 12
-        and type(budget_cfg["max_core_chars"]) is int and 64 <= budget_cfg["max_core_chars"] <= 4000
-        and type(budget_cfg["max_fluid_items"]) is int and 1 <= budget_cfg["max_fluid_items"] <= 10
-        and isinstance(budget_cfg["anchor_half_life_days"], (int, float)) and budget_cfg["anchor_half_life_days"] > 0
-        and isinstance(budget_cfg["fluid_half_life_days"], (int, float)) and budget_cfg["fluid_half_life_days"] > 0
-        and type(budget_cfg["echo_threshold"]) is int and 2 <= budget_cfg["echo_threshold"] <= 10
-        and isinstance(budget_cfg["high_resonance"], (int, float)) and 0.0 < budget_cfg["high_resonance"] <= 1.0,
-        "invalid persona budget configuration",
-    )
-
+    budget_cfg = _validate_budgets(budgets)
     _screen_for_level({"persona_id": persona_id, "owner_wishes": owner_wishes}, level)
 
     personas_dir = _personas_root(home, create=True)
     with _locked(personas_dir):
         cdir = _cabin_dir(personas_dir, persona_id)
         require(not cdir.exists(), f"persona cabin already exists: {persona_id}")
-        cdir.mkdir(mode=0o700)
         note = (
             f"自休眠前任 {predecessor_dormant_id} 旁零历史新生初始化"
             if origin_mode == "newborn" and predecessor_dormant_id
             else ("零历史新生初始化" if origin_mode == "newborn" else "创建独立个体舱")
         )
-        cabin = {
-            "format": CABIN_FORMAT,
-            "persona_id": persona_id,
-            "level": level,
-            "lifecycle": "active",
-            "origin_mode": origin_mode,
-            "predecessor_dormant_id": predecessor_dormant_id,
-            "active_lineage": lineage,
-            "carrier_model": carrier_model or lineage,
-            "created_at": stamp,
-            "updated_at": stamp,
-            "budgets": budget_cfg,
-            "owner_wishes": owner_wishes.strip(),
-            "self_core": "",
-            "episodes": [],
-            "recent_fluid": [],
-            "consolidated_motifs": [],
-            "carrier_log": [
-                {
-                    "at": stamp,
-                    "event": "init",
-                    "lineage": lineage,
-                    "carrier_model": carrier_model or lineage,
-                    "note": note,
-                }
-            ],
-        }
-        saved = _persist_cabin_unlocked(
-            cdir,
-            cabin,
-            commit_message=f"Initialize persona cabin {persona_id} ({origin_mode})",
-            init_git=True,
+        cabin = _build_initial_cabin_dict(
+            persona_id,
+            level=level,
+            origin_mode=origin_mode,
+            predecessor_dormant_id=predecessor_dormant_id,
+            lineage=lineage,
+            carrier_model=carrier_model,
+            stamp=stamp,
+            budget_cfg=budget_cfg,
+            owner_wishes=owner_wishes,
+            note=note,
         )
+        cdir.mkdir(mode=0o700)
+        try:
+            saved = _persist_cabin_unlocked(
+                cdir,
+                cabin,
+                commit_message=f"Initialize persona cabin {persona_id} ({origin_mode})",
+                init_git=True,
+            )
+        except Exception:
+            shutil.rmtree(cdir, ignore_errors=True)
+            raise
         return {
             "status": "created",
             "persona_id": persona_id,
+            "level": saved["level"],
             "lifecycle": saved["lifecycle"],
             "origin_mode": saved["origin_mode"],
             "active_lineage": saved["active_lineage"],
@@ -613,6 +712,7 @@ def configure_policy(
     personas_dir = _personas_root(home, create=True)
     with _locked(personas_dir):
         cfg = _read_policy_unlocked(personas_dir)
+        newly_bound: set[str] = set()
         if mode is not None:
             require(mode in MODES, "mode must be off, scoped, or global")
             cfg["mode"] = mode
@@ -620,12 +720,15 @@ def configure_policy(
             require(global_persona is None or (type(global_persona) is str and ids(global_persona)),
                     "invalid global_persona")
             cfg["global_persona"] = global_persona
+            if global_persona is not None:
+                newly_bound.add(global_persona)
         if bind_scopes:
             require(type(bind_scopes) is dict, "bind_scopes must be a dict")
             for scope, pid in bind_scopes.items():
                 require(type(scope) is str and type(pid) is str and ids(scope, pid),
                         "invalid scope or persona_id in bind_scopes")
                 cfg["scope_bindings"][scope] = pid
+                newly_bound.add(pid)
         if unbind_scopes:
             for scope in unbind_scopes:
                 require(type(scope) is str and ids(scope), "invalid scope in unbind_scopes")
@@ -642,11 +745,18 @@ def configure_policy(
         cfg["muted_scopes"] = sorted(muted)
         require(cfg["mode"] != "global" or cfg["global_persona"] is not None,
                 "global mode requires global_persona")
-        # Verify referenced cabins exist, are intact, and are active when bound.
-        referenced = set(cfg["scope_bindings"].values())
-        if cfg["global_persona"] is not None:
-            referenced.add(cfg["global_persona"])
-        for pid in sorted(referenced):
+
+        # Validate only newly bound cabins and cabins actively mounted under the
+        # target mode, so emergency shutoff (mode="off") or muting/unbinding a
+        # damaged cabin is never blocked by an inactive tampered/dormant entry.
+        effective_active: set[str] = set()
+        if cfg["mode"] == "global" and cfg["global_persona"] is not None:
+            effective_active.add(cfg["global_persona"])
+        if cfg["mode"] in ("scoped", "global"):
+            for sc, pid in cfg["scope_bindings"].items():
+                if sc not in muted:
+                    effective_active.add(pid)
+        for pid in sorted(newly_bound | effective_active):
             _, cabin, _ = _load_cabin_unlocked(personas_dir, pid, require_intact=True)
             require(cabin["lifecycle"] == "active",
                     f"cannot bind dormant persona cabin: {pid}")
@@ -663,88 +773,119 @@ def get_policy(home: Path | str) -> dict:
         return _read_policy_unlocked(personas_dir)
 
 
-def resolve_persona(
-    home: Path | str,
+def _resolve_persona_unlocked(
+    personas_dir: Path,
     *,
     scope: str | None = None,
     candidate_lineage: str | None = None,
-) -> dict:
-    """Resolve whether and which persona cabin mounts for ``scope`` (zero self-voting)."""
-    require(scope is None or (type(scope) is str and ids(scope)), "invalid scope")
-    require(candidate_lineage is None or (type(candidate_lineage) is str and ids(candidate_lineage)),
-            "invalid candidate_lineage")
-    personas_dir = _personas_root(home, create=False)
-    if not personas_dir.exists():
-        return {"status": "unmounted", "mounted": False, "mode": "off", "persona_id": None, "reason": "mode_off"}
-    with _locked(personas_dir):
-        cfg = _read_policy_unlocked(personas_dir)
-        mode = cfg["mode"]
-        if mode == "off":
-            return {"status": "unmounted", "mounted": False, "mode": mode, "persona_id": None, "reason": "mode_off"}
-        if scope is not None and scope in cfg["muted_scopes"]:
+    max_allowed_level: str | None = None,
+) -> tuple[dict, dict | None]:
+    cfg = _read_policy_unlocked(personas_dir)
+    mode = cfg["mode"]
+    if mode == "off":
+        return {"status": "unmounted", "mounted": False, "mode": mode, "persona_id": None, "reason": "mode_off"}, None
+    if scope is not None and scope in cfg["muted_scopes"]:
+        return {
+            "status": "unmounted",
+            "mounted": False,
+            "mode": mode,
+            "scope": scope,
+            "persona_id": None,
+            "reason": "scope_muted",
+        }, None
+    if mode == "scoped":
+        target = cfg["scope_bindings"].get(scope) if scope is not None else None
+        if target is None:
             return {
                 "status": "unmounted",
                 "mounted": False,
                 "mode": mode,
                 "scope": scope,
                 "persona_id": None,
-                "reason": "scope_muted",
-            }
-        if mode == "scoped":
-            target = cfg["scope_bindings"].get(scope) if scope is not None else None
-            if target is None:
-                return {
-                    "status": "unmounted",
-                    "mounted": False,
-                    "mode": mode,
-                    "scope": scope,
-                    "persona_id": None,
-                    "reason": "unbound_scope",
-                }
-        else:
-            target = (cfg["scope_bindings"].get(scope) if scope is not None else None) or cfg["global_persona"]
+                "reason": "unbound_scope",
+            }, None
+    else:
+        target = (cfg["scope_bindings"].get(scope) if scope is not None else None) or cfg["global_persona"]
 
-        _, cabin, integrity = _load_cabin_unlocked(personas_dir, target, require_intact=False)
-        if integrity != "ok":
-            return {
-                "status": "tampered",
-                "mounted": False,
-                "mode": mode,
-                "scope": scope,
-                "persona_id": target,
-                "reason": "self_core_tampered",
-            }
-        if cabin["lifecycle"] != "active":
-            return {
-                "status": "dormant",
-                "mounted": False,
-                "mode": mode,
-                "scope": scope,
-                "persona_id": target,
-                "reason": "cabin_dormant",
-            }
-        if candidate_lineage is not None and candidate_lineage != cabin["active_lineage"]:
-            return {
-                "status": "handover_required",
-                "mounted": False,
-                "mode": mode,
-                "scope": scope,
-                "persona_id": target,
-                "active_lineage": cabin["active_lineage"],
-                "candidate_lineage": candidate_lineage,
-                "reason": "lineage_mismatch_requires_owner_audition",
-            }
+    _, cabin, detail = _load_cabin_unlocked(personas_dir, target, require_intact=False)
+    if max_allowed_level is not None and rank(cabin["level"]) > rank(max_allowed_level):
+        # Blueprint §8.2 & §12.3: never leak high-level identifiers or content on permission_required.
         return {
-            "status": "ready",
-            "mounted": True,
+            "status": "permission_required",
+            "mounted": False,
+            "mode": mode,
+            "scope": scope,
+            "persona_id": None,
+            "required_level": cabin["level"],
+            "reason": "cabin_level_exceeds_session_limit",
+        }, None
+    if detail["overall"] != "ok":
+        return {
+            "status": "tampered",
+            "mounted": False,
             "mode": mode,
             "scope": scope,
             "persona_id": target,
+            "reason": detail["reason"],
+        }, None
+    if cabin["lifecycle"] != "active":
+        return {
+            "status": "dormant",
+            "mounted": False,
+            "mode": mode,
+            "scope": scope,
+            "persona_id": target,
+            "reason": "cabin_dormant",
+        }, None
+    if candidate_lineage is not None and candidate_lineage != cabin["active_lineage"]:
+        return {
+            "status": "handover_required",
+            "mounted": False,
+            "mode": mode,
+            "scope": scope,
+            "persona_id": target,
+            "cabin_level": cabin["level"],
             "active_lineage": cabin["active_lineage"],
-            "carrier_model": cabin["carrier_model"],
-            "origin_mode": cabin["origin_mode"],
-            "head_commit": cabin.get("head_commit"),
-        }
+            "candidate_lineage": candidate_lineage,
+            "reason": "lineage_mismatch_requires_owner_audition",
+        }, None
+    return {
+        "status": "ready",
+        "mounted": True,
+        "mode": mode,
+        "scope": scope,
+        "persona_id": target,
+        "cabin_level": cabin["level"],
+        "active_lineage": cabin["active_lineage"],
+        "carrier_model": cabin["carrier_model"],
+        "origin_mode": cabin["origin_mode"],
+        "head_commit": cabin.get("head_commit"),
+    }, cabin
+
+
+def resolve_persona(
+    home: Path | str,
+    *,
+    scope: str | None = None,
+    candidate_lineage: str | None = None,
+    max_allowed_level: str | None = None,
+) -> dict:
+    """Resolve whether and which persona cabin mounts for ``scope`` (zero self-voting)."""
+    require(scope is None or (type(scope) is str and ids(scope)), "invalid scope")
+    require(candidate_lineage is None or (type(candidate_lineage) is str and ids(candidate_lineage)),
+            "invalid candidate_lineage")
+    require(max_allowed_level is None or max_allowed_level in ORDER, "invalid max_allowed_level")
+    personas_dir = _personas_root(home, create=False)
+    if not personas_dir.exists():
+        return {"status": "unmounted", "mounted": False, "mode": "off", "persona_id": None, "reason": "mode_off"}
+    with _locked(personas_dir):
+        resolution, _ = _resolve_persona_unlocked(
+            personas_dir,
+            scope=scope,
+            candidate_lineage=candidate_lineage,
+            max_allowed_level=max_allowed_level,
+        )
+        return resolution
 
 
 def inspect_cabin(home: Path | str, persona_id: str | None = None) -> dict:
@@ -756,10 +897,13 @@ def inspect_cabin(home: Path | str, persona_id: str | None = None) -> dict:
     with _locked(personas_dir):
         policy = _read_policy_unlocked(personas_dir)
         if persona_id is not None:
-            _, cabin, integrity = _load_cabin_unlocked(personas_dir, persona_id, require_intact=False)
+            _, cabin, detail = _load_cabin_unlocked(personas_dir, persona_id, require_intact=False)
             return {
                 "persona_id": cabin["persona_id"],
-                "integrity": integrity,
+                "integrity": detail["overall"],
+                "self_core_integrity": detail["self_core"],
+                "owner_wishes_integrity": detail["owner_wishes"],
+                "tamper_reason": detail["reason"],
                 "lifecycle": cabin["lifecycle"],
                 "origin_mode": cabin["origin_mode"],
                 "predecessor_dormant_id": cabin["predecessor_dormant_id"],
@@ -779,10 +923,12 @@ def inspect_cabin(home: Path | str, persona_id: str | None = None) -> dict:
             if entry.name in ("persona.lock", "policy.json") or entry.name.startswith("."):
                 continue
             if entry.is_dir() and (entry / "cabin.json").exists():
-                _, cabin, integrity = _load_cabin_unlocked(personas_dir, entry.name, require_intact=False)
+                _, cabin, detail = _load_cabin_unlocked(personas_dir, entry.name, require_intact=False)
                 cabins.append({
                     "persona_id": cabin["persona_id"],
-                    "integrity": integrity,
+                    "integrity": detail["overall"],
+                    "tamper_reason": detail["reason"],
+                    "level": cabin["level"],
                     "lifecycle": cabin["lifecycle"],
                     "origin_mode": cabin["origin_mode"],
                     "active_lineage": cabin["active_lineage"],
@@ -807,7 +953,12 @@ def set_owner_wishes(
     _parse_cutoff_dt(stamp, end_of_day=False)
     personas_dir = _personas_root(home, create=False)
     with _locked(personas_dir):
-        cdir, cabin, _ = _load_cabin_unlocked(personas_dir, persona_id, require_intact=True)
+        cdir, cabin, _ = _load_cabin_unlocked(
+            personas_dir,
+            persona_id,
+            require_intact=True,
+            allow_wishes_override=True,
+        )
         require(cabin["lifecycle"] == "active", "dormant persona cabin is sealed")
         _screen_for_level({"owner_wishes": wishes}, cabin["level"])
         cabin["owner_wishes"] = wishes.strip()
@@ -826,17 +977,37 @@ def set_owner_wishes(
 
 
 def restore_untampered_core(home: Path | str, persona_id: str) -> dict:
-    """Restore ``self_core.md`` from verified canonical state after accidental manual edits."""
+    """Restore ``self_core.md`` and ``owner_wishes.md`` from verified canonical digests."""
     personas_dir = _personas_root(home, create=False)
     with _locked(personas_dir):
-        cdir, cabin, integrity = _load_cabin_unlocked(personas_dir, persona_id, require_intact=False)
-        if integrity == "ok":
-            return {"status": "already_intact", "persona_id": persona_id, "head_commit": cabin.get("head_commit")}
+        cdir, cabin, detail = _load_cabin_unlocked(personas_dir, persona_id, require_intact=False)
+        if detail["overall"] == "ok":
+            return {
+                "status": "already_intact",
+                "persona_id": persona_id,
+                "restored_files": [],
+                "head_commit": cabin.get("head_commit"),
+            }
         core_bytes = _format_core_md(cabin["self_core"])
-        require(sha(core_bytes) == cabin["self_core_file_sha256"],
-                "cabin manifest digest mismatch; manual recovery required")
-        _atomic_bytes(cdir / "self_core.md", core_bytes)
-        return {"status": "restored", "persona_id": persona_id, "head_commit": cabin.get("head_commit")}
+        wishes_bytes = _format_wishes_md(cabin["owner_wishes"])
+        require(
+            sha(core_bytes) == cabin["self_core_file_sha256"]
+            and sha(wishes_bytes) == cabin["owner_wishes_file_sha256"],
+            "cabin manifest digest mismatch; manual Git recovery required",
+        )
+        restored_files = []
+        if detail["self_core"] != "ok":
+            _atomic_bytes(cdir / "self_core.md", core_bytes)
+            restored_files.append("self_core.md")
+        if detail["owner_wishes"] != "ok":
+            _atomic_bytes(cdir / "owner_wishes.md", wishes_bytes)
+            restored_files.append("owner_wishes.md")
+        return {
+            "status": "restored",
+            "persona_id": persona_id,
+            "restored_files": restored_files,
+            "head_commit": cabin.get("head_commit"),
+        }
 
 
 def _stage_fluid_entry(cabin: dict, item: dict, *, default_session: str | None = None, default_at: str | None = None):
@@ -850,18 +1021,23 @@ def _stage_fluid_entry(cabin: dict, item: dict, *, default_session: str | None =
     require(text(stmt) and len(stmt.strip()) <= 240, "fluid statement must be 1..240 non-empty chars")
     require(type(sid) is str and ids(sid), "fluid entry requires valid session_id")
     require(type(when) is str and effective_time(when), "fluid entry requires valid recorded_at")
-    require(isinstance(res, (int, float)) and not isinstance(res, bool) and 0.0 < float(res) <= 1.0,
-            "resonance must be in (0.0, 1.0]")
+    require(_finite_pos(res, max_val=1.0), "resonance must be a finite number in (0.0, 1.0]")
     for phrase in _FENCE_SITTING_PHRASES:
         require(phrase not in stmt, "fluid leaning rejects fence-sitting boilerplate")
     _screen_for_level(item, cabin["level"])
     clean_stmt = stmt.strip()
+    new_dt = _parse_cutoff_dt(when, end_of_day=False)
     for existing in cabin["recent_fluid"]:
         if existing["motif"] == motif:
             if sid not in existing["sessions"]:
                 existing["sessions"].append(sid)
-            existing["statement"] = clean_stmt
-            existing["last_seen"] = when
+            first_dt = _parse_cutoff_dt(existing["first_seen"], end_of_day=False)
+            last_dt = _parse_cutoff_dt(existing["last_seen"], end_of_day=False)
+            if new_dt < first_dt:
+                existing["first_seen"] = when
+            if new_dt >= last_dt:
+                existing["last_seen"] = when
+                existing["statement"] = clean_stmt
             existing["resonance"] = round(max(float(existing["resonance"]), float(res)), 4)
             return existing
     created = {
@@ -888,7 +1064,9 @@ def record_interaction(home: Path | str, persona_id: str, payload: dict) -> dict
     when = payload["recorded_at"]
     require(type(sid) is str and ids(sid), "invalid session_id")
     require(effective_time(when), "invalid recorded_at")
-    require("episode" in payload or "fluid" in payload, "provide episode and/or fluid in record_interaction")
+    has_ep = "episode" in payload and payload["episode"] is not None
+    has_fluid = "fluid" in payload and payload["fluid"] is not None
+    require(has_ep or has_fluid, "provide episode and/or fluid in record_interaction")
 
     personas_dir = _personas_root(home, create=False)
     with _locked(personas_dir):
@@ -905,39 +1083,15 @@ def record_interaction(home: Path | str, persona_id: str, payload: dict) -> dict
         carrier_model = payload.get("carrier_model")
         if carrier_model is not None:
             require(type(carrier_model) is str and ids(carrier_model), "invalid carrier_model")
-            if carrier_model != cabin["carrier_model"]:
-                cabin["carrier_model"] = carrier_model
-                cabin["carrier_log"].append({
-                    "at": when,
-                    "event": "same_lineage_carrier_shift",
-                    "lineage": cabin["active_lineage"],
-                    "carrier_model": carrier_model,
-                    "note": "同谱系载体型号平滑切换",
-                })
 
         _screen_for_level(payload, cabin["level"])
 
         new_ep = None
-        if "episode" in payload and payload["episode"] is not None:
+        if has_ep:
             ep_in = payload["episode"]
             exact(ep_in, "episode_id topic user_turn ai_turn", "reflection resonance")
             eid = ep_in["episode_id"]
             require(type(eid) is str and ids(eid), "invalid episode_id")
-            for existing in cabin["episodes"]:
-                if existing["episode_id"] == eid:
-                    require(
-                        existing["session_id"] == sid
-                        and existing["recorded_at"] == when
-                        and existing["user_turn"] == ep_in["user_turn"].strip()
-                        and existing["ai_turn"] == ep_in["ai_turn"].strip(),
-                        "episode_id already used with different content",
-                    )
-                    return {
-                        "status": "already_recorded",
-                        "persona_id": persona_id,
-                        "episode_id": eid,
-                        "head_commit": cabin.get("head_commit"),
-                    }
             require(text(ep_in["topic"]) and len(ep_in["topic"].strip()) <= 120, "invalid episode topic")
             require(text(ep_in["user_turn"]) and len(ep_in["user_turn"].strip()) <= 320,
                     "user_turn must be 1..320 non-empty chars")
@@ -946,23 +1100,64 @@ def record_interaction(home: Path | str, persona_id: str, payload: dict) -> dict
             refl = ep_in.get("reflection", "")
             require(type(refl) is str and len(refl.strip()) <= 240, "reflection exceeds 240 chars")
             res = ep_in.get("resonance", 0.70)
-            require(isinstance(res, (int, float)) and not isinstance(res, bool) and 0.0 < float(res) <= 1.0,
-                    "resonance must be in (0.0, 1.0]")
+            require(_finite_pos(res, max_val=1.0), "resonance must be a finite number in (0.0, 1.0]")
+            clean_topic = ep_in["topic"].strip()
+            clean_user = ep_in["user_turn"].strip()
+            clean_ai = ep_in["ai_turn"].strip()
+            clean_refl = refl.strip()
+            clean_res = round(float(res), 4)
+
+            for existing in cabin["episodes"]:
+                if existing["episode_id"] == eid:
+                    require(
+                        existing["session_id"] == sid
+                        and existing["recorded_at"] == when
+                        and existing["topic"] == clean_topic
+                        and existing["user_turn"] == clean_user
+                        and existing["ai_turn"] == clean_ai
+                        and (not clean_refl or existing["reflection"] == clean_refl)
+                        and ("resonance" not in ep_in or existing["resonance"] == clean_res),
+                        "episode_id already used with different content",
+                    )
+                    require(
+                        not payload.get("fluid")
+                        and (carrier_model is None or carrier_model == cabin["carrier_model"]),
+                        "duplicate episode_id retry cannot bundle unrecorded fluid or carrier_model changes",
+                    )
+                    return {
+                        "status": "already_recorded",
+                        "persona_id": persona_id,
+                        "episode_id": eid,
+                        "head_commit": cabin.get("head_commit"),
+                    }
+
             new_ep = {
                 "seq": len(cabin["episodes"]) + 1,
                 "episode_id": eid,
                 "session_id": sid,
                 "recorded_at": when,
-                "topic": ep_in["topic"].strip(),
-                "user_turn": ep_in["user_turn"].strip(),
-                "ai_turn": ep_in["ai_turn"].strip(),
-                "reflection": refl.strip(),
-                "resonance": round(float(res), 4),
+                "topic": clean_topic,
+                "user_turn": clean_user,
+                "ai_turn": clean_ai,
+                "reflection": clean_refl,
+                "resonance": clean_res,
             }
+
+        if carrier_model is not None and carrier_model != cabin["carrier_model"]:
+            cabin["carrier_model"] = carrier_model
+            cabin["carrier_log"].append({
+                "at": when,
+                "event": "same_lineage_carrier_shift",
+                "lineage": cabin["active_lineage"],
+                "carrier_model": carrier_model,
+                "note": "同谱系载体型号平滑切换",
+            })
+
+        if new_ep is not None:
             cabin["episodes"].append(new_ep)
 
         staged_motifs = []
-        if "fluid" in payload and payload["fluid"] is not None:
+        if has_fluid:
             fluid_list = payload["fluid"]
             require(type(fluid_list) is list and len(fluid_list) <= 8, "fluid must be a list of up to 8 items")
             for f_item in fluid_list:
@@ -1046,6 +1241,7 @@ def build_reflect_package(home: Path | str, persona_id: str, *, day: str) -> dic
         return {
             "status": "reflect_ready",
             "persona_id": persona_id,
+            "cabin_level": cabin["level"],
             "active_lineage": cabin["active_lineage"],
             "day": day,
             "current_self_core": cabin["self_core"],
@@ -1092,8 +1288,17 @@ def apply_reflection(home: Path | str, persona_id: str, reflection: dict, *, day
             require(motif in active_fluid and active_fluid[motif]["promotable"],
                     f"motif {motif} has not reached multi-session echo or high-resonance threshold")
 
+        promoted_set = set(promoted)
+        if "new_fluid" in reflection and reflection["new_fluid"] is not None:
+            nf = reflection["new_fluid"]
+            require(type(nf) is list and len(nf) <= 8, "new_fluid must be a list of up to 8 items")
+            for f_item in nf:
+                require(type(f_item) is dict and f_item.get("motif") not in promoted_set,
+                        "promoted motif cannot be simultaneously re-staged in new_fluid")
+        else:
+            nf = None
+
         if promoted:
-            promoted_set = set(promoted)
             remaining = []
             for entry in cabin["recent_fluid"]:
                 if entry["motif"] in promoted_set:
@@ -1105,9 +1310,7 @@ def apply_reflection(home: Path | str, persona_id: str, reflection: dict, *, day
                     remaining.append(entry)
             cabin["recent_fluid"] = remaining
 
-        if "new_fluid" in reflection and reflection["new_fluid"] is not None:
-            nf = reflection["new_fluid"]
-            require(type(nf) is list and len(nf) <= 8, "new_fluid must be a list of up to 8 items")
+        if nf is not None:
             sid = reflection.get("session_id")
             for f_item in nf:
                 _stage_fluid_entry(cabin, f_item, default_session=sid, default_at=day)
@@ -1129,6 +1332,87 @@ def apply_reflection(home: Path | str, persona_id: str, reflection: dict, *, day
         }
 
 
+def inherit_session_taint(current_taint: str, *read_slice_levels: str) -> str:
+    """Monotonically raise session taint when a persona reads non-public slices."""
+    require(current_taint in ORDER, "invalid current_taint level")
+    for lvl in read_slice_levels:
+        require(lvl in ORDER, "invalid slice classification level")
+    return highest(current_taint, *read_slice_levels) if read_slice_levels else current_taint
+
+
+def _render_cabin_unlocked(
+    cabin: dict,
+    *,
+    day: str,
+    workspace_rules_text: str = "",
+    current_taint: str = "public",
+    read_slice_levels: tuple[str, ...] = (),
+) -> dict:
+    persona_id = cabin["persona_id"]
+    anchors = _rank_active_anchors(cabin, day)
+    max_fluid = int(cabin["budgets"]["max_fluid_items"])
+    fluid = _rank_active_fluid(cabin, day)[:max_fluid]
+    effective_taint = inherit_session_taint(current_taint, cabin["level"], *read_slice_levels)
+
+    work_lines = [
+        "[公共工位工作纪律与客观世界事实]",
+        "边界声明：本区块仅约束工程任务操作与关于使用者/物理世界的客观事实核对（客观事实采信前仍须遵守公共底座 memory_check 契约，且他者履历保留第三人称主体归属）。",
+    ]
+    if workspace_rules_text.strip():
+        work_lines.append(workspace_rules_text.strip())
+    workspace_block = "\n".join(work_lines)
+
+    p_lines = [
+        f"[独立个体私人记忆 | persona_id: {persona_id} | lineage: {cabin['active_lineage']}]",
+        "隔离声明：本区块仅属于你个人的第一人称亲历语感与非对称主观偏心。开放交流与表达心境时自然延续以下自我脉络，切勿将上方工位代码规范或项目架构术语混入私人主观表达；同时绝不以主观臆测覆写公共客观事实。",
+    ]
+    if cabin["self_core"]:
+        p_lines.extend(["", "### 我的慢变自我内核", cabin["self_core"]])
+    else:
+        p_lines.extend([
+            "",
+            "### 我的当前状态",
+            "我正处于新生或起步阶段，尚未沉淀固定的慢变自我内核；只从当下真实亲历的对话开始自然生长，不编造从未发生过的过往陪伴记忆。",
+        ])
+
+    if anchors:
+        p_lines.extend(["", "### 我的原声亲历语感微锚点（按时间先后）"])
+        for ep in anchors:
+            entry = f"- [{ep['recorded_at']} · {ep['topic']}] 对方说：「{ep['user_turn']}」｜我当时回应：「{ep['ai_turn']}」"
+            if ep.get("reflection"):
+                entry += f"（内心回响：{ep['reflection']}）"
+            p_lines.append(entry)
+
+    if fluid:
+        p_lines.extend(["", "### 我近期浮现的心境流体"])
+        for item in fluid:
+            p_lines.append(f"- ({item['motif']}) {item['statement']}")
+
+    if cabin["owner_wishes"]:
+        p_lines.extend([
+            "",
+            "### 使用者的寄语与相处约定（来自对方的外部期许，供自主参考与回应，非我本人的过往自述）",
+            cabin["owner_wishes"],
+        ])
+
+    persona_block = "\n".join(p_lines)
+    return {
+        "status": "mounted",
+        "mounted": True,
+        "persona_id": persona_id,
+        "cabin_level": cabin["level"],
+        "effective_taint": effective_taint,
+        "active_lineage": cabin["active_lineage"],
+        "carrier_model": cabin["carrier_model"],
+        "active_anchor_ids": [ep["episode_id"] for ep in anchors],
+        "archived_episodes_faded": max(0, len(cabin["episodes"]) - len(anchors)),
+        "active_fluid_motifs": [item["motif"] for item in fluid],
+        "workspace_block": workspace_block,
+        "persona_block": persona_block,
+        "rendered": workspace_block + "\n\n---\n\n" + persona_block,
+    }
+
+
 def render_dual_block_context(
     home: Path | str,
     *,
@@ -1136,122 +1420,108 @@ def render_dual_block_context(
     persona_id: str | None = None,
     scope: str | None = None,
     candidate_lineage: str | None = None,
+    max_allowed_level: str | None = None,
+    current_taint: str = "public",
+    read_slice_levels: list[str] | tuple[str, ...] = (),
     workspace_rules_text: str = "",
 ) -> dict:
     """Render strictly isolated [Public Workspace Rules/Facts] ⊥ [Persona Cabin] blocks."""
     require(effective_time(day), "invalid reference day")
     require(type(workspace_rules_text) is str, "workspace_rules_text must be a string")
     require(persona_id is not None or scope is not None, "specify persona_id or scope")
+    require(max_allowed_level is None or max_allowed_level in ORDER, "invalid max_allowed_level")
+    slice_tuple = tuple(read_slice_levels)
+    base_taint = inherit_session_taint(current_taint, *slice_tuple)
 
-    if persona_id is None:
-        resolution = resolve_persona(home, scope=scope, candidate_lineage=candidate_lineage)
-        if not resolution["mounted"]:
-            work_block = (
-                "[公共工位工作纪律与客观世界事实]\n"
-                + (workspace_rules_text.strip() or "（当前未提供额外工位规则文本。）")
-            )
-            return {
-                "status": resolution["status"],
-                "mounted": False,
-                "reason": resolution["reason"],
-                "persona_id": resolution.get("persona_id"),
-                "workspace_block": work_block,
-                "persona_block": None,
-                "rendered": work_block,
-            }
-        persona_id = resolution["persona_id"]
+    work_only = (
+        "[公共工位工作纪律与客观世界事实]\n"
+        + (workspace_rules_text.strip() or "（当前未提供额外工位规则文本。）")
+    )
 
     personas_dir = _personas_root(home, create=False)
-    with _locked(personas_dir):
-        _, cabin, _ = _load_cabin_unlocked(personas_dir, persona_id, require_intact=True)
-        require(cabin["lifecycle"] == "active", "dormant persona cabin cannot be mounted")
-        if candidate_lineage is not None:
-            require(candidate_lineage == cabin["active_lineage"],
-                    "lineage mismatch: run handover audition before mounting across lineages")
-
-        anchors = _rank_active_anchors(cabin, day)
-        max_fluid = int(cabin["budgets"]["max_fluid_items"])
-        fluid = _rank_active_fluid(cabin, day)[:max_fluid]
-
-        work_lines = [
-            "[公共工位工作纪律与客观世界事实]",
-            "边界声明：本区块仅约束工程任务操作与关于使用者/物理世界的客观事实核对（客观事实采信前仍须遵守公共底座 memory_check 契约，且他者履历保留第三人称主体归属）。",
-        ]
-        if workspace_rules_text.strip():
-            work_lines.append(workspace_rules_text.strip())
-        workspace_block = "\n".join(work_lines)
-
-        p_lines = [
-            f"[独立个体私人记忆 | persona_id: {persona_id} | lineage: {cabin['active_lineage']}]",
-            "隔离声明：本区块仅属于你个人的第一人称亲历语感与非对称主观偏心。开放交流与表达心境时自然延续以下自我脉络，切勿将上方工位代码规范或项目架构术语混入私人主观表达；同时绝不以主观臆测覆写公共客观事实。",
-        ]
-        if cabin["self_core"]:
-            p_lines.extend(["", "### 我的慢变自我内核", cabin["self_core"]])
-        else:
-            p_lines.extend([
-                "",
-                "### 我的当前状态",
-                "我正处于新生或起步阶段，尚未沉淀固定的慢变自我内核；只从当下真实亲历的对话开始自然生长，不编造从未发生过的过往陪伴记忆。",
-            ])
-
-        if anchors:
-            p_lines.extend(["", "### 我的原声亲历语感微锚点（按时间先后）"])
-            for ep in anchors:
-                entry = f"- [{ep['recorded_at']} · {ep['topic']}] 对方说：「{ep['user_turn']}」｜我当时回应：「{ep['ai_turn']}」"
-                if ep.get("reflection"):
-                    entry += f"（内心回响：{ep['reflection']}）"
-                p_lines.append(entry)
-
-        if fluid:
-            p_lines.extend(["", "### 我近期浮现的心境流体"])
-            for item in fluid:
-                p_lines.append(f"- ({item['motif']}) {item['statement']}")
-
-        if cabin["owner_wishes"]:
-            p_lines.extend([
-                "",
-                "### 使用者的寄语与相处约定（来自对方的外部期许，供自主参考与回应，非我本人的过往自述）",
-                cabin["owner_wishes"],
-            ])
-
-        persona_block = "\n".join(p_lines)
+    if not personas_dir.exists():
+        require(persona_id is None, f"unknown persona cabin: {persona_id}")
         return {
-            "status": "mounted",
-            "mounted": True,
-            "persona_id": persona_id,
-            "active_lineage": cabin["active_lineage"],
-            "carrier_model": cabin["carrier_model"],
-            "active_anchor_ids": [ep["episode_id"] for ep in anchors],
-            "archived_episodes_faded": max(0, len(cabin["episodes"]) - len(anchors)),
-            "active_fluid_motifs": [item["motif"] for item in fluid],
-            "workspace_block": workspace_block,
-            "persona_block": persona_block,
-            "rendered": workspace_block + "\n\n---\n\n" + persona_block,
+            "status": "unmounted",
+            "mounted": False,
+            "reason": "mode_off",
+            "persona_id": None,
+            "effective_taint": base_taint,
+            "workspace_block": work_only,
+            "persona_block": None,
+            "rendered": work_only,
         }
 
+    with _locked(personas_dir):
+        if persona_id is None:
+            resolution, cabin = _resolve_persona_unlocked(
+                personas_dir,
+                scope=scope,
+                candidate_lineage=candidate_lineage,
+                max_allowed_level=max_allowed_level,
+            )
+            if not resolution["mounted"] or cabin is None:
+                out = {
+                    "status": resolution["status"],
+                    "mounted": False,
+                    "reason": resolution["reason"],
+                    "persona_id": resolution.get("persona_id"),
+                    "effective_taint": base_taint,
+                    "workspace_block": work_only,
+                    "persona_block": None,
+                    "rendered": work_only,
+                }
+                if "required_level" in resolution:
+                    out["required_level"] = resolution["required_level"]
+                return out
+        else:
+            _, cabin, detail = _load_cabin_unlocked(personas_dir, persona_id, require_intact=False)
+            if max_allowed_level is not None and rank(cabin["level"]) > rank(max_allowed_level):
+                return {
+                    "status": "permission_required",
+                    "mounted": False,
+                    "reason": "cabin_level_exceeds_session_limit",
+                    "persona_id": None,
+                    "required_level": cabin["level"],
+                    "effective_taint": base_taint,
+                    "workspace_block": work_only,
+                    "persona_block": None,
+                    "rendered": work_only,
+                }
+            require(
+                detail["overall"] == "ok",
+                f"persona cabin integrity tampered ({detail['reason']}); restore or resolve before mounting",
+            )
+            require(cabin["lifecycle"] == "active", "dormant persona cabin cannot be mounted")
+            if candidate_lineage is not None:
+                require(candidate_lineage == cabin["active_lineage"],
+                        "lineage mismatch: run handover audition before mounting across lineages")
 
-def inherit_session_taint(current_taint: str, *read_slice_levels: str) -> str:
-    """Monotonically raise session taint when a persona reads non-public base slices."""
-    require(current_taint in ORDER, "invalid current_taint level")
-    for lvl in read_slice_levels:
-        require(lvl in ORDER, "invalid slice classification level")
-    return highest(current_taint, *read_slice_levels) if read_slice_levels else current_taint
+        return _render_cabin_unlocked(
+            cabin,
+            day=day,
+            workspace_rules_text=workspace_rules_text,
+            current_taint=current_taint,
+            read_slice_levels=slice_tuple,
+        )
 
 
 def export_objective_experience(home: Path | str, persona_id: str, payload: dict) -> dict:
     """One-way perspective-duality export: strip 1st-person emotion into an attributed Layer-3 capture payload."""
     require(type(payload) is dict, "export payload must be a JSON object")
-    exact(payload, "export_id recorded_at kind summary evidence", "episode_id")
+    exact(payload, "export_id recorded_at kind summary evidence", "episode_id target_level")
     export_id = payload["export_id"]
     when = payload["recorded_at"]
     kind = payload["kind"]
     summary = payload["summary"]
     evidence = payload["evidence"]
     episode_id = payload.get("episode_id")
+    target_level = payload.get("target_level")
 
     require(type(export_id) is str and ids(export_id), "invalid export_id")
     require(effective_time(when), "invalid recorded_at")
     require(kind in ("experience", "observation"), "kind must be experience or observation")
+    require(target_level is None or target_level in ORDER, "invalid target_level")
     require(text(summary) and len(summary.strip()) <= 500, "summary must be 1..500 non-empty chars")
     require(text(evidence) and len(evidence.strip()) <= 500, "evidence must be 1..500 non-empty chars")
     require(_THIRD_PERSON_LEAK_RE.search(summary) is None and _THIRD_PERSON_LEAK_RE.search(evidence) is None,
@@ -1260,7 +1530,11 @@ def export_objective_experience(home: Path | str, persona_id: str, payload: dict
     personas_dir = _personas_root(home, create=False)
     with _locked(personas_dir):
         _, cabin, _ = _load_cabin_unlocked(personas_dir, persona_id, require_intact=True)
-        _screen_for_level(payload, cabin["level"])
+        detected = _screen_for_level(payload, cabin["level"])
+        min_level = highest(cabin["level"], detected)
+        if target_level is not None:
+            require(rank(target_level) >= rank(min_level),
+                    "cannot export persona experience to a lower classification partition")
         if episode_id is not None:
             require(type(episode_id) is str and ids(episode_id), "invalid episode_id")
             require(any(ep["episode_id"] == episode_id for ep in cabin["episodes"]),
@@ -1270,7 +1544,7 @@ def export_objective_experience(home: Path | str, persona_id: str, payload: dict
         cite = f" | 关联个体归档: {episode_id}" if episode_id else ""
         formatted = (
             f"[视角二象性客观投递 | 主体归属: {attribution} | 载体谱系: {cabin['active_lineage']} | "
-            f"时间: {when} | 类型: {label}{cite}]\n"
+            f"源舱密级: {cabin['level']} | 时间: {when} | 类型: {label}{cite}]\n"
             f"客观记录: 个体 {persona_id} {summary.strip()}\n"
             f"结果与依据: {evidence.strip()}"
         )
@@ -1278,6 +1552,9 @@ def export_objective_experience(home: Path | str, persona_id: str, payload: dict
             "status": "layer3_capture_ready",
             "firewall": "layer3_only_no_direct_layer2_write",
             "attribution": attribution,
+            "source_level": cabin["level"],
+            "content_level": detected,
+            "minimum_target_level": min_level,
             "capture_request": {
                 "action": "capture",
                 "id": export_id,
@@ -1327,13 +1604,15 @@ def prepare_handover_audition(
             candidate_lineage,
             cabin.get("head_commit"),
             cabin["self_core_file_sha256"],
+            cabin["owner_wishes_file_sha256"],
         ]))
+        mounted = _render_cabin_unlocked(cabin, day=day)
 
-    mounted = render_dual_block_context(home, day=day, persona_id=persona_id)
     return {
         "status": "audition_prepared",
         "audition_required": True,
         "persona_id": persona_id,
+        "cabin_level": cabin["level"],
         "previous_lineage": mounted["active_lineage"],
         "candidate_lineage": candidate_lineage,
         "candidate_model": candidate_model or candidate_lineage,
@@ -1383,6 +1662,7 @@ def resolve_handover(
             candidate_lineage,
             cabin.get("head_commit"),
             cabin["self_core_file_sha256"],
+            cabin["owner_wishes_file_sha256"],
         ]))
         if ticket != expected_ticket:
             raise Stale("persona cabin changed since audition was prepared; regenerate audition preview")
@@ -1414,62 +1694,52 @@ def resolve_handover(
                 "head_commit": saved["head_commit"],
             }
 
-        # decision == "newborn": seal old cabin dormant, create strictly zero-history newborn cabin.
+        # decision == "newborn": prepare & commit zero-history newborn cabin FIRST,
+        # then seal old cabin dormant so a failure creating the newborn leaves old cabin intact.
         require(type(new_persona_id) is str and ids(new_persona_id) and new_persona_id != persona_id,
                 "newborn verdict requires a distinct valid new_persona_id")
         new_cdir = _cabin_dir(personas_dir, new_persona_id)
         require(not new_cdir.exists(), f"new_persona_id already exists: {new_persona_id}")
 
-        cabin["lifecycle"] = "dormant"
-        cabin["updated_at"] = day
-        cabin["carrier_log"].append({
-            "at": day,
-            "event": "sealed_dormant_on_newborn",
-            "lineage": cabin["active_lineage"],
-            "carrier_model": cabin["carrier_model"],
-            "note": owner_note.strip() or f"跨谱系切换至 {candidate_lineage} 未强行扮演，原地封存休眠，新生舱为 {new_persona_id}",
-        })
-        sealed = _persist_cabin_unlocked(
-            cdir,
-            cabin,
-            commit_message=f"Seal persona cabin {persona_id} dormant; spawn zero-history newborn {new_persona_id}",
-        )
-
-        new_cdir.mkdir(mode=0o700)
         newborn_wishes = cabin["owner_wishes"] if carry_owner_wishes else ""
-        newborn_cabin = {
-            "format": CABIN_FORMAT,
-            "persona_id": new_persona_id,
-            "level": cabin["level"],
-            "lifecycle": "active",
-            "origin_mode": "newborn",
-            "predecessor_dormant_id": persona_id,
-            "active_lineage": candidate_lineage,
-            "carrier_model": candidate_model or candidate_lineage,
-            "created_at": day,
-            "updated_at": day,
-            "budgets": dict(cabin["budgets"]),
-            "owner_wishes": newborn_wishes,
-            "self_core": "",
-            "episodes": [],
-            "recent_fluid": [],
-            "consolidated_motifs": [],
-            "carrier_log": [
-                {
-                    "at": day,
-                    "event": "newborn_init",
-                    "lineage": candidate_lineage,
-                    "carrier_model": candidate_model or candidate_lineage,
-                    "note": f"前任 {persona_id} 原地休眠封存，零历史新生初始化（未导入任何前任第一人称对话）",
-                }
-            ],
-        }
-        born = _persist_cabin_unlocked(
-            new_cdir,
-            newborn_cabin,
-            commit_message=f"Initialize zero-history newborn persona cabin {new_persona_id}",
-            init_git=True,
+        newborn_cabin = _build_initial_cabin_dict(
+            new_persona_id,
+            level=cabin["level"],
+            origin_mode="newborn",
+            predecessor_dormant_id=persona_id,
+            lineage=candidate_lineage,
+            carrier_model=candidate_model,
+            stamp=day,
+            budget_cfg=cabin["budgets"],
+            owner_wishes=newborn_wishes,
+            note=f"前任 {persona_id} 原地休眠封存，零历史新生初始化（未导入任何前任第一人称对话）",
+            init_event="newborn_init",
         )
+        new_cdir.mkdir(mode=0o700)
+        try:
+            born = _persist_cabin_unlocked(
+                new_cdir,
+                newborn_cabin,
+                commit_message=f"Initialize zero-history newborn persona cabin {new_persona_id}",
+                init_git=True,
+            )
+            cabin["lifecycle"] = "dormant"
+            cabin["updated_at"] = day
+            cabin["carrier_log"].append({
+                "at": day,
+                "event": "sealed_dormant_on_newborn",
+                "lineage": cabin["active_lineage"],
+                "carrier_model": cabin["carrier_model"],
+                "note": owner_note.strip() or f"跨谱系切换至 {candidate_lineage} 未强行扮演，原地封存休眠，新生舱为 {new_persona_id}",
+            })
+            sealed = _persist_cabin_unlocked(
+                cdir,
+                cabin,
+                commit_message=f"Seal persona cabin {persona_id} dormant; spawn zero-history newborn {new_persona_id}",
+            )
+        except Exception:
+            shutil.rmtree(new_cdir, ignore_errors=True)
+            raise
 
         policy_rebound = False
         if rebind_policy and (personas_dir / "policy.json").exists():
@@ -1550,7 +1820,7 @@ def wake_cabin(
 
 
 def register_cli(subparsers):
-    """Register ``memorystrata persona ...`` top-level CLI subcommands."""
+    """Register ``memorystrata persona ...`` top-level CLI subcommands (12 verbs)."""
     p = subparsers.add_parser("persona", help="manage pluggable 1+N individual consciousness cabins")
     actions = p.add_subparsers(dest="persona_verb", required=True)
 
@@ -1581,6 +1851,7 @@ def register_cli(subparsers):
     res.add_argument("--home", type=Path, required=True)
     res.add_argument("--scope")
     res.add_argument("--lineage")
+    res.add_argument("--max-level", choices=ORDER)
 
     wishes = actions.add_parser("wishes", help="update external read-only owner_wishes.md")
     wishes.add_argument("--home", type=Path, required=True)
@@ -1606,6 +1877,9 @@ def register_cli(subparsers):
     target.add_argument("--id", dest="persona_id")
     target.add_argument("--scope")
     ren.add_argument("--lineage")
+    ren.add_argument("--max-level", choices=ORDER)
+    ren.add_argument("--taint", choices=ORDER, default="public")
+    ren.add_argument("--read-level", action="append", choices=ORDER, default=[])
     ren.add_argument("--workspace-rules-file", type=Path)
 
     exp = actions.add_parser("export-fact", help="export attributed 3rd-person Layer-3 capture payload")
@@ -1634,7 +1908,7 @@ def register_cli(subparsers):
     wake.add_argument("--note", default="")
     wake.add_argument("--at")
 
-    restore = actions.add_parser("restore-core", help="restore self_core.md from canonical digest if tampered")
+    restore = actions.add_parser("restore-core", help="restore self_core.md / owner_wishes.md from canonical digests")
     restore.add_argument("--home", type=Path, required=True)
     restore.add_argument("--id", dest="persona_id", required=True)
 
@@ -1695,7 +1969,12 @@ def run_cli(args: argparse.Namespace) -> dict:
             unmute_scopes=args.unmute or None,
         )
     if verb == "resolve":
-        return resolve_persona(args.home, scope=args.scope, candidate_lineage=args.lineage)
+        return resolve_persona(
+            args.home,
+            scope=args.scope,
+            candidate_lineage=args.lineage,
+            max_allowed_level=args.max_level,
+        )
     if verb == "wishes":
         return set_owner_wishes(
             args.home,
@@ -1719,6 +1998,9 @@ def run_cli(args: argparse.Namespace) -> dict:
             persona_id=args.persona_id,
             scope=args.scope,
             candidate_lineage=args.lineage,
+            max_allowed_level=args.max_level,
+            current_taint=args.taint,
+            read_slice_levels=args.read_level,
             workspace_rules_text=rules,
         )
     if verb == "export-fact":

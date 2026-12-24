@@ -74,6 +74,38 @@ class PersonaCabinTests(unittest.TestCase):
             },
         )
         self.assertEqual(dup["status"], "already_recorded")
+        # Duplicate episode_id with altered topic or bundled new fluid/carrier change must fail closed!
+        with self.assertRaises(Invalid):
+            persona.record_interaction(
+                self.home,
+                "companion-a",
+                {
+                    "session_id": "sess-01",
+                    "recorded_at": "2031-06-01T12:00:00Z",
+                    "episode": {
+                        "episode_id": "ep-rain",
+                        "topic": "被篡改的话题",
+                        "user_turn": "刚下完雨出门走了走，街上几乎没人。",
+                        "ai_turn": "我挺偏爱雨刚停那十几分钟，柏油路还亮着，连风都比平时慢半拍。",
+                    },
+                },
+            )
+        with self.assertRaises(Invalid):
+            persona.record_interaction(
+                self.home,
+                "companion-a",
+                {
+                    "session_id": "sess-01",
+                    "recorded_at": "2031-06-01T12:00:00Z",
+                    "episode": {
+                        "episode_id": "ep-rain",
+                        "topic": "雨停后的街灯",
+                        "user_turn": "刚下完雨出门走了走，街上几乎没人。",
+                        "ai_turn": "我挺偏爱雨刚停那十几分钟，柏油路还亮着，连风都比平时慢半拍。",
+                    },
+                    "fluid": [{"motif": "m.extra", "statement": "我不该被幂等早退静默吞掉。"}],
+                },
+            )
 
         # Git working tree inside the white-box cabin must remain 100% clean.
         git_status = subprocess.run(
@@ -183,17 +215,45 @@ class PersonaCabinTests(unittest.TestCase):
 
         status = persona.inspect_cabin(self.home, "companion-a")
         self.assertEqual(status["integrity"], "tampered")
+        self.assertEqual(status["self_core_integrity"], "tampered")
         resolved = persona.resolve_persona(self.home, scope="notes")
         self.assertFalse(resolved["mounted"])
         self.assertEqual(resolved["status"], "tampered")
         with self.assertRaises(Invalid):
             persona.render_dual_block_context(self.home, day="2031-06-02", persona_id="companion-a")
 
+        # Emergency shutoff to mode="off" or muting a scope MUST succeed even while a cabin is tampered!
+        off_cfg = persona.configure_policy(self.home, mode="off")
+        self.assertEqual(off_cfg["policy"]["mode"], "off")
+        self.assertEqual(persona.resolve_persona(self.home, scope="notes")["reason"], "mode_off")
+
         # Restoring verified canonical digest brings the cabin back online cleanly.
         restored = persona.restore_untampered_core(self.home, "companion-a")
         self.assertEqual(restored["status"], "restored")
+        self.assertEqual(restored["restored_files"], ["self_core.md"])
+        persona.configure_policy(self.home, mode="global", global_persona="companion-a")
         self.assertEqual(persona.inspect_cabin(self.home, "companion-a")["integrity"], "ok")
         self.assertTrue(persona.resolve_persona(self.home, scope="notes")["mounted"])
+
+        # Manual disk edits to owner_wishes.md are also detected (never silently clobbered),
+        # and can be formally adopted via set_owner_wishes or reverted via restore_untampered_core.
+        wishes_file = self.home / "personas" / "companion-a" / "owner_wishes.md"
+        wishes_file.write_text("# 手工编辑寄语\n未经命令写入的磁盘寄语。\n", encoding="utf-8")
+        w_status = persona.inspect_cabin(self.home, "companion-a")
+        self.assertEqual(w_status["integrity"], "tampered")
+        self.assertEqual(w_status["owner_wishes_integrity"], "tampered")
+        with self.assertRaises(Invalid):
+            persona.record_interaction(
+                self.home,
+                "companion-a",
+                {
+                    "session_id": "s-block",
+                    "recorded_at": "2031-06-02",
+                    "fluid": [{"motif": "m.test", "statement": "我不覆盖用户未提交的磁盘寄语改动。"}],
+                },
+            )
+        persona.set_owner_wishes(self.home, "companion-a", "正式提交后的寄语。", at="2031-06-02")
+        self.assertEqual(persona.inspect_cabin(self.home, "companion-a")["integrity"], "ok")
 
     def test_dual_speed_metabolism_anti_barnum_and_context_natural_decay(self):
         persona.create_cabin(
@@ -369,17 +429,39 @@ class PersonaCabinTests(unittest.TestCase):
             },
         )
 
-        # First-person unstripped text is rejected by perspective-duality export.
+        # First-person unstripped text (including CJK-adjacent '我'/'我的') is rejected by perspective-duality export.
+        for leak_sample in (
+            "我刚才测试管道时觉得很惊讶",
+            "在我的测试中发现问题",
+            "这是我刚才发现的",
+            "发现我的思路有误",
+            "刚才我认为不对",
+        ):
+            with self.subTest(leak_sample=leak_sample):
+                with self.assertRaises(Invalid):
+                    persona.export_objective_experience(
+                        ws_dir,
+                        "companion-a",
+                        {
+                            "export_id": "exp-bad",
+                            "recorded_at": "2031-06-01",
+                            "kind": "experience",
+                            "summary": leak_sample,
+                            "evidence": "客户端报错 Errno 22",
+                        },
+                    )
+        # Exporting from a private cabin to a lower public target_level is blocked.
         with self.assertRaises(Invalid):
             persona.export_objective_experience(
                 ws_dir,
                 "companion-a",
                 {
-                    "export_id": "exp-bad",
+                    "export_id": "exp-downgrade",
                     "recorded_at": "2031-06-01",
                     "kind": "experience",
-                    "summary": "我刚才测试管道时觉得很惊讶",
-                    "evidence": "客户端报错 Errno 22",
+                    "target_level": "public",
+                    "summary": "验证了自我校验摘要在命名管道下的表现",
+                    "evidence": "帧循环正常结束",
                 },
             )
 
@@ -414,12 +496,87 @@ class PersonaCabinTests(unittest.TestCase):
         # Ordinary local profile has raw_access=False, confirming persona never expands permissions.
         self.assertEqual(raw["status"], "denied")
 
-        # Monotonic taint propagation check.
+        # Monotonic taint propagation & session max_allowed_level gating check.
         t0 = persona.inherit_session_taint("public", "private")
         self.assertEqual(t0, "private")
         t1 = persona.inherit_session_taint(t0, "sensitive")
         self.assertEqual(t1, "sensitive")
         self.assertEqual(persona.inherit_session_taint(t1, "public"), "sensitive")
+
+        denied_mount = persona.render_dual_block_context(
+            ws_dir,
+            day="2031-06-01",
+            persona_id="companion-a",
+            max_allowed_level="public",
+        )
+        self.assertFalse(denied_mount["mounted"])
+        self.assertEqual(denied_mount["status"], "permission_required")
+        self.assertEqual(denied_mount["required_level"], "private")
+        self.assertIsNone(denied_mount["persona_block"])
+
+        allowed_mount = persona.render_dual_block_context(
+            ws_dir,
+            day="2031-06-01",
+            persona_id="companion-a",
+            max_allowed_level="private",
+            current_taint="public",
+            read_slice_levels=["private"],
+        )
+        self.assertTrue(allowed_mount["mounted"])
+        self.assertEqual(allowed_mount["effective_taint"], "private")
+
+        # Invalid bool / non-finite budgets and out-of-order fluid / re-staged promoted motif checks.
+        for bad_budgets in (
+            {"anchor_half_life_days": True},
+            {"fluid_half_life_days": float("inf")},
+            {"high_resonance": False},
+        ):
+            with self.subTest(bad_budgets=bad_budgets):
+                with self.assertRaises(Invalid):
+                    persona.create_cabin(
+                        ws_dir,
+                        "bad-budget-cabin",
+                        lineage="gemini-4",
+                        budgets=bad_budgets,
+                        at="2031-06-01",
+                    )
+                self.assertFalse((ws_dir / "personas" / "bad-budget-cabin").exists())
+
+        persona.record_interaction(
+            ws_dir,
+            "companion-a",
+            {
+                "session_id": "s2",
+                "recorded_at": "2031-06-05",
+                "fluid": [{"motif": "m.order", "statement": "我偏爱较晚这一条表达。", "resonance": 0.92}],
+            },
+        )
+        persona.record_interaction(
+            ws_dir,
+            "companion-a",
+            {
+                "session_id": "s0",
+                "recorded_at": "2031-06-02",
+                "fluid": [{"motif": "m.order", "statement": "我是乱序补录的旧表达。", "resonance": 0.50}],
+            },
+        )
+        pkg_ord = persona.build_reflect_package(ws_dir, "companion-a", day="2031-06-05")
+        self.assertEqual(pkg_ord["active_fluid"][0]["last_seen"], "2031-06-05")
+        self.assertEqual(pkg_ord["active_fluid"][0]["first_seen"], "2031-06-02")
+        self.assertIn("较晚这一条", pkg_ord["active_fluid"][0]["statement"])
+        with self.assertRaises(Invalid):
+            persona.apply_reflection(
+                ws_dir,
+                "companion-a",
+                {
+                    "lineage": "gemini-4",
+                    "new_self_core": "我偏爱较晚这一条慢节奏的表达。",
+                    "promoted_motifs": ["m.order"],
+                    "session_id": "s2",
+                    "new_fluid": [{"motif": "m.order", "statement": "我不该同批又回到流体层。"}],
+                },
+                day="2031-06-05",
+            )
 
     def test_two_tier_handover_audition_adopt_newborn_anti_brainwashing_and_wake(self):
         persona.create_cabin(self.home, "companion-a", lineage="gemini-4", at="2031-06-01")
