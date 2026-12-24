@@ -243,3 +243,10 @@ python3 -I memorystrata.pyz project triage --home "$HOME/strata-test" --scope ex
 若宿主**本来就有**受信调度器，可在构造 `Client(..., triage_source=...)` 时提供只读回调，再以该客户端启动现有 stdio 服务。回调接收获准的作用域、密级和当前发布版本，只能返回该版本绑定的 `(发布版本, triage.Policy, cards, deliveries)`，或以 `None` 表示没有可信输入。策略需由操作方明确设置；卡片投影与实际普通投递记录必须完整、同步且仅属于获准分区；核实无投递才可传空序列。缺项不推算、旧版本不可用。请求端的 `cap` 只能收紧受信配额；已用配额、疲劳降频和紧急通道按原核心计算。这里没有安装调度器、计费、发送、回执写入或自动复核功能。
 
 两种报告都**不签发采信凭条**。遇 `denied`、`unverified` 或未知时不执行；即使报告成功，采用某项事实仍需原有的 `memory_read` 和 `memory_check` 得到当前的 `ready`。
+
+### 事务路标、复合综合与多作用域挂载（MCP / JSON Lines）
+
+- 普通单 `private` 工作区的已授权处理连接可用 `loop_phase(task, day)`。只读取本作用域显式命名的任务，不查询历史或返回正文、缺项名、凭条。可用时返回 `status: navigation_only`、`navigation_only: true` 与 `phase`；缺项、待核或争议不回旧阶段。路标不是事实，不会结案或推进任务。所有者操作（包括 `prepare_transition`）不是协议工具。
+- 复合综合只支持[受信本地所有者接口](synthesis.md)；`read_page`、`prepare_page` 不注册为模型工具，不能通过请求探测页面是否存在，也不能把综合页当成采信凭据。
+- 已有的宿主侧同密级挂载 API 保持不变。只有可信代码构造 `Client(..., mount_scopes=("unit","reference"))` 时才可启用协议挂载；须是从主作用域开始、全部获准的有序元组，与现行 profile、活跃性、同级和污点校验逐项相交。普通 `project serve` / `project mcp` 默认不开，不能在线申报授权、追加成员、修改 profile 或升级密级。仅限普通单 `private` 处理连接；不适用于 protected/混级。
+- `mount_start(day)` 返回 `selected` 的导航切片；`mount_refresh(snapshot, day)` 重验整组；`mount_read(snapshot, member, anchor, day)` 按绑定顺序从 **0** 开始选成员；`mount_check(snapshot, pin, day)` 才可重验该次读取。MCP 工具名统一加 `memory_`。句柄、pin 绑定原连接与快照，发布变动/撤权时停止，不用旧值，不跨接普通 `check`。以上均无写入或授予权限的能力。离线协议验收不等于真实宿主、GUI 或真实业务验收。
