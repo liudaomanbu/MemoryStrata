@@ -69,14 +69,24 @@
 
 ## 5. 蓝图 ↔ 当前代码库映射与现状缺口
 
+本表描述当前已合入的核心与适配契约（截至 #283 合入），不把路线规划当成实现，也不以单元测试或协议合成通过替代真实使用。
+
 | 蓝图能力域 | 当前代码实现 | 状态与待补齐缺口（对应 [Issue #196](https://github.com/liudaomanbu/MemoryStrata/issues/196)） |
 | :--- | :--- | :--- |
-| **Markdown + Git 账本、双时序、原子发布、勘误与迁移** | [ledger.py](../memorystrata/ledger.py)、[journal.py](../memorystrata/journal.py)、[git_bridge.py](../memorystrata/git_bridge.py)、[authority.py](../memorystrata/authority.py)、[storage.py](../memorystrata/storage.py) | **稳固**：已验证乱序/迟到重放、双时钟回看、Git 原子发布与 SQLite 迁移。 |
-| **密级隔离、会话污点、出站检查与权限提示** | [security.py](../memorystrata/security.py)、[access.py](../memorystrata/access.py)、[isolation.py](../memorystrata/isolation.py) | **稳固**：已具备单机分区隔离、污点单调上升与越界阻断。 |
-| **确权、人工终审保护、校准重算与恢复** | [book.py](../memorystrata/book.py)、[operator.py](../memorystrata/operator.py)、[calibration.py](../memorystrata/calibration.py)、[measurement.py](../memorystrata/measurement.py)、[recovery.py](../memorystrata/recovery.py) | **稳固**：核心裁决、人工终审与备份恢复链路完整；独立样本校准与正式参数仍待实测。 |
-| **层 1 启动切片、工作记忆交接与任务生命周期** | [context.py](../memorystrata/context.py)、[tasks.py](../memorystrata/tasks.py)、[workspace.py](../memorystrata/workspace.py) | **良好**：5 字段交接与快照重验已就位；PR #179 补齐精确任务启动。 |
-| **中立传输协议层（stdio MCP / JSON Lines）** | [transport.py](../memorystrata/transport.py)、[client.py](../memorystrata/client.py) | **良好**：保持 LLM/Harness 无关，是问题 2 的中立核心底座。 |
-| **问题 2 · 跨 Harness 适配层与生命周期钩子** | [project_cli.py](../memorystrata/project_cli.py)、[hook.py](../memorystrata/hook.py)、[compaction.py](../memorystrata/compaction.py)、[codex-host.yml](../.github/workflows/codex-host.yml) | **核心缺口**：目前仅适配 Codex（`connect --format codex/hooks`、Codex App Server 私有压缩事件、`accept_codex_host.py`）；Claude Code、Antigravity 等其他 Harness 适配与跨外壳双宿主真机交接为零。 |
-| **规则与技能开放化** | [workspace.py](../memorystrata/workspace.py)（当前内置于 `current.json`） | **缺口 + 小偏差**：尚未桥接开放规范 `AGENTS.md` / `.agents/skills/`（`SKILL.md`），且 `skills` 当前强制携带 `level`，与蓝图“规则与技能与密级解耦”原则不符。 |
-| **低摩擦消化、顺手核实与混合召回** | [worker.py](../memorystrata/worker.py)、[recall.py](../memorystrata/recall.py)、[intake.py](../memorystrata/intake.py) | **体验缺口**：`recall` 仍仅词面/2-gram 匹配，缺少语义检索；缺少前台对话顺手核实（通道 1）与读时自动按需触发消化闭环。 |
-| **人工控制面（vs. 孤立桌面应用）** | [console.py](../memorystrata/console.py)（核心）；`desktop/windows/`（**已冻结**） | **已纠偏冻结**：`desktop/windows/` 演变为无 AI/无 Harness 的独立应用线（PR #164），按 #196 冻结扩张并逐步清理其对核心的 CI/README 耦合；人工控制面统一收敛至核心工作区。 |
+| **Markdown + Git 权威账本、双时序、原子发布与恢复** | [ledger.py](../memorystrata/ledger.py)、[journal.py](../memorystrata/journal.py)、[git_bridge.py](../memorystrata/git_bridge.py)、[authority.py](../memorystrata/authority.py)、[storage.py](../memorystrata/storage.py)、[recovery.py](../memorystrata/recovery.py) | 已有确定性重放、原子发布、可追溯勘误、迁移与隔离恢复契约；真实库规模、连续使用成本与恢复时限仍需验证。SQLite 仍为派生索引或迁移输入。 |
+| **密级隔离、会话污点、出站检查与权限提示** | [security.py](../memorystrata/security.py)、[access.py](../memorystrata/access.py)、[isolation.py](../memorystrata/isolation.py)、[context.py](../memorystrata/context.py) | 已有获准分区路由、会话核验及多作用域挂载终检，禁止旧授权和越界内容；协议挂载默认关闭，仅可信构造已绑定成员的普通单 private 连接才开放只读 `mount_*`（不含 protected 或混级），句柄不跨连接。具体环境的真实隔离与外发控制须逐项验证。 |
+| **确权、人工终审保护与校准重算** | [book.py](../memorystrata/book.py)、[operator.py](../memorystrata/operator.py)、[calibration.py](../memorystrata/calibration.py)、[measurement.py](../memorystrata/measurement.py) | 已有候选/正式/争议态及已批准参数换版的原子重算；未知保持未知，自动结果不能撤销人工终审。独立样本和真实作用域的可信度校准尚待实测。 |
+| **层 1 常驻引导与注意力** | [context.py](../memorystrata/context.py)、[attention.py](../memorystrata/attention.py)、[recall.py](../memorystrata/recall.py) | 已有受授权、预算约束的切片、争议警示、路标和可选热度排序；Pinned 免衰减，真实命中与注入、采用分别取证，未知不冒充已采用。排序不改变事实、授权或采信要求。宿主原生自动注入与真实热度反馈仍待验。 |
+| **工作记忆、长期事务、命题与复合综合** | [workspace.py](../memorystrata/workspace.py)、[tasks.py](../memorystrata/tasks.py)、[loops.py](../memorystrata/loops.py)、[synthesis.py](../memorystrata/synthesis.py)、[book.py](../memorystrata/book.py) | 已有五字段交接、施工轮次与长期事务关联及明确阶段结论；结案不自动终结长期事务。命题条件/例外和反回音室有核心契约；综合页目前仍为可信本地所有者单 private 视图，不注册模型工具；普通单 private 的已授权协议可返回本作用域显式任务的 `loop_phase` 路标（`navigation_only`），不回正文、采信凭条或所有者操作。 |
+| **低摩擦收件、按需消化与混合召回** | [worker.py](../memorystrata/worker.py)、[intake.py](../memorystrata/intake.py)、[recall.py](../memorystrata/recall.py) | 有显式收件、受控按需消化、词法/2-gram 检索和可选语义接口；连续 Worker 仅在显式启用抽检后的获准空闲窗口抽检，新原件优先；连续模型推理须显式设总尝试预算，结构化处理可不设该总预算。参数发布及受影响历史卡片重算仍由获准所有者在同一次既有原子发布中完成；Worker 每轮只读取已发布版本，不新增异步分批重算写入口。无默认向量服务；无感收件、真实模型抽取、语义索引与前台顺手确权闭环仍待实测。 |
+| **精选提醒、体检及同账本控制面** | [triage.py](../memorystrata/triage.py)、[health.py](../memorystrata/health.py)、[console.py](../memorystrata/console.py)、[redact.py](../memorystrata/redact.py) | 有受控的提醒计划、只读体检与人工确权/暂停/恢复；`health`/`triage` 已接入普通 MCP/JSONL 和 CLI，缺可信策略或投递历史时普通提醒仍未核验，不填零，紧急通道独立。计划不等于实际通知，体检不等于采信许可。应急净化只处理本会话经人工明确确认的逻辑副本，不保证原件、Git 历史或备份已删除。孤立的 `desktop/windows/` 继续冻结。 |
+| **中立协议与多 Harness 适配** | [transport.py](../memorystrata/transport.py)、[client.py](../memorystrata/client.py)、[project_cli.py](../memorystrata/project_cli.py)、[adapters.py](../memorystrata/adapters.py)、[hook.py](../memorystrata/hook.py)、[lifecycle.py](../memorystrata/lifecycle.py)、[compaction.py](../memorystrata/compaction.py) | 已有 stdio MCP / JSON Lines 和 `project connect` 六种普通配置格式（通用 JSON、Codex、Claude Code、Antigravity、T3 Code、Orca）及 Codex `hooks` 格式、Claude Code 公开钩子模板。普通单 public/private 分区和非受保护 profile 可用短命 CLI `handoff`、`revalidate`，不继承旧连接授权或转交凭条。公开回调只提醒或按显式标记收件，可信原生生命周期流须独立核验；真实异品牌宿主端到端接棒仍缺。 |
+| **规则技能开放化与渐进披露** | [skills_open.py](../memorystrata/skills_open.py)、[workspace.py](../memorystrata/workspace.py) | 已桥接开放 `AGENTS.md` / `SKILL.md` 的受控只读访问和三级渐进披露，按作用域及可信模型身份过滤；内联 `skills` 可省略 `level`，保留旧配置携带该字段的兼容。Phase 5 `guidance/` 总库统一映射、跨宿主安装与撤回尚待交付和验证，不将配置生成视为自动生效。 |
+
+### 验收证据的分层
+
+- [标准便携包项目验收](../tools/accept_project.py)：使用新隔离合成账本和标准入口核对读写、重验与交接等核心闭环。
+- [多宿主协议契约](../tools/accept_cross_harness.py)及[对应 CI](../.github/workflows/multi-harness-contract.yml)：用两种宿主形状的配置启动各自独立的实际 stdio 进程，同账本读写与接棒；这是协议合成，不是安装或启动两个实际品牌的宿主。
+- [Codex 宿主验收](../tools/accept_codex_host.py)及[对应 CI](../.github/workflows/codex-host.yml)：真实 Codex 进程/配置发现与受控 App Server 路径试验；不等于 GUI 内原生钩子自动触发、模型实际采用或真实业务验证。
+- [Local ledger CI](../.github/workflows/ci.yml)：实际安排的非纯文档矩阵使用统一 [并发测试入口](../tools/run_tests_parallel.py)，覆盖 Ubuntu、Windows 和 Intel macOS；具体 Python/架构和运行结论按对应工作流日志核对，取消、跳过及未安排均不是通过。
+- [Phase 5 目标方案与 Windows 真机（合成负载）可行性报告](phase5-architecture.md)供进一步设计参考；预物化缓存、中心引擎、真实插件热启动/采集与跨平台端到端均不能从该报告认定为当前核心已经交付，权限、物理核验与性能口径仍需按既有边界验收。其他未合入改动（如 #278）也不得计入已实现能力。
