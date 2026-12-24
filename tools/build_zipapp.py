@@ -19,6 +19,7 @@ attention
 loops
 health
 persona
+local_ipc
 """.split()
 DOCS = """
 access authority calibration intake journal manual-markdown persona project-api
