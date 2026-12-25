@@ -220,18 +220,77 @@ class WindowsEndpoint(unittest.TestCase):
     def test_native_closed_peer_disconnect_then_reuse_same_instance(self):
         endpoint = ipc.Endpoint("recycle-fixture-" + ipc.secrets.token_hex(8))
         listener = ipc._WinListener(endpoint, 1, 1)
-        self.addCleanup(listener.close)
+        pending = None
+        deferred_cleanup = False
+
+        def close_after_accept(future):
+            # A failed connect may still leave an accepted server channel.
+            # Only a completed future may release that channel or listener.
+            try:
+                if future is not None:
+                    try:
+                        accepted = future.result(timeout=0)
+                    except ipc.IPCError as exc:
+                        if exc.code != "cancelled":
+                            raise
+                    else:
+                        accepted.close()
+            finally:
+                listener.close()
+
+        def cleanup_listener():
+            if not deferred_cleanup:
+                self.assertTrue(pending is None or pending.done(),
+                                "accept not finished; refuse listener close")
+                close_after_accept(pending)
+
+        self.addCleanup(cleanup_listener)
         original = listener.handles[0]
-        for _ in range(2):
-            deadline = time.monotonic()+5
-            client = ipc._win_connect(endpoint, deadline, stop_never)
-            self.addCleanup(client.close)
-            server = listener.accept(0, lambda: time.monotonic() >= deadline)
-            self.addCleanup(server.close)
-            self.assertEqual(server.handle, original)
-            client.close()
-            self.assertEqual(server.read(8, deadline, stop_never), b"")
-            server.close()  # prior client closed; server still must disconnect
+        pool = ThreadPoolExecutor(max_workers=1)
+        try:
+            for _ in range(2):
+                deadline = time.monotonic()+5
+                cancel = threading.Event()
+                # A disconnected instance must accept again before reuse.
+                pending = pool.submit(listener.accept, 0,
+                                      lambda: cancel.is_set() or time.monotonic() >= deadline)
+                client = server = None
+                try:
+                    client = ipc._win_connect(endpoint, deadline, stop_never)
+                    self.addCleanup(client.close)
+                    server = pending.result(timeout=max(0, deadline-time.monotonic()))
+                    self.addCleanup(server.close)
+                    self.assertEqual(server.handle, original)
+                    client.close()
+                    self.assertEqual(server.read(8, deadline, stop_never), b"")
+                    server.close()  # prior client closed; server still must disconnect
+                finally:
+                    cancel.set()
+                    try:
+                        if client is not None:
+                            client.close()
+                    finally:
+                        if server is None:
+                            # Cleanup only: allow the already bounded native
+                            # cancellation confirmation (2 s) to finish. This
+                            # does not extend the 5 s connection deadline.
+                            try:
+                                accepted = pending.result(timeout=3)
+                            except ipc.IPCError as exc:
+                                if exc.code != "cancelled":
+                                    raise
+                            else:
+                                accepted.close()
+                        else:
+                            server.close()
+        finally:
+            if pending is not None and not pending.done():
+                # The bounded wait failed; do not close an in-use native
+                # handle or claim verified cleanup. The test still fails,
+                # and ownership returns only after actual accept completion.
+                deferred_cleanup = True
+                pending.add_done_callback(close_after_accept)
+            pool.shutdown(wait=not deferred_cleanup)
         listener.close()
         self.assertEqual(listener.handles, [])
         self.assertTrue(ipc._native_shutdown_verified())
