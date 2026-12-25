@@ -21,6 +21,7 @@ health
 persona
 local_ipc
 semantic_sqlite
+worktree_bind
 """.split()
 DOCS = """
 access authority calibration intake journal manual-markdown persona project-api
