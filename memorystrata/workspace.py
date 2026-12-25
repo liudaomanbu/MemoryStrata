@@ -272,7 +272,8 @@ class Workspace:
     def _work_path(self, level, scope, task):
         return self.root / "work" / (sha(stable([level, scope, task]))+".json")
 
-    def handoff(self, session, level, scope, task, *, content=None, previous=None):
+    def handoff(self, session, level, scope, task, *, content=None, previous=_UNSELECTED,
+                expected_generation=_UNSELECTED):
         require(name(scope) and name(task) and level in self.paths, "invalid handoff")
         gate = self.broker
         with locked(self.lockfile), gate.lock:
@@ -283,26 +284,43 @@ class Workspace:
             t = b.tasks.get((scope, task))
             if not t or t["phase"] in TERMINAL:
                 return DENIED.copy()
+            guarded = expected_generation is not _UNSELECTED
+            if guarded:
+                if expected_generation is None:
+                    # An explicit initial read, never a checkpoint update.
+                    require(content is None and previous is _UNSELECTED,
+                            "generation acquisition is read only")
+                else:
+                    require(name(expected_generation) and previous is not _UNSELECTED,
+                            "explicit generation and version required")
+                    if expected_generation != t["generation"]:
+                        raise Stale("handoff changed; reload before editing")
             path = self._work_path(level, scope, task)
             prior = parse(path.read_bytes()) if path.is_file() else {}
             if prior.get("generation") != t["generation"]:
                 prior = {}
+            if guarded and expected_generation is not None and previous != prior.get("version"):
+                raise Stale("handoff changed; reload before editing")
             if content is not None:
                 exact(content, HANDOFF)
                 require(all(type(v) is str and len(v) <= 8192 for v in content.values())
                         and text(content["goal"]), "invalid working memory")
                 require(session.profile.collect and rank(highest(screen(content), session.taint)) <= rank(level),
                         "unsafe handoff")
-                if previous != prior.get("version"):
+                if (None if previous is _UNSELECTED else previous) != prior.get("version"):
                     raise Stale("handoff changed; reload before editing")
                 require(gate._current(stamp), "newer task state")
                 prior = {"task": task, "generation": t["generation"], "version": token_hex(16),
                          "content": content}
                 atomic(path, prior)
-            if not prior:
+            if not prior and not guarded:
                 return {"status": "absent"}
             require(gate._current(stamp), "newer task state")
             session.taint = highest(session.taint, level)
+            if not prior:
+                # This authorized, named read discloses generation metadata,
+                # so apply the same existing taint rule as a present checkpoint.
+                return {"status": "absent", "generation": t["generation"], "version": None}
             return {"status": "ready", **prior}
 
     def guidance(self, session, scope, *, skill=_UNSELECTED, verified_model=None, resource=None):
