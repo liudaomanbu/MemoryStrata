@@ -26,6 +26,7 @@ guidance_sync
 layer1_cache
 harness_plugins
 anchor_extract
+local_engine
 """.split()
 DOCS = """
 access authority calibration intake journal manual-markdown persona project-api
