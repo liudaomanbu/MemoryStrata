@@ -85,6 +85,8 @@ def _directory(path):
             from ctypes.wintypes import DWORD, HANDLE, LPCWSTR, LPVOID
 
             # Keep the verified directory chain open without delete sharing.
+            # FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES (0x81) is read-only
+            # and participates in sharing checks; attribute-only access does not.
             # Check both the opened object and the path before reading entries.
             kernel = WinDLL("kernel32", use_last_error=True)
             opened = kernel.CreateFileW
@@ -96,7 +98,7 @@ def _directory(path):
             for part in path.parts[1:]:
                 current /= part
                 _windows_stat(current, stat.S_ISDIR)
-                handle = opened(str(current), 0x80, 3, None, 3, 0x02200000, None)
+                handle = opened(str(current), 0x81, 3, None, 3, 0x02200000, None)
                 require(handle not in (None, HANDLE(-1).value), "invalid open guidance directory")
                 stack.callback(closed, handle)
                 _windows_check_handle(handle, current)
