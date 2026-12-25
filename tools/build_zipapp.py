@@ -20,6 +20,7 @@ loops
 health
 persona
 local_ipc
+semantic_sqlite
 """.split()
 DOCS = """
 access authority calibration intake journal manual-markdown persona project-api
