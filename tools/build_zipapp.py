@@ -23,6 +23,7 @@ local_ipc
 semantic_sqlite
 worktree_bind
 guidance_sync
+layer1_cache
 """.split()
 DOCS = """
 access authority calibration intake journal manual-markdown persona project-api
