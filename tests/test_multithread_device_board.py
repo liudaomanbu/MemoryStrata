@@ -8,6 +8,7 @@ from shutil import which
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -15,8 +16,8 @@ from memorystrata.client import Client
 from memorystrata.journal import parse, stable
 from memorystrata.recovery import Kit
 from memorystrata.transport import RPC
-from memorystrata.wire import Invalid
-from memorystrata.workspace import Workspace, default_config
+from memorystrata.wire import Invalid, sha
+from memorystrata.workspace import Workspace, _UNSELECTED, _select_thread_note, default_config
 try:
     from test_access import record
     from test_journal import DAY, event
@@ -38,6 +39,40 @@ def make_note(step: str, ptr: str = "tmp://run/check.log (summary: line 12 asser
         "constraints": "stay within scoped parser module",
         "pointers": ptr,
     }
+
+
+class ThreadNoteSelectionTests(unittest.TestCase):
+    def test_implicit_note_requires_same_scope_known_non_downgraded_source(self):
+        # Pure metadata selection: no broker admission, real access or shared
+        # thread state is exercised here. Both labels are ordinary synthetic.
+        def select(prior, *, active_scope="unit", active_level="public",
+                   level="public", note=_UNSELECTED, clear_focus=False):
+            session = SimpleNamespace(active_scope=active_scope, active_level=active_level,
+                                      active_note="in-memory label")
+            return _select_thread_note(prior, session, "unit", level, note,
+                                       clear_focus=clear_focus)
+
+        public = {"scope": "unit", "level": "public", "note": "stored label"}
+        private = {**public, "level": "private"}
+        self.assertEqual(select(public), "stored label")
+        self.assertEqual(select({}, active_level="public"), "in-memory label")
+        self.assertEqual(select(private, active_level="private", level="private"),
+                         "stored label")
+        # Keep the existing safe upward inheritance.
+        self.assertEqual(select(public, level="private"), "stored label")
+        for prior, mem_level in ((private, "public"), (public, "private"),
+                                 ({"scope": "unit", "level": "private"}, "public"),
+                                 ({}, "private"), ({**public, "level": None}, "public"),
+                                 (public, None)):
+            with self.subTest(prior=prior, mem_level=mem_level):
+                self.assertIsNone(select(prior, active_level=mem_level))
+        self.assertIsNone(select(private, active_scope="other"))
+        self.assertIsNone(select({"scope": "other", "note": "other label"},
+                                 active_scope="other"))
+        self.assertEqual(select(private, active_level="private", note="new label"),
+                         "new label")
+        self.assertIsNone(select(private, note=None))
+        self.assertIsNone(select(public, clear_focus=True))
 
 
 @unittest.skipUnless(which("git"), "requires Git")
@@ -70,6 +105,61 @@ class MultithreadDeviceAndBoardTests(unittest.TestCase):
         self.assertEqual(w2.identity, w1.identity)
         self.assertNotEqual(w2.device_id, w1.device_id)
         self.assertTrue(w2.device_id.startswith("node-"))
+
+    def test_legacy_device_id_readonly_until_explicit_owner_initialization(self):
+        w = Workspace.create(self.tmp / "legacy-vault", default_config("unit"),
+                             device_id="node-original")
+        node = w.root / "node.json"
+        node.unlink()  # Model an older synthetic workspace without this file.
+        before = {p.relative_to(w.root): p.read_bytes()
+                  for p in w.root.rglob("*") if p.is_file()}
+        expected = "node-" + sha(w.identity.encode())[:16]
+        # The constructor also runs in existing owner transactions that
+        # already hold the lock. It must not call atomic or write node.json.
+        with patch("memorystrata.workspace.atomic", side_effect=AssertionError("read-only")):
+            first = Workspace(w.root)
+            second = Workspace(w.root)
+        self.assertEqual(first.device_id, expected)
+        self.assertEqual(second.device_id, expected)
+        self.assertFalse(node.exists())
+        self.assertEqual({p.relative_to(w.root): p.read_bytes()
+                          for p in w.root.rglob("*") if p.is_file()}, before)
+        initialized = first.set_device_id(first.device_id)
+        self.assertEqual(parse(node.read_bytes()), {"device_id": expected})
+        self.assertEqual(initialized.device_id, expected)
+        self.assertEqual(Workspace(w.root).device_id, expected)
+        self.assertEqual(parse((w.root / "identity").read_bytes()), {"vault": w.identity})
+
+    def test_invalid_node_identity_is_not_silently_replaced(self):
+        w = Workspace.create(self.tmp / "vault", default_config("unit"))
+        node = w.root / "node.json"
+        original = parse(node.read_bytes())
+        self.assertEqual(original, {"device_id": w.device_id})
+        node.write_bytes(stable({"device_id": ""}))
+        invalid = node.read_bytes()
+        with self.assertRaises(Invalid):
+            Workspace(w.root)
+        with self.assertRaises(Invalid):
+            w.set_device_id("node-new")
+        self.assertEqual(node.read_bytes(), invalid)
+
+    def test_board_explicit_note_and_same_level_inheritance(self):
+        w = Workspace.create(self.tmp / "board-vault", default_config("unit"))
+        c = Client(w, "unit", harness="codex")
+        self.addCleanup(c.close)
+        first = c.call({"action": "board", "day": DAY, "level": "private",
+                        "note": "drafting"})
+        self.assertEqual(first["status"], "ready")
+        self.assertEqual(first["self"]["note"], "drafting")
+        retained = c.call({"action": "board", "day": DAY, "level": "private"})
+        self.assertEqual(retained["self"]["note"], "drafting")
+        cleared = c.call({"action": "board", "day": DAY, "level": "private",
+                          "clear_focus": True})
+        self.assertEqual(cleared["status"], "ready")
+        self.assertNotIn("note", cleared["self"])
+        fresh = c.call({"action": "board", "day": DAY, "level": "private",
+                        "note": "new label"})
+        self.assertEqual(fresh["self"]["note"], "new label")
 
     def test_layer3_capture_stamps_device_id_and_harness_provenance(self):
         w = Workspace.create(self.tmp / "vault", default_config("unit"), device_id="node-desk-01")

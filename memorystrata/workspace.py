@@ -6,6 +6,7 @@ from dataclasses import asdict, replace
 import os
 from pathlib import Path
 from secrets import token_hex
+from stat import S_ISREG
 from tempfile import NamedTemporaryFile
 from time import time
 
@@ -135,27 +136,41 @@ def parse_device_anchor(anchor: str) -> tuple[str, str | None] | None:
     return (dev_id, attr) if (name(dev_id) and name(attr)) else None
 
 
-def _load_or_init_device_id(root: Path, vault_id: str, explicit: str | None = None) -> str:
+def _load_device_id(root: Path, vault_id: str) -> str:
+    """Read the node identity; legacy workspaces need no implicit write."""
     node_path = root / "node.json"
-    require(not node_path.is_symlink(), "refusing symlinked node identity")
-    if explicit is not None:
-        require(_valid_device_id(explicit), "invalid logical device_id")
-        atomic(node_path, {"device_id": explicit})
-        return explicit
-    if node_path.is_file():
-        node = parse(node_path.read_bytes())
-        exact(node, "device_id")
-        require(_valid_device_id(node["device_id"]), "invalid logical device_id")
-        return node["device_id"]
-    fallback = "node-" + sha(vault_id.encode())[:16]
-    if (root / "incomplete").exists() or (root / "quarantined").exists():
-        return fallback
-    generated = "node-" + token_hex(8)
     try:
-        atomic(node_path, {"device_id": generated})
-        return generated
-    except OSError:
-        return fallback
+        mode = node_path.lstat().st_mode
+    except FileNotFoundError:
+        # Compatibility only: the existing, deterministic logical-vault ID
+        # is not a new physical node. An owner may explicitly persist it or
+        # select another node ID using set_device_id. No machine data is read.
+        return "node-" + sha(vault_id.encode())[:16]
+    require(S_ISREG(mode), "invalid node identity file")
+    node = parse(node_path.read_bytes())
+    exact(node, "device_id")
+    require(_valid_device_id(node["device_id"]), "invalid logical device_id")
+    return node["device_id"]
+
+
+def _select_thread_note(prior, session, scope, level, note, *, clear_focus=False):
+    """Inherit note metadata only from a valid, non-downgraded focus."""
+    if note is not _UNSELECTED:
+        # The caller has already validated explicitly supplied note metadata.
+        return note
+    if clear_focus:
+        return None
+    same_disk_scope = prior.get("scope") == scope
+    same_mem_scope = session.active_scope == scope
+    # A stale copy is not an alternative source when either same-scope focus
+    # carried a higher classification or lacks known provenance.
+    for matches, source_level in ((same_disk_scope, prior.get("level")),
+                                  (same_mem_scope, session.active_level)):
+        if matches and (source_level not in ORDER or rank(source_level) > rank(level)):
+            return None
+    if same_disk_scope and "note" in prior:
+        return prior["note"]
+    return session.active_note if same_mem_scope else None
 
 
 class Workspace:
@@ -166,7 +181,7 @@ class Workspace:
         self.lockfile = self.root / "broker.lock"
         self.identity = parse((self.root/"identity").read_bytes())["vault"]
         require(name(self.identity), "workspace identity")
-        self.device_id = _load_or_init_device_id(self.root, self.identity)
+        self.device_id = _load_device_id(self.root, self.identity)
         self.state = parse((self.root / "current.json").read_bytes())
         self.policy_state, self.context_epochs = _context_state(self.state)
         self.policy = self.state["policy"]
@@ -190,10 +205,11 @@ class Workspace:
             (path/"incomplete").write_bytes(b"1")
         vault_id = token_hex(16)
         atomic(path/"identity", {"vault": vault_id})
-        atomic(path/"node.json", {"device_id": device_id or ("node-" + token_hex(8))})
         for sub in ("work", "policies", "cache", "runtime"):
             (path/sub).mkdir(mode=0o700)
         (path/"broker.lock").write_bytes(b"1")
+        with locked(path/"broker.lock"):
+            atomic(path/"node.json", {"device_id": device_id or ("node-" + token_hex(8))})
         for level in cfg["levels"]:
             Journal.create(path/(level+".git"), level)
         cls._publish(path, cfg, restoring, {k: 0 for k in cfg["levels"]})
@@ -205,6 +221,9 @@ class Workspace:
         with locked(self.lockfile):
             require(not (self.root/"incomplete").exists() and not (self.root/"quarantined").exists(),
                     "incomplete or quarantined workspace")
+            # Reload under the authoritative lock; never silently replace
+            # an invalid existing identity file with the legacy fallback.
+            _load_device_id(self.root, self.identity)
             atomic(self.root/"node.json", {"device_id": device_id})
             self.device_id = device_id
             return Workspace(self.root)
@@ -406,15 +425,8 @@ class Workspace:
                 cur_task = session.active_task if same_mem_scope else None
         else:
             cur_task = task
-        if note is _UNSELECTED:
-            if clear_focus:
-                cur_note = None
-            elif "note" in prior and prior.get("scope") == scope:
-                cur_note = prior.get("note")
-            else:
-                cur_note = session.active_note if same_mem_scope else None
-        else:
-            cur_note = note
+        cur_note = _select_thread_note(prior, session, scope, level, note,
+                                       clear_focus=clear_focus)
 
         started_iso = prior.get("started_at") or session.started_at or now_iso
         session.active_scope = scope
