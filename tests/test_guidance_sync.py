@@ -6,7 +6,7 @@ from pathlib import Path
 import stat
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from memorystrata import guidance_sync as sync
 from memorystrata.skills_open import OpenGuidance
@@ -364,6 +364,142 @@ class GuidanceSyncTests(unittest.TestCase):
         sync.unlink_target(self.vault, leaf/"skills")
         self.assertEqual(self.config(config), initial)
         self.assertFalse((leaf/"skills").exists())
+
+
+class WindowsOwnerContract(unittest.TestCase):
+    """Synthetic API return contract only; never query a real token or file."""
+
+    def evaluate(self, *, object_owner=101, elevated=0, security_status=0,
+                 elevation_ok=True, elevation_size=None, failed_kind=None,
+                 null_sid_kind=None, size_error_kind=None, returned_size_kind=None,
+                 sizing_failure_kind=None, expected_error=None, expected_kinds=(1, 1), borrowed=False):
+        import ctypes
+        from ctypes.wintypes import DWORD
+
+        # These integers are opaque test symbols, not real SID addresses.
+        user, default = 101, 202
+        path = "fictional-owner-path"
+        kernel, adv = Mock(), Mock()
+        kernel.GetCurrentProcess.return_value = 11
+        kernel.CreateFileW.return_value = 22
+
+        def open_token(process, access, output):
+            self.assertEqual((process, access), (11, 0x0008))
+            output._obj.value = 33
+            return 1
+
+        adv.OpenProcessToken.side_effect = open_token
+        kinds = []
+
+        def token_info(token, kind, buffer, size, returned):
+            self.assertEqual(token.value, 33)
+            kinds.append(kind)
+            if kind == 20:
+                self.assertEqual(size, ctypes.sizeof(DWORD))
+                buffer._obj.value = elevated
+                returned._obj.value = size if elevation_size is None else elevation_size
+                return int(elevation_ok)
+            self.assertIn(kind, (1, 4))
+            if buffer is None:
+                self.assertEqual(size, 0)
+                returned._obj.value = 65537 if size_error_kind == kind else 64
+                return 0  # Expected ERROR_INSUFFICIENT_BUFFER sizing call.
+            self.assertEqual(size, 64)
+            if failed_kind == kind:
+                return 0
+            ctypes.c_void_p.from_buffer(buffer).value = (
+                0 if null_sid_kind == kind else user if kind == 1 else default)
+            returned._obj.value = 65 if returned_size_kind == kind else 64
+            return 1
+
+        adv.GetTokenInformation.side_effect = token_info
+
+        def security(handle, object_type, flags, owner, group, dacl, sacl, descriptor):
+            self.assertEqual((handle, object_type, flags), (22, 1, 1))
+            self.assertEqual((group, dacl, sacl), (None, None, None))
+            owner._obj.value = object_owner
+            descriptor._obj.value = 44
+            return security_status
+
+        adv.GetSecurityInfo.side_effect = security
+        adv.EqualSid.side_effect = lambda a, b: int(a.value == b.value)
+
+        def dll(name, *, use_last_error):
+            self.assertTrue(use_last_error)
+            return {"kernel32": kernel, "advapi32": adv}[name]
+
+        with patch.object(ctypes, "WinDLL", create=True, side_effect=dll), patch.object(
+                          ctypes, "get_last_error", create=True,
+                          side_effect=lambda: 5 if sizing_failure_kind == kinds[-1] else 122):
+            if expected_error is None:
+                self.assertIsNone(sync._windows_owner(path, 22 if borrowed else None))
+            else:
+                with self.assertRaises(Invalid) as error:
+                    sync._windows_owner(path, 22 if borrowed else None)
+                self.assertEqual(str(error.exception), expected_error)
+                self.assertNotIn(path, str(error.exception))
+                for symbol in (user, default, object_owner):
+                    self.assertNotIn(str(symbol), str(error.exception))
+        self.assertEqual(tuple(kinds), expected_kinds)
+        self.assertEqual([call.args[0].value if isinstance(call.args[0], ctypes.c_void_p)
+                          else call.args[0] for call in kernel.CloseHandle.call_args_list],
+                         [33] if borrowed else [33, 22])
+        if adv.GetSecurityInfo.called:
+            kernel.LocalFree.assert_called_once()
+        else:
+            kernel.LocalFree.assert_not_called()
+        if borrowed:
+            kernel.CreateFileW.assert_not_called()
+        else:
+            kernel.CreateFileW.assert_called_once_with(path, 0x20000, 3, None, 3, 0x02200000, None)
+
+    def test_current_token_user_is_accepted_without_elevation_dependency(self):
+        self.evaluate(elevation_ok=False)
+        self.evaluate(elevation_ok=False, borrowed=True)
+
+    def test_elevated_current_default_owner_is_accepted(self):
+        self.evaluate(object_owner=202, elevated=1, expected_kinds=(1, 1, 20, 4, 4))
+
+    def test_non_elevated_default_owner_is_refused(self):
+        self.evaluate(object_owner=202, expected_error="guidance is not owned by current user",
+                      expected_kinds=(1, 1, 20))
+
+    def test_unrelated_owner_is_refused(self):
+        self.evaluate(object_owner=303, elevated=1,
+                      expected_error="guidance is not owned by current user or elevated default owner",
+                      expected_kinds=(1, 1, 20, 4, 4))
+
+    def test_object_owner_query_failure_or_missing_owner_is_refused(self):
+        self.evaluate(security_status=5, expected_error="cannot query guidance owner (Windows error 5)")
+        self.evaluate(object_owner=0, expected_error="guidance owner is missing")
+
+    def test_elevation_query_failure_or_wrong_size_is_refused(self):
+        for options in ({"elevation_ok": False}, {"elevation_size": 0}):
+            with self.subTest(options=options):
+                self.evaluate(object_owner=202, elevated=1, **options,
+                              expected_error="cannot verify local token elevation",
+                              expected_kinds=(1, 1, 20))
+
+    def test_default_owner_query_failure_missing_sid_or_bad_size_is_refused(self):
+        for options, kinds, error in (
+                ({"failed_kind": 4}, (1, 1, 20, 4, 4), "cannot verify local token owner"),
+                ({"null_sid_kind": 4}, (1, 1, 20, 4, 4), "local token owner is missing"),
+                ({"size_error_kind": 4}, (1, 1, 20, 4), "cannot verify local token owner"),
+                ({"sizing_failure_kind": 4}, (1, 1, 20, 4), "cannot verify local token owner"),
+                ({"returned_size_kind": 4}, (1, 1, 20, 4, 4), "cannot verify local token owner")):
+            with self.subTest(options=options):
+                self.evaluate(object_owner=202, elevated=1, **options,
+                              expected_error=error, expected_kinds=kinds)
+
+    def test_original_token_user_query_failure_missing_sid_or_bad_size_is_refused(self):
+        for options, kinds, error in (
+                ({"failed_kind": 1}, (1, 1), "cannot verify local token owner"),
+                ({"null_sid_kind": 1}, (1, 1), "local token owner is missing"),
+                ({"size_error_kind": 1}, (1,), "cannot verify local token owner"),
+                ({"sizing_failure_kind": 1}, (1,), "cannot verify local token owner"),
+                ({"returned_size_kind": 1}, (1, 1), "cannot verify local token owner")):
+            with self.subTest(options=options):
+                self.evaluate(**options, expected_error=error, expected_kinds=kinds)
 
 
 if __name__ == "__main__":

@@ -30,7 +30,7 @@ jobs:
       - run: git --version
       - run: python -m memorystrata doctor
       - run: python -I tools/build_zipapp.py --bundle dist/bundle.zip
-      - run: python -m unittest -v tests.test_bundle tests.test_architecture_inventory
+      - run: python -m unittest -v tests.test_bundle tests.test_architecture_inventory tests.test_ci_doc_gate
       - name: Determine whether non-doc files changed
         id: scope
         env:
@@ -41,13 +41,13 @@ jobs:
           python - <<'PY'
           import os, subprocess
 
-          GOVERNANCE_FILES = {
-              "AGENTS.md",
-              "CONTRIBUTING.md",
-              "CLAUDE.md",
-              "GEMINI.md",
-              "docs/collaboration.md",
-          }
+          # Reject these known instruction/governance basenames at any depth.
+          # Only the rejection is case-insensitive; the ordinary allowlist below
+          # retains its original exact path, suffix and regular-file mode checks.
+          GOVERNANCE_BASENAMES = frozenset(name.casefold() for name in (
+              "AGENTS.md", "CONTRIBUTING.md", "CLAUDE.md", "GEMINI.md",
+              "SKILL.md", "collaboration.md",
+          ))
           ALLOWED_MODES = {
               ("A", "000000", "100644"),
               ("M", "100644", "100644"),
@@ -56,7 +56,7 @@ jobs:
           HEX_CHARS = frozenset("0123456789abcdef")
 
           def is_allowed_doc_path(path: str) -> bool:
-              if not path or path in GOVERNANCE_FILES:
+              if not path:
                   return False
               if "\\" in path or path.startswith("/") or path.endswith("/"):
                   return False
@@ -66,59 +66,126 @@ jobs:
               if any(seg in ("", ".", "..") or seg.startswith(".") for seg in segments):
                   return False
               leaf = segments[-1]
-              if not leaf.endswith(".md") or len(leaf) <= 3:
+              if (leaf.casefold() in GOVERNANCE_BASENAMES
+                      or not leaf.endswith(".md") or len(leaf) <= 3):
                   return False
               if len(segments) == 1:
                   return path == "README.md"
               return segments[0] == "docs"
 
-          def is_pure_ordinary_docs_diff(raw: bytes) -> bool:
-              if not raw or not raw.endswith(b"\x00"):
-                  return False
+          def ordinary_doc_changes(raw: bytes):
+              """Return original (status, path) records, or None if not provably ordinary."""
+              if not isinstance(raw, bytes) or not raw or not raw.endswith(b"\x00"):
+                  return None
               tokens = raw.split(b"\x00")[:-1]
               if len(tokens) < 2 or len(tokens) % 2 != 0:
-                  return False
+                  return None
+              changes = []
               for idx in range(0, len(tokens), 2):
                   try:
                       meta = tokens[idx].decode("utf-8", errors="strict")
                       path = tokens[idx + 1].decode("utf-8", errors="strict")
                   except UnicodeDecodeError:
-                      return False
+                      return None
                   if not meta.startswith(":"):
-                      return False
+                      return None
                   fields = meta[1:].split(" ")
                   if len(fields) != 5:
-                      return False
+                      return None
                   old_mode, new_mode, old_oid, new_oid, status = fields
                   if (status, old_mode, new_mode) not in ALLOWED_MODES:
-                      return False
+                      return None
                   if len(old_oid) not in (40, 64) or len(new_oid) not in (40, 64):
-                      return False
+                      return None
                   if not (set(old_oid) <= HEX_CHARS and set(new_oid) <= HEX_CHARS):
-                      return False
+                      return None
                   if not is_allowed_doc_path(path):
+                      return None
+                  changes.append((status, path))
+              if len({path for _, path in changes}) != len(changes):
+                  return None
+              return changes
+
+          def tree_paths(raw: bytes | None):
+              """Read the NUL-terminated, original recursive tree path list."""
+              if not isinstance(raw, bytes):
+                  return None
+              if not raw:  # a real empty tree is distinct from a failed command
+                  return set()
+              if not raw.endswith(b"\x00"):
+                  return None
+              try:
+                  paths = [item.decode("utf-8", errors="strict")
+                           for item in raw.split(b"\x00")[:-1]]
+              except UnicodeDecodeError:
+                  return None
+              if not all(paths) or len(set(paths)) != len(paths):
+                  return None
+              return set(paths)
+
+          def is_pure_ordinary_docs_diff(raw: bytes, base_tree: bytes | None, head_tree: bytes | None) -> bool:
+              changes = ordinary_doc_changes(raw)
+              before, after = tree_paths(base_tree), tree_paths(head_tree)
+              if changes is None or before is None or after is None:
+                  return False
+
+              # Compare both trees, including paths that did not change and directory
+              # entries. This catches case-only renames across snapshots as well as
+              # aliases already present beside a changed file or its parent. Never
+              # casefold a path in order to *accept* it, or assume every filesystem
+              # has the same alias/normalization semantics.
+              folded = {}
+              for path in before | after:
+                  folded.setdefault(path.casefold(), set()).add(path)
+              for status, path in changes:
+                  # Require the original change to agree with both complete trees.
+                  # An unproven tree/diff relationship cannot exempt the matrix.
+                  if (path in before, path in after) != {
+                          "A": (False, True), "M": (True, True), "D": (True, False)}[status]:
                       return False
+                  segments = path.split("/")
+                  for end in range(1, len(segments) + 1):
+                      prefix = "/".join(segments[:end])
+                      if folded.get(prefix.casefold()) != {prefix}:
+                          return False
               return True
 
-          event = os.environ.get("EVENT_NAME", "")
-          run_matrix = True
-          base = ""
-          if event == "pull_request":
-              base = os.environ.get("PR_BASE", "")
-          elif event == "push":
-              before = os.environ.get("PUSH_BEFORE", "")
-              if before and set(before) != {"0"}:
-                  base = before
-          if base:
+          def list_tree(revision: str):
+              # -t includes the actual directory entries; --full-tree prevents a
+              # subdirectory/pathspec from accidentally hiding an unchanged alias.
               proc = subprocess.run(
-                  ["git", "diff", "--raw", "--no-abbrev", "--no-renames", "-z", base, "HEAD"],
+                  ["git", "ls-tree", "--full-tree", "-r", "-t", "--name-only", "-z", revision],
                   capture_output=True,
               )
-              if proc.returncode == 0 and is_pure_ordinary_docs_diff(proc.stdout):
-                  run_matrix = False
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-              out.write(f"run_matrix={'true' if run_matrix else 'false'}\n")
-          print(f"event={event} base={base} run_matrix={run_matrix}")
+              return proc.stdout if proc.returncode == 0 else None
+
+          def main():
+              event = os.environ.get("EVENT_NAME", "")
+              run_matrix = True
+              base = ""
+              if event == "pull_request":
+                  base = os.environ.get("PR_BASE", "")
+              elif event == "push":
+                  before = os.environ.get("PUSH_BEFORE", "")
+                  if before and set(before) != {"0"}:
+                      base = before
+              if base:
+                  proc = subprocess.run(
+                      ["git", "diff", "--raw", "--no-abbrev", "--no-renames", "-z", base, "HEAD"],
+                      capture_output=True,
+                  )
+                  # Nonordinary changes need no tree enumeration. Missing or invalid
+                  # diff/tree evidence deliberately leaves the whole matrix enabled.
+                  if proc.returncode == 0 and ordinary_doc_changes(proc.stdout) is not None:
+                      before, after = list_tree(base), list_tree("HEAD")
+                      if is_pure_ordinary_docs_diff(proc.stdout, before, after):
+                          run_matrix = False
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+                  out.write(f"run_matrix={'true' if run_matrix else 'false'}\n")
+              print(f"event={event} base={base} run_matrix={run_matrix}")
+
+          if __name__ == "__main__":
+              main()
           PY
 
   smoke:

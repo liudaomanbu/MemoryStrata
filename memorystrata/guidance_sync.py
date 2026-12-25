@@ -95,8 +95,8 @@ def _json_value(raw):
 
 
 def _windows_owner(path, handle=None):
-    """Compare the actual file object's owner SID to the current token user."""
-    from ctypes import WinDLL, byref, create_string_buffer, c_void_p, sizeof
+    """Verify the actual owner against the process token's approved identities."""
+    from ctypes import WinDLL, byref, create_string_buffer, c_void_p, get_last_error, sizeof
     from ctypes.wintypes import BOOL, DWORD, HANDLE, LPCWSTR, LPVOID
 
     kernel = WinDLL("kernel32", use_last_error=True)
@@ -132,17 +132,39 @@ def _windows_owner(path, handle=None):
         # BACKUP_SEMANTICS | OPEN_REPARSE_POINT. Never open an indirect target.
         handle = opened(str(path), 0x20000, 3, None, 3, 0x02200000, None)
         require(handle not in (None, HANDLE(-1).value), "cannot verify guidance owner")
-    try:
-        require(open_token(process(), 0x0008, byref(token)), "cannot verify local token owner")
+
+    def token_sid(kind):
+        # TOKEN_USER starts with SID_AND_ATTRIBUTES; TOKEN_OWNER starts with
+        # PSID Owner. Both begin with a PSID into the returned token buffer.
         size = DWORD()
-        token_info(token, 1, None, 0, byref(size))
-        require(sizeof(c_void_p) <= size.value <= 65536, "cannot verify local token owner")
-        info = create_string_buffer(size.value)
-        require(token_info(token, 1, info, size, byref(size)), "cannot verify local token owner")
-        # TOKEN_USER starts with SID_AND_ATTRIBUTES, whose first member is PSID.
-        sid = c_void_p.from_buffer(info).value
-        require(get_security(handle, 1, 1, byref(owner), None, None, None, byref(descriptor)) == 0
-                and bool(owner.value) and equal(owner, c_void_p(sid)), "guidance is not owned by current user")
+        sized = token_info(token, kind, None, 0, byref(size))
+        require(not sized and get_last_error() == 122, "cannot verify local token owner")
+        capacity = size.value
+        require(sizeof(c_void_p) <= capacity <= 65536, "cannot verify local token owner")
+        info = create_string_buffer(capacity)
+        require(token_info(token, kind, info, capacity, byref(size))
+                and sizeof(c_void_p) <= size.value <= capacity, "cannot verify local token owner")
+        sid = c_void_p.from_buffer(info)
+        require(bool(sid.value), "local token owner is missing")
+        return info, sid
+
+    try:
+        require(open_token(process(), 0x0008, byref(token)) and bool(token.value),
+                "cannot verify local token owner")
+        user_info, user_sid = token_sid(1)  # TokenUser
+        status = get_security(handle, 1, 1, byref(owner), None, None, None, byref(descriptor))
+        require(status == 0, f"cannot query guidance owner (Windows error {status})")
+        require(bool(owner.value), "guidance owner is missing")
+        if equal(owner, user_sid):
+            return
+        # The separately approved compatibility case is the default owner of
+        # this exact elevated token, not any administrator/group membership.
+        elevation, size = DWORD(), DWORD()
+        require(token_info(token, 20, byref(elevation), sizeof(elevation), byref(size))
+                and size.value == sizeof(elevation), "cannot verify local token elevation")
+        require(bool(elevation.value), "guidance is not owned by current user")
+        owner_info, owner_sid = token_sid(4)  # TokenOwner, same token handle
+        require(equal(owner, owner_sid), "guidance is not owned by current user or elevated default owner")
     finally:
         if descriptor.value:
             local_free(descriptor)
@@ -335,10 +357,15 @@ def _lock(root):
         if os.name == "nt":
             import msvcrt
             msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            try:
+                yield folder
+            finally:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
         else:
             import fcntl
             fcntl.flock(fd, fcntl.LOCK_EX)
-        yield folder
+            yield folder
 
 
 def _meta(folder):

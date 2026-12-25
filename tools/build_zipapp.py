@@ -19,6 +19,9 @@ attention
 loops
 health
 persona
+local_ipc
+semantic_sqlite
+worktree_bind
 guidance_sync
 """.split()
 DOCS = """

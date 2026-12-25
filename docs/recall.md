@@ -187,6 +187,8 @@ ownership. Limits do not give a client authority to change these settings.
 
 ## 可选本地混合召回
 
+已合入的可选 SQLite 派生语义索引和独立受信推理端点详见 [semantic-sqlite.md](semantic-sqlite.md)。索引默认关闭，可信宿主可显式构造 `SemanticSqliteBackend` 并使用其绑定当前会话的 `navigator()`；普通主协议（MCP/JSONL、现有 CLI 召回）没有自动接入该后端。HTTP/TLS 端点与本机进程内语义索引分离，默认不联网，真实模型调用与发送方递送/幂等尚待 Wave 2 受信接线；没有验证真实模型召回率、性能或业务效果。
+
 默认不加载模型、不调用任何向量服务，不改变默认召回。可信本地宿主可构造 `Navigator(broker, semantic=SemanticIndex(backend, model, dims, pooling))`；调用者不能通过 JSON 指定插件、文件、服务或版本。只对 question 模式生效，精确查询、强制依赖、原件与候选不进向量插件。后台离线准备索引时用 `SemanticIndex.header(source_version, (scope, level), day, policy, words)`，其中 `source_version` 是该分区已发布的 Git 对象 ID，`words` 是该快照中可正式读取的 {字段: NFKC+casefold(字段 + 换行 + 正式值)}。索引还绑定查询日、策略和可见视图摘要以及分词器、嵌入模型版本、维度与池化方式。
 
 插件实现 `open((scope, level))` 返回不可变本地视图：`header` 必须与当前 `SemanticHeader` 完全一致；`search(query, eligible)` 仅在给定正式字段集合中降序返回相关字段 ID（可以为空）。不接受候选、正文或非授权 ID 作为检索结果。敏感/更高密级的分区、低于查询/会话污点的索引不启用。后端未安装、打开失败、过期、身份不符或输出无效时不采用相应分区投票，直接使用现有词法/精确结果，不向调用者暴露内部路径或错误。不自动重建索引，不联机，不安装模型。

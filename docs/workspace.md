@@ -2,7 +2,20 @@
 
 Use a new private path outside the project and any synced directory. The
 owner process initializes a workspace with an explicit scope map and profile
-allow-list. Keep current.json, policies and the lock out of client reach.
+allow-list. `identity` stores the logical vault identity (`{"vault": ...}`),
+while `node.json` stores this physical machine's privacy-safe logical device
+identifier (`{"device_id": ...}`, defaulting to a random `node-<hex>` slug or
+an explicit owner-chosen name; never raw OS hostnames or user paths). Restoring
+a backup onto another machine preserves the vault identity while giving the new
+machine its own local `node.json` `device_id`, treating concurrent sessions on
+one machine as multithreaded execution and sessions across machines as separate
+embodiments (avatars) of the same mind. `node.json` stores only this self-pointer,
+not concrete hardware specs: long-lived device facts (role, hardware/GPU/network
+capabilities, upgrades and retirement intervals) live in the shared objective
+Layer-2 ledger under `device.<device_id>` / `device.<device_id>.*` atomic-state
+anchors (governed by confidentiality ceilings and bitemporal history, while
+ephemeral runtime stats remain queried live via `doctor`). Keep `current.json`,
+`node.json`, `runtime/`, policies and the lock out of client reach.
 Public/private/sensitive ledgers live in separate repositories. Versioned
 policy swaps invalidate old sessions, including after a pause and resume.
 Changing the partition inventory is a migration, not a way to hide a
@@ -35,14 +48,21 @@ required for audit. These checks do not implement OCR, interpretation or
 professional advice. Only use synthetic data for tests.
 
 The work/ area is transient. Each handoff explicitly names the task and its
-current version. Content consists of goal, next, ruled_out, constraints and
-pointers (include a minimal reproducible summary, not just a temporary path).
-Pausing retains the checkpoint. Ending removes the managed checkpoint; a
-new task generation cannot revive it. External referenced artifacts are not
-deleted automatically. Work checkpoints never enter source snapshots or
-routine backups. The receiving client must query the current facts with its
-own authorization. No parent capability, confirmation or taint exemption is
-transferred.
+current version, and stamps trusted node/runtime metadata (`device_id`,
+`environment`, optional `harness`, `updated_at`) while returning `same_device`
+on read so a thread or cross-device embodiment knows whether local `pointers`
+paths live on the current machine or require summary-based reproduction.
+Content consists of goal, next, ruled_out, constraints and pointers (include a
+minimal reproducible summary, not just a temporary path). Pausing retains the
+checkpoint. Ending removes the managed checkpoint; a new task generation cannot
+revive it. External referenced artifacts are not deleted automatically.
+Transient active session thread leases live separately under `runtime/threads/`
+(with automatic TTL expiry and close cleanup, outside `work/`) to power the
+`dots`-style task and multithread status board (`memory_board`) within the
+caller's authorized `(scope, level)` boundary. Work checkpoints and runtime
+thread leases never enter source snapshots or routine backups. The receiving
+client must query the current facts with its own authorization. No parent
+capability, confirmation or taint exemption is transferred.
 
 Guidance supplies allowed rule values and skill descriptors. A procedure is
 not blocked just because a model is capable; explicitly named resources are

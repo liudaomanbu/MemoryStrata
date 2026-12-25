@@ -1,4 +1,5 @@
 """Progressive disclosure through the existing trusted entry, synthetic fixtures only."""
+import os
 from pathlib import Path
 from shutil import which
 from tempfile import TemporaryDirectory
@@ -8,6 +9,26 @@ from unittest.mock import patch
 from memorystrata import skills_open
 from memorystrata.client import Client
 from memorystrata.workspace import Workspace, default_config
+
+
+@unittest.skipUnless(os.name == "nt", "requires Windows directory sharing semantics")
+class WindowsDirectory(unittest.TestCase):
+    def test_ordinary_directory_rename_requires_released_handle(self):
+        # Only the test's own new, empty leaf directory; no concurrent operations.
+        with TemporaryDirectory() as tmp:
+            parent = Path(tmp).resolve()
+            leaf, renamed = parent/"leaf", parent/"renamed"
+            leaf.mkdir()
+            with skills_open._directory(leaf):
+                with self.assertRaises(OSError) as refused:
+                    os.rename(leaf, renamed)
+                # Windows may report sharing violation or access denied.
+                self.assertIn(refused.exception.winerror, (32, 5))
+                self.assertTrue(leaf.is_dir())
+                self.assertFalse(renamed.exists())
+            os.rename(leaf, renamed)
+            self.assertFalse(leaf.exists())
+            self.assertTrue(renamed.is_dir())
 
 
 @unittest.skipUnless(which("git"), "requires Git")
