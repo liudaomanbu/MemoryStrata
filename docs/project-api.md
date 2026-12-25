@@ -116,9 +116,16 @@ The callback receives a scoped, explicitly untrusted input and returns only
 an assessment proposal. Failed calls stay queued. No built-in network or
 shell execution, and no background process is installed by default.
 
-The other actions are skill (name), tasks (level, day, optional task), source
-(level and receipt, only with explicit raw-text rights), and handoff (level,
-task, optional content and previous version). See [workspace](workspace.md).
+The other actions are skill (name), tasks (level, day, optional task,
+`include_all` and `include_runtime`), board (day, optional `level`, `task`
+focus binding, `note` and `include_terminal` — a `dots`-style scoped task and
+active multithread/device board showing all non-terminal tasks, checkpoint
+`device_id`/`same_device` metadata, and live peer threads within authorized
+partitions), source (level and receipt, only with explicit raw-text rights),
+and handoff (level, task, optional content and previous version). `project init`
+accepts an optional privacy-safe `--device-id`, and client commands (`serve`,
+`mcp`, `send`, `handoff`, `revalidate`, `connect`) accept an optional
+`--harness` slug. See [workspace](workspace.md).
 
 ## Separate human/operator terminal
 

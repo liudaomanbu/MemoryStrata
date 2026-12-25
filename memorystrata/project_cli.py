@@ -111,10 +111,13 @@ def register(commands):
             p.add_argument("--candidate-age-days", type=int, required=True)
         if verb in ("send", "serve", "mcp", "worker", "connect", "triage", "health", "handoff", "revalidate"):
             p.add_argument("--profile", default="local")
+        if verb in ("send", "serve", "mcp", "connect", "handoff", "revalidate"):
+            p.add_argument("--harness", help="optional privacy-safe harness identifier (e.g. codex, antigravity)")
         if verb in ("admin", "send"):
             p.add_argument("--from", dest="input", type=Path, help="explicit JSON request file instead of stdin")
         if verb == "init":
             p.add_argument("--config", type=Path, help="reviewed workspace configuration")
+            p.add_argument("--device-id", help="privacy-safe logical device identifier for this machine")
 
 
 def request(path, limit):
@@ -142,6 +145,8 @@ def connection(c, program, interpreter):
     args = ["-I", str(app), "project", "mcp", "--home", str(c.w.root), "--scope", c.scope]
     if c.profile != "local":
         args += ["--profile", c.profile]
+    if c.harness is not None:
+        args += ["--harness", c.harness]
     require(all(unicodedata.category(ch) not in ("Cc", "Cf", "Cs", "Zl", "Zp")
                 for value in [str(py), *args] for ch in value), "unsupported path characters")
     require(all("${" not in value for value in [str(py), *args]),
@@ -195,8 +200,8 @@ def run(args):
             return Kit(args.kit).restore(args.archive, args.home, admitted=args.admitted)
         if args.verb == "init":
             cfg = request(args.config, MAX_REQUEST) if args.config else default_config(args.scope)
-            w = Workspace.create(args.home, cfg)
-            return {"status": "initialized", "policy": w.policy,
+            w = Workspace.create(args.home, cfg, device_id=args.device_id)
+            return {"status": "initialized", "policy": w.policy, "device_id": w.device_id,
                     "authority": "markdown-git", "scopes": sorted(w.config["scopes"])}
         if args.verb == "hook":
             from .hook import dispatch
@@ -223,7 +228,7 @@ def run(args):
         if args.verb == "admin":
             return operate(w, args.scope, request(args.input, 48*1024*1024))
         if args.verb == "connect":
-            c = Client(w, args.scope, args.profile)
+            c = Client(w, args.scope, args.profile, harness=args.harness)
             try:
                 entry = connection(c, getattr(__loader__, "archive", None), sys.executable)
                 if args.root is not None:
@@ -240,7 +245,7 @@ def run(args):
                 return setup
             finally:
                 c.close()
-        c = Client(w, args.scope, args.profile)
+        c = Client(w, args.scope, args.profile, harness=getattr(args, "harness", None))
         if args.verb == "worker":
             from .worker import run as run_worker
             return run_worker(c, args)

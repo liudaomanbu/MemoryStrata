@@ -2,21 +2,24 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import os
 from pathlib import Path
 from secrets import token_hex
 from tempfile import NamedTemporaryFile
+from time import time
 
 from .access import Broker, Profile
 from .book import exact, name, names, text
 from .journal import Journal, parse, stable
-from .security import DENIED, ORDER, highest, protected, rank, screen
+from .ledger import effective_time
+from .security import DENIED, ORDER, PENDING, highest, protected, rank, screen, utc
 from .skills_open import OpenGuidance, validate as validate_open_guidance, visible
-from .tasks import TERMINAL
+from .tasks import PHASES, TERMINAL, status
 from .wire import Invalid, Stale, require, sha
 
 HANDOFF = "goal next ruled_out constraints pointers"
+THREAD_TTL_SECONDS = 1800
 _UNSELECTED = object()
 
 
@@ -115,6 +118,33 @@ def _context_state(state):
     return base, epochs
 
 
+def _valid_device_id(value) -> bool:
+    return type(value) is str and name(value) and screen(value) == "public"
+
+
+def _load_or_init_device_id(root: Path, vault_id: str, explicit: str | None = None) -> str:
+    node_path = root / "node.json"
+    require(not node_path.is_symlink(), "refusing symlinked node identity")
+    if explicit is not None:
+        require(_valid_device_id(explicit), "invalid logical device_id")
+        atomic(node_path, {"device_id": explicit})
+        return explicit
+    if node_path.is_file():
+        node = parse(node_path.read_bytes())
+        exact(node, "device_id")
+        require(_valid_device_id(node["device_id"]), "invalid logical device_id")
+        return node["device_id"]
+    fallback = "node-" + sha(vault_id.encode())[:16]
+    if (root / "incomplete").exists() or (root / "quarantined").exists():
+        return fallback
+    generated = "node-" + token_hex(8)
+    try:
+        atomic(node_path, {"device_id": generated})
+        return generated
+    except OSError:
+        return fallback
+
+
 class Workspace:
     """Config and handoffs are kept outside all ledger repositories."""
 
@@ -123,6 +153,7 @@ class Workspace:
         self.lockfile = self.root / "broker.lock"
         self.identity = parse((self.root/"identity").read_bytes())["vault"]
         require(name(self.identity), "workspace identity")
+        self.device_id = _load_or_init_device_id(self.root, self.identity)
         self.state = parse((self.root / "current.json").read_bytes())
         self.policy_state, self.context_epochs = _context_state(self.state)
         self.policy = self.state["policy"]
@@ -136,20 +167,34 @@ class Workspace:
                              destinations=self.config["destinations"], scope_valid=self.scope_active)
 
     @classmethod
-    def create(cls, root, cfg, *, restoring=False):
+    def create(cls, root, cfg, *, restoring=False, device_id=None):
         validate_config(cfg)
+        if device_id is not None:
+            require(_valid_device_id(device_id), "invalid logical device_id")
         path = Path(root)
         path.mkdir(mode=0o700)
         if restoring:
             (path/"incomplete").write_bytes(b"1")
-        atomic(path/"identity", {"vault": token_hex(16)})
-        for sub in ("work", "policies", "cache"):
+        vault_id = token_hex(16)
+        atomic(path/"identity", {"vault": vault_id})
+        atomic(path/"node.json", {"device_id": device_id or ("node-" + token_hex(8))})
+        for sub in ("work", "policies", "cache", "runtime"):
             (path/sub).mkdir(mode=0o700)
         (path/"broker.lock").write_bytes(b"1")
         for level in cfg["levels"]:
             Journal.create(path/(level+".git"), level)
         cls._publish(path, cfg, restoring, {k: 0 for k in cfg["levels"]})
         return cls(path)
+
+    def set_device_id(self, device_id: str):
+        """Trusted owner control: set this machine's privacy-safe logical device_id."""
+        require(_valid_device_id(device_id), "invalid logical device_id")
+        with locked(self.lockfile):
+            require(not (self.root/"incomplete").exists() and not (self.root/"quarantined").exists(),
+                    "incomplete or quarantined workspace")
+            atomic(self.root/"node.json", {"device_id": device_id})
+            self.device_id = device_id
+            return Workspace(self.root)
 
     @staticmethod
     def _publish(root, cfg, paused, floors):
@@ -209,9 +254,13 @@ class Workspace:
             self._publish(self.root, cfg, paused, self.state["floors"])
             return Workspace(self.root)
 
-    def issue(self, profile="local"):
+    def issue(self, profile="local", *, harness=None):
         require(self.active(), "workspace paused or policy changed")
-        return self.broker.issue(profile_for(self.config, profile))
+        require(harness is None or (name(harness) and screen(harness) == "public"), "invalid harness")
+        p = profile_for(self.config, profile)
+        bound = replace(p, device_id=p.device_id or self.device_id,
+                        harness=harness if harness is not None else p.harness)
+        return self.broker.issue(bound)
 
     def owner(self, level, events, *, expected, expected_authority=None):
         """Versioned ordinary control-plane mutation. Never expose to a model."""
@@ -272,6 +321,333 @@ class Workspace:
     def _work_path(self, level, scope, task):
         return self.root / "work" / (sha(stable([level, scope, task]))+".json")
 
+    def _threads_dir(self, *, create=False) -> Path | None:
+        runtime_dir = self.root / "runtime"
+        require(not runtime_dir.is_symlink(), "refusing symlinked runtime directory")
+        tdir = runtime_dir / "threads"
+        if tdir.exists():
+            require(not tdir.is_symlink() and tdir.is_dir(), "invalid runtime threads directory")
+            return tdir
+        if not create:
+            return None
+        runtime_dir.mkdir(mode=0o700, exist_ok=True)
+        tdir.mkdir(mode=0o700, exist_ok=True)
+        return tdir
+
+    def _checkpoint_meta_unlocked(self, session, level, scope, task_id, task_generation):
+        path = self._work_path(level, scope, task_id)
+        if not path.is_file() or path.is_symlink():
+            return None
+        try:
+            prior = parse(path.read_bytes())
+        except (Invalid, OSError, TypeError, ValueError):
+            return None
+        if prior.get("generation") != task_generation or not name(prior.get("version", "")):
+            return None
+        caller_dev = session.profile.device_id or self.device_id
+        rec_dev = prior.get("device_id")
+        meta = {
+            "version": prior["version"],
+            "device_id": rec_dev,
+            "environment": prior.get("environment"),
+            "same_device": rec_dev in (None, caller_dev),
+        }
+        if "harness" in prior and prior["harness"] is not None:
+            meta["harness"] = prior["harness"]
+        if "updated_at" in prior and prior["updated_at"] is not None:
+            meta["updated_at"] = prior["updated_at"]
+        return meta
+
+    def _touch_thread_unlocked(self, session, scope, *, level, task=_UNSELECTED,
+                               clear_focus=False, note=_UNSELECTED, ttl=THREAD_TTL_SECONDS,
+                               persist=True):
+        require(type(ttl) is int and 5 <= ttl <= 86400, "invalid thread lease ttl")
+        if clear_focus:
+            require(task is _UNSELECTED, "do not combine task and clear_focus")
+        if task is not _UNSELECTED and task is not None:
+            require(name(task), "invalid thread focus task")
+        if note is not _UNSELECTED and note is not None:
+            require(text(note) and len(note) <= 120 and "\n" not in note and "\r" not in note
+                    and rank(screen(note)) <= rank(level), "invalid thread note")
+        now_iso = utc()
+        now_ep = int(time())
+        tdir = self._threads_dir(create=False)
+        tpath = (tdir / (session.thread_id + ".json")) if tdir is not None else None
+        if tpath is not None:
+            require(not tpath.is_symlink(), "refusing symlinked thread lease")
+        prior = {}
+        if tpath is not None and tpath.is_file():
+            try:
+                loaded = parse(tpath.read_bytes())
+                if loaded.get("thread_id") == session.thread_id and loaded.get("expires_epoch", 0) > now_ep:
+                    prior = loaded
+            except (Invalid, OSError, TypeError, ValueError):
+                prior = {}
+        same_mem_scope = session.active_scope == scope
+        if clear_focus:
+            cur_task = None
+        elif task is _UNSELECTED:
+            if "task" in prior and prior.get("scope") == scope:
+                cur_task = prior.get("task")
+            else:
+                cur_task = session.active_task if same_mem_scope else None
+        else:
+            cur_task = task
+        if note is _UNSELECTED:
+            if clear_focus:
+                cur_note = None
+            elif "note" in prior and prior.get("scope") == scope:
+                cur_note = prior.get("note")
+            else:
+                cur_note = session.active_note if same_mem_scope else None
+        else:
+            cur_note = note
+
+        started_iso = prior.get("started_at") or session.started_at or now_iso
+        session.active_scope = scope
+        session.active_level = level
+        session.active_task = cur_task
+        session.active_note = cur_note
+        session.started_at = started_iso
+        session.updated_at = now_iso
+
+        dev = session.profile.device_id or self.device_id
+        record = {
+            "thread_id": session.thread_id,
+            "device_id": dev,
+            "environment": session.profile.environment,
+            "scope": scope,
+            "level": level,
+            "task": cur_task,
+            "started_at": started_iso,
+            "updated_at": now_iso,
+            "expires_epoch": now_ep + ttl,
+        }
+        if session.profile.harness is not None:
+            record["harness"] = session.profile.harness
+        if cur_note is not None:
+            record["note"] = cur_note
+
+        if persist:
+            if clear_focus and cur_note is None:
+                if tpath is not None and tpath.exists():
+                    tpath.unlink(missing_ok=True)
+            else:
+                write_dir = self._threads_dir(create=True)
+                write_path = write_dir / (session.thread_id + ".json")
+                require(not write_path.is_symlink(), "refusing symlinked thread lease")
+                atomic(write_path, record)
+        return record
+
+    def touch_thread(self, session, scope, *, level=None, task=_UNSELECTED,
+                     clear_focus=False, note=_UNSELECTED, ttl=THREAD_TTL_SECONDS):
+        gate = self.broker
+        with locked(self.lockfile), gate.lock:
+            if not gate._live(session, scope):
+                return None
+            eff_level = self.config["scopes"][scope] if level is None else level
+            if eff_level not in self.paths or gate._access(session, scope, eff_level):
+                return None
+            return self._touch_thread_unlocked(
+                session, scope, level=eff_level, task=task,
+                clear_focus=clear_focus, note=note, ttl=ttl,
+            )
+
+    def release_thread(self, session):
+        try:
+            tdir = self._threads_dir(create=False)
+            if tdir is None:
+                return
+            tpath = tdir / (session.thread_id + ".json")
+            if not tpath.is_symlink():
+                tpath.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _visible_threads_unlocked(self, session, scope, allowed_levels, *, clean_expired=False):
+        tdir = self._threads_dir(create=False)
+        now_ep = int(time())
+        caller_dev = session.profile.device_id or self.device_id
+        by_tid = {}
+        if tdir is not None:
+            for entry in sorted(tdir.glob("*.json")):
+                if entry.is_symlink():
+                    continue
+                try:
+                    rec = parse(entry.read_bytes())
+                    exp = rec.get("expires_epoch")
+                    if type(exp) is not int or exp <= now_ep:
+                        if clean_expired:
+                            entry.unlink(missing_ok=True)
+                        continue
+                    tid = rec.get("thread_id")
+                    lvl = rec.get("level")
+                    sc = rec.get("scope")
+                    dev = rec.get("device_id")
+                    env = rec.get("environment")
+                    if (not name(tid) or sc != scope or lvl not in allowed_levels
+                            or not name(dev) or not name(env)):
+                        continue
+                    view = {
+                        "thread_id": tid,
+                        "is_self": tid == session.thread_id,
+                        "device_id": dev,
+                        "same_device": dev == caller_dev,
+                        "environment": env,
+                        "level": lvl,
+                        "task": rec.get("task"),
+                        "started_at": rec.get("started_at"),
+                        "updated_at": rec.get("updated_at"),
+                    }
+                    if "harness" in rec and name(rec["harness"]):
+                        view["harness"] = rec["harness"]
+                    if "note" in rec and text(rec["note"]) and rank(screen(rec["note"])) <= rank(lvl):
+                        view["note"] = rec["note"]
+                    by_tid[tid] = view
+                except (Invalid, OSError, TypeError, ValueError, KeyError):
+                    continue
+        # Merge in-process live Broker sessions so read-only threads never need disk writes.
+        for live_sess in list(self.broker.sessions.values()):
+            if live_sess.active_scope != scope:
+                continue
+            lvl = live_sess.active_level
+            if lvl not in allowed_levels:
+                continue
+            tid = live_sess.thread_id
+            if tid in by_tid:
+                continue
+            dev = live_sess.profile.device_id or self.device_id
+            view = {
+                "thread_id": tid,
+                "is_self": tid == session.thread_id,
+                "device_id": dev,
+                "same_device": dev == caller_dev,
+                "environment": live_sess.profile.environment,
+                "level": lvl,
+                "task": live_sess.active_task,
+                "started_at": live_sess.started_at,
+                "updated_at": live_sess.updated_at,
+            }
+            if live_sess.profile.harness is not None:
+                view["harness"] = live_sess.profile.harness
+            if live_sess.active_note and rank(screen(live_sess.active_note)) <= rank(lvl):
+                view["note"] = live_sess.active_note
+            by_tid[tid] = view
+        out = list(by_tid.values())
+        out.sort(key=lambda r: (not r["is_self"], r.get("updated_at") or "", r["thread_id"]))
+        return out
+
+    def board(self, session, scope, day, *, level=None, task=_UNSELECTED,
+              clear_focus=False, note=_UNSELECTED, include_terminal=False):
+        """Dots-style scoped task lifecycle, checkpoint device ownership and multithread board."""
+        require(name(scope) and effective_time(day) and type(include_terminal) is bool
+                and type(clear_focus) is bool, "invalid board query")
+        if clear_focus and task is not _UNSELECTED:
+            return DENIED.copy()
+        gate = self.broker
+        with locked(self.lockfile), gate.lock:
+            if not gate._live(session, scope):
+                return DENIED.copy()
+            if level is not None:
+                require(level in self.paths, "unavailable level")
+                denied = gate._access(session, scope, level)
+                if denied:
+                    return denied
+                visible_levels = [level]
+            else:
+                visible_levels = [lvl for lvl in self.paths if not gate._access(session, scope, lvl)]
+                if not visible_levels:
+                    default_lvl = self.config["scopes"][scope]
+                    return gate._access(session, scope, default_lvl) or DENIED.copy()
+            books, stamp = gate._snapshot()
+            focus_level = level or self.config["scopes"][scope]
+            if focus_level not in visible_levels:
+                focus_level = visible_levels[0]
+            if task is not _UNSELECTED and task is not None:
+                require(name(task), "invalid focus task")
+                matched_levels = []
+                for lvl in visible_levels:
+                    b = books[lvl]
+                    t_obj = b.tasks.get((scope, task))
+                    if t_obj is None or t_obj["phase"] in TERMINAL:
+                        continue
+                    if any(gate._route(books, scope, k) != [lvl] for k in t_obj["requirements"]):
+                        return PENDING.copy()
+                    matched_levels.append(lvl)
+                if len(matched_levels) != 1:
+                    return DENIED.copy()
+                focus_level = matched_levels[0]
+            mutating_focus = (task is not _UNSELECTED or clear_focus or note is not _UNSELECTED)
+            self_rec = self._touch_thread_unlocked(
+                session, scope, level=focus_level, task=task,
+                clear_focus=clear_focus, note=note, persist=mutating_focus,
+            )
+            threads = self._visible_threads_unlocked(
+                session, scope, set(visible_levels), clean_expired=mutating_focus,
+            )
+            by_task = {}
+            for th in threads:
+                if th.get("task"):
+                    by_task.setdefault(th["task"], []).append(th["thread_id"])
+            phase_rank = {
+                "awaiting_evidence": 0,
+                "active": 1,
+                "planned": 2,
+                "paused": 3,
+                "exploring": 4,
+                "completed": 5,
+                "dropped": 6,
+            }
+            cards, touched_levels = [], [focus_level]
+            for lvl in visible_levels:
+                b = books[lvl]
+                for (domain, tid), t_obj in b.tasks.items():
+                    if domain != scope:
+                        continue
+                    if any(gate._route(books, scope, k) != [lvl] for k in t_obj["requirements"]):
+                        continue
+                    val = status(b, scope, tid, day)
+                    eff_phase = val["effective_phase"]
+                    if not include_terminal and eff_phase in TERMINAL:
+                        continue
+                    ckpt = self._checkpoint_meta_unlocked(session, lvl, scope, tid, t_obj["generation"])
+                    card = {
+                        "task": tid,
+                        "level": lvl,
+                        "phase": t_obj["phase"],
+                        "effective_phase": eff_phase,
+                        "goal": t_obj["goal"],
+                        "missing": val["missing"],
+                        "generation": t_obj["generation"],
+                        "checkpoint": ckpt,
+                        "active_threads": by_task.get(tid, []),
+                    }
+                    require(rank(screen(card)) <= rank(lvl), "task board classification changed")
+                    cards.append(card)
+                    touched_levels.append(lvl)
+            for th in threads:
+                touched_levels.append(th["level"])
+            focus_task = self_rec.get("task")
+            cards.sort(key=lambda c: (c["task"] != focus_task, phase_rank[c["effective_phase"]], c["task"]))
+            if not gate._current(stamp) or not gate._live(session, scope):
+                return PENDING.copy()
+            session.taint = highest(session.taint, *touched_levels)
+            self_view = next((th for th in threads if th["is_self"]), {
+                "thread_id": session.thread_id,
+                "is_self": True,
+                "device_id": self_rec["device_id"],
+                "same_device": True,
+                "environment": self_rec["environment"],
+                "level": self_rec["level"],
+                "task": self_rec["task"],
+            })
+            return {
+                "status": "ready",
+                "self": self_view,
+                "threads": threads,
+                "tasks": cards,
+            }
+
     def handoff(self, session, level, scope, task, *, content=None, previous=_UNSELECTED,
                 expected_generation=_UNSELECTED):
         require(name(scope) and name(task) and level in self.paths, "invalid handoff")
@@ -301,6 +677,7 @@ class Workspace:
                 prior = {}
             if guarded and expected_generation is not None and previous != prior.get("version"):
                 raise Stale("handoff changed; reload before editing")
+            caller_dev = session.profile.device_id or self.device_id
             if content is not None:
                 exact(content, HANDOFF)
                 require(all(type(v) is str and len(v) <= 8192 for v in content.values())
@@ -310,9 +687,17 @@ class Workspace:
                 if (None if previous is _UNSELECTED else previous) != prior.get("version"):
                     raise Stale("handoff changed; reload before editing")
                 require(gate._current(stamp), "newer task state")
+                meta = {
+                    "device_id": caller_dev,
+                    "environment": session.profile.environment,
+                    "updated_at": utc(),
+                }
+                if session.profile.harness is not None:
+                    meta["harness"] = session.profile.harness
                 prior = {"task": task, "generation": t["generation"], "version": token_hex(16),
-                         "content": content}
+                         **meta, "content": content}
                 atomic(path, prior)
+                self._touch_thread_unlocked(session, scope, level=level, task=task)
             if not prior and not guarded:
                 return {"status": "absent"}
             require(gate._current(stamp), "newer task state")
@@ -321,7 +706,8 @@ class Workspace:
                 # This authorized, named read discloses generation metadata,
                 # so apply the same existing taint rule as a present checkpoint.
                 return {"status": "absent", "generation": t["generation"], "version": None}
-            return {"status": "ready", **prior}
+            same_dev = prior.get("device_id") in (None, caller_dev)
+            return {"status": "ready", **prior, "same_device": same_dev}
 
     def guidance(self, session, scope, *, skill=_UNSELECTED, verified_model=None, resource=None):
         """Trusted local broker only: an asserted profile name is not a verified model ID."""

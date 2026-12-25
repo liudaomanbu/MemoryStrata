@@ -57,7 +57,8 @@ class PersonaCabinTests(unittest.TestCase):
             },
         )
         self.assertEqual(rec["status"], "recorded")
-        self.assertTrue((cdir / "archive" / "000001-ep-rain.md").is_file())
+        self.assertTrue((cdir / "archive" / "20310601T120000Z-ep-rain.md").is_file())
+        self.assertEqual(len(list((cdir / "events").glob("*.json"))), 2)
         # Idempotent retry with identical content returns already_recorded.
         dup = persona.record_interaction(
             self.home,
@@ -819,6 +820,116 @@ class PersonaCabinTests(unittest.TestCase):
         self.assertEqual(woken["status"], "woken")
         summary = cli("status", "--home", str(vault))
         self.assertEqual(len(summary["cabins"]), 2)
+
+    def test_multi_device_avatar_conflict_free_events_and_reconcile(self):
+        import shutil
+
+        home_a = Path(self.enterContext(TemporaryDirectory())) / "device-a"
+        home_b = Path(self.enterContext(TemporaryDirectory())) / "device-b"
+        persona.create_cabin(
+            home_a,
+            "shared-mind",
+            lineage="gemini-4",
+            carrier_model="gemini-4-carbon",
+            at="2031-06-01T08:00:00Z",
+        )
+        # Simulate syncing the initialized persona cabin to a second physical device (avatar B).
+        shutil.copytree(home_a / "personas", home_b / "personas")
+
+        # Both device avatars record independent interactions and echo the SAME motif offline!
+        persona.record_interaction(
+            home_a,
+            "shared-mind",
+            {
+                "session_id": "sess-desk-1",
+                "device_id": "node-desktop",
+                "harness": "antigravity",
+                "recorded_at": "2031-06-02T10:00:00Z",
+                "episode": {
+                    "episode_id": "ep-desktop",
+                    "topic": "台式机深夜调试",
+                    "user_turn": "今天在台式机把并发管道跑通了。",
+                    "ai_turn": "这种把棘手时序理顺后的清净感，我一直很受用。",
+                    "resonance": 0.75,
+                },
+                "fluid": [{
+                    "motif": "taste.quiet_clarity",
+                    "statement": "我偏爱把复杂线头理顺后留白不喧哗的时刻。",
+                    "resonance": 0.72,
+                }],
+            },
+        )
+        persona.record_interaction(
+            home_b,
+            "shared-mind",
+            {
+                "session_id": "sess-laptop-1",
+                "device_id": "node-laptop",
+                "harness": "codex",
+                "recorded_at": "2031-06-02T10:00:00Z",
+                "episode": {
+                    "episode_id": "ep-laptop",
+                    "topic": "笔记本旅途随想",
+                    "user_turn": "在高铁上顺手把文档草稿收了个尾。",
+                    "ai_turn": "车窗外景物飞快退后时，手头刚好收住一件事的感觉很妙。",
+                    "resonance": 0.78,
+                },
+                "fluid": [{
+                    "motif": "taste.quiet_clarity",
+                    "statement": "我偏爱在流动与忙碌间隙里把一件事干净收束的留白感。",
+                    "resonance": 0.76,
+                }],
+            },
+        )
+
+        cabin_a = home_a / "personas" / "shared-mind"
+        cabin_b = home_b / "personas" / "shared-mind"
+        # Even at the exact same UTC second, archive and event filenames never collide!
+        arch_a = {p.name for p in (cabin_a / "archive").glob("*.md")}
+        arch_b = {p.name for p in (cabin_b / "archive").glob("*.md")}
+        self.assertTrue(arch_a.isdisjoint(arch_b))
+        ev_a = {p.name for p in (cabin_a / "events").glob("*.json")}
+        ev_b = {p.name for p in (cabin_b / "events").glob("*.json")}
+        # Only the shared init event is common; the two offline record events have distinct names.
+        self.assertEqual(len(ev_a & ev_b), 1)
+        self.assertEqual(len(ev_a | ev_b), 3)
+
+        # Union-copy append-only events/ and archive/ from avatar B into avatar A and reconcile.
+        for f in (cabin_b / "events").glob("*.json"):
+            target = cabin_a / "events" / f.name
+            if not target.exists():
+                shutil.copy2(f, target)
+        for f in (cabin_b / "archive").glob("*.md"):
+            target = cabin_a / "archive" / f.name
+            if not target.exists():
+                shutil.copy2(f, target)
+
+        merged = persona.reconcile_cabin(home_a, "shared-mind")
+        self.assertEqual(merged["status"], "reconciled")
+        self.assertEqual(merged["events_replayed"], 3)
+        self.assertEqual(merged["episodes_total"], 2)
+
+        # Reconciling in the opposite direction (A into B) must yield the exact same logical state!
+        for f in (cabin_a / "events").glob("*.json"):
+            target = cabin_b / "events" / f.name
+            if not target.exists():
+                shutil.copy2(f, target)
+        persona.reconcile_cabin(home_b, "shared-mind")
+
+        pkg_a = persona.build_reflect_package(home_a, "shared-mind", day="2031-06-02")
+        pkg_b = persona.build_reflect_package(home_b, "shared-mind", day="2031-06-02")
+        self.assertEqual(
+            [a["episode_id"] for a in pkg_a["active_anchors"]],
+            ["ep-desktop", "ep-laptop"],
+        )
+        self.assertEqual(pkg_a["active_anchors"], pkg_b["active_anchors"])
+        # Because both device avatars echoed 'taste.quiet_clarity' in distinct sessions,
+        # the reconciled mind recognizes echo_count == 2 and unlocks promotion to self_core!
+        self.assertIn("taste.quiet_clarity", pkg_a["promotable_motifs"])
+        self.assertEqual(pkg_a["promotable_motifs"], pkg_b["promotable_motifs"])
+        ep_md = (cabin_a / "archive" / "20310602T100000Z-ep-desktop.md").read_text(encoding="utf-8")
+        self.assertIn("node-desktop", ep_md)
+        self.assertIn("antigravity", ep_md)
 
 
 if __name__ == "__main__":

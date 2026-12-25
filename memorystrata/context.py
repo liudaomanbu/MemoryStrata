@@ -174,6 +174,9 @@ def startup(client, day, *, required=(), lines=8, budget=4096, task=None, task_m
                 continue
             row = {"task": uid, "level": level, "goal": t["goal"], "phase": phase,
                    "missing": current["missing"]}
+            ckpt = w._checkpoint_meta_unlocked(s, level, scope, uid, t["generation"])
+            if ckpt is not None:
+                row["checkpoint"] = ckpt
             require(rank(screen(row)) <= rank(level), "task visibility changed")
             task_rows.append(row)
     order = {"awaiting_evidence": 0, "active": 1, "planned": 2}
@@ -235,6 +238,26 @@ def startup(client, day, *, required=(), lines=8, budget=4096, task=None, task_m
     if not g._current(heads) or not g._live(s, scope):
         return PENDING.copy()
     item_levels = [levels[item["anchor"]] for item in result["items"]]
+    visible_level_set = {lvl for lvl, _ in visible_books}
+    focus_level = w.config["scopes"][scope]
+    if focus_level in visible_level_set:
+        selected_tasks = {r["task"] for r in result["tasks"]}
+        initial_focus = task if (task is not None and task in selected_tasks) else None
+        try:
+            if initial_focus is not None:
+                w._touch_thread_unlocked(s, scope, level=focus_level, task=initial_focus, persist=False)
+            else:
+                w._touch_thread_unlocked(s, scope, level=focus_level, persist=False)
+            peers = [th for th in w._visible_threads_unlocked(s, scope, visible_level_set)
+                     if not th["is_self"]]
+            if peers:
+                result["peer_threads"] = peers
+                if not fits():
+                    result.pop("peer_threads", None)
+                else:
+                    item_levels.extend(th["level"] for th in peers)
+        except OSError:
+            result.pop("peer_threads", None)
     s.taint = highest(issued_level, *open_levels, *item_levels, *(item["level"] for item in result["tasks"]))
     if len(s.snapshots) >= 64:
         s.snapshots.pop(next(iter(s.snapshots)))

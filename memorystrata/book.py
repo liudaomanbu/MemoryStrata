@@ -341,12 +341,12 @@ class Book:
 
     def _capture(self, uid, scope, raw, *, owner_date=False):
         exact(raw, "origin edition text targets",
-              "issued authority independent trace source reader context attachment media timezone report owner_review owner_source")
+              "issued authority independent trace source reader device_id harness context attachment media timezone report owner_review owner_source")
         require(name(raw["origin"]) and name(raw["edition"]) and text(raw["text"])
                 and names(raw["targets"]), "receipt metadata")
         for k in ("authority", "independent"):
             require(type(raw.get(k, False)) is bool, "receipt attestation")
-        for k in ("trace", "source", "reader", "context"):
+        for k in ("trace", "source", "reader", "device_id", "harness", "context"):
             require(k not in raw or name(raw[k]), "provenance")
         zone = raw.get("timezone", "UTC")
         require(type(zone) is str and ZONE.fullmatch(zone), "invalid local timezone")
@@ -379,7 +379,7 @@ class Book:
             exact(draft, "value rationale")
             require(raw["origin"] == "owner-reserved" and len(raw["targets"]) == 1
                     and not set(raw) & {"authority", "independent", "issued", "reader", "source",
-                                        "attachment", "media", "report", "context"}
+                                        "device_id", "harness", "attachment", "media", "report", "context"}
                     and text(draft["value"]) and len(draft["value"]) <= 1024
                     and text(draft["rationale"]) and len(draft["rationale"]) <= 1024,
                     "owner-reserved intake requires one explicit field and an immutable draft")
