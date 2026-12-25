@@ -9,8 +9,13 @@ an explicit owner-chosen name; never raw OS hostnames or user paths). Restoring
 a backup onto another machine preserves the vault identity while giving the new
 machine its own local `node.json` `device_id`, treating concurrent sessions on
 one machine as multithreaded execution and sessions across machines as separate
-embodiments (avatars) of the same mind. Keep `current.json`, `node.json`,
-`runtime/`, policies and the lock out of client reach.
+embodiments (avatars) of the same mind. `node.json` stores only this self-pointer,
+not concrete hardware specs: long-lived device facts (role, hardware/GPU/network
+capabilities, upgrades and retirement intervals) live in the shared objective
+Layer-2 ledger under `device.<device_id>` / `device.<device_id>.*` atomic-state
+anchors (governed by confidentiality ceilings and bitemporal history, while
+ephemeral runtime stats remain queried live via `doctor`). Keep `current.json`,
+`node.json`, `runtime/`, policies and the lock out of client reach.
 Public/private/sensitive ledgers live in separate repositories. Versioned
 policy swaps invalidate old sessions, including after a pause and resume.
 Changing the partition inventory is a migration, not a way to hide a

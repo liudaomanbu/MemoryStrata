@@ -18,8 +18,10 @@ from memorystrata.transport import RPC
 from memorystrata.wire import Invalid
 from memorystrata.workspace import Workspace, default_config
 try:
+    from test_access import record
     from test_journal import DAY, event
 except ImportError:
+    from tests.test_access import record
     from tests.test_journal import DAY, event
 
 
@@ -319,6 +321,110 @@ class MultithreadDeviceAndBoardTests(unittest.TestCase):
         self.assertEqual(board_out["status"], "ready")
         self.assertEqual(board_out["self"]["device_id"], "node-cli-test")
         self.assertEqual(board_out["self"]["harness"], "codex")
+
+    def test_objective_device_profile_linkage_bitemporal_and_confidentiality(self):
+        cfg = default_config("unit")
+        cfg["levels"].append("sensitive")
+        cfg["admitted"] = True
+        cfg["profiles"]["high"] = {
+            **cfg["profiles"]["local"],
+            "clearance": "sensitive",
+            "model_limit": "sensitive",
+            "environment_limit": "sensitive",
+            "automatic": "sensitive",
+        }
+        w = Workspace.create(self.tmp / "device-ledger-vault", cfg, device_id="node-laptop")
+        # Populate ordinary facts + two objective Layer-2 device profiles (with bitemporal upgrade on laptop).
+        events = (
+            record("n1", "alpha note", "2032-01-01", anchor="alpha.note")
+            + record("n2", "beta note", "2032-01-01", anchor="beta.note")
+            + record("d-ws", "home workstation 64GB GPU", "2032-01-01", anchor="device.node-workstation")
+            + record("d-lap-v1", "travel laptop 16GB no-dGPU", "2032-01-01", anchor="device.node-laptop")
+            + record("d-lap-v2", "travel laptop upgraded 32GB no-dGPU", "2032-01-05", anchor="device.node-laptop")
+        )
+        w.owner("private", events, expected=0)
+        # Also add a sensitive-tier server device profile and a sensitive sub-attribute on current laptop.
+        w.owner(
+            "sensitive",
+            record("d-sec-srv", "intranet isolated build server", "2032-01-01", anchor="device.node-intranet")
+            + record("d-lap-net", "corp-vpn-cert-slot-bound", "2032-01-01", anchor="device.node-laptop.network"),
+            expected=0,
+        )
+
+        low = Client(w, "unit", "local", harness="codex")
+        self.addCleanup(low.close)
+
+        # 1. Under tight Layer-1 line budget (lines=2: 1 header + 1 item), current machine's
+        #    device.node-laptop profile is automatically prioritized ahead of alpha.note / beta.note!
+        s_tight = low.call({"action": "start", "day": "2032-01-06", "lines": 2, "budget": 4096})
+        self.assertEqual(s_tight["status"], "selected")
+        self.assertEqual([it["anchor"] for it in s_tight["items"]], ["device.node-laptop"])
+        self.assertEqual(s_tight["items"][0]["value"], "travel laptop upgraded 32GB no-dGPU")
+        self.assertEqual(s_tight.get("device_id"), "node-laptop")
+
+        # 2. On the board: current device is pinned first, bitemporal history resolves accurately,
+        #    peer device (node-workstation) is visible for global cross-avatar planning,
+        #    while sensitive node-intranet is completely hidden and current device reports permission_required hint!
+        b_hist = low.call({"action": "board", "day": "2032-01-03"})
+        self.assertEqual(b_hist["self"]["device_profile"][0]["value"], "travel laptop 16GB no-dGPU")
+
+        b_cur = low.call({"action": "board", "day": "2032-01-06"})
+        self.assertEqual([d["anchor"] for d in b_cur["devices"]],
+                         ["device.node-laptop", "device.node-workstation"])
+        self.assertTrue(b_cur["devices"][0]["is_current_device"])
+        self.assertEqual(b_cur["devices"][0]["value"], "travel laptop upgraded 32GB no-dGPU")
+        self.assertFalse(b_cur["devices"][1]["is_current_device"])
+        self.assertEqual(b_cur["devices"][1]["value"], "home workstation 64GB GPU")
+        self.assertEqual(
+            b_cur["self"]["device_profile_status"],
+            {"status": "permission_required", "required_level": "sensitive"},
+        )
+        self.assertNotIn(b"node-intranet", stable(b_cur))
+        self.assertNotIn(b"corp-vpn-cert", stable(b_cur))
+
+        # 3. High-clearance session sees both private and sensitive device profiles seamlessly.
+        high = Client(w, "unit", "high", harness="antigravity")
+        self.addCleanup(high.close)
+        b_high = high.call({"action": "board", "day": "2032-01-06"})
+        self.assertEqual(
+            [d["anchor"] for d in b_high["devices"]],
+            ["device.node-laptop", "device.node-laptop.network", "device.node-intranet", "device.node-workstation"],
+        )
+        self.assertNotIn("device_profile_status", b_high["self"])
+
+        # 4. Blueprint §9.5 non-lagging consistency:
+        #    (a) unassessed capture targeting device.node-laptop -> status='pending', reason='pending', no stale value!
+        cap_ev = event("raw-pending-lap", "capture", origin="local", edition="v1",
+                       text="Switched travel laptop to Linux workstation image",
+                       targets=["device.node-laptop"])
+        w.owner("private", [cap_ev], expected=len(events))
+        b_pending = low.call({"action": "board", "day": "2032-01-06"})
+        lap_entry = next(d for d in b_pending["devices"] if d["anchor"] == "device.node-laptop")
+        self.assertEqual(lap_entry["status"], "pending")
+        self.assertEqual(lap_entry["reason"], "pending")
+        self.assertNotIn("value", lap_entry)
+
+        #    (b) assessed but unconfirmed candidate proposal -> status='pending', reason='verify_change', no stale value!
+        assess_ev = event(
+            "assess-pending-lap",
+            "assess",
+            receipt="raw-pending-lap",
+            outcome="ok",
+            claims=[{
+                "id": "claim-lap-linux",
+                "anchor": "device.node-laptop",
+                "when": "2032-01-06",
+                "fragment": "Linux workstation image",
+                "grade": "reported",
+                "value": "Linux workstation image",
+            }],
+        )
+        w.owner("private", [assess_ev], expected=len(events) + 1)
+        b_verify = low.call({"action": "board", "day": "2032-01-06"})
+        lap_verify = next(d for d in b_verify["devices"] if d["anchor"] == "device.node-laptop")
+        self.assertEqual(lap_verify["status"], "pending")
+        self.assertEqual(lap_verify["reason"], "verify_change")
+        self.assertNotIn("value", lap_verify)
 
 
 if __name__ == "__main__":

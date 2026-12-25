@@ -122,6 +122,19 @@ def _valid_device_id(value) -> bool:
     return type(value) is str and name(value) and screen(value) == "public"
 
 
+def parse_device_anchor(anchor: str) -> tuple[str, str | None] | None:
+    """Parse canonical objective device anchors ``device.<device_id>[.<attr>]``."""
+    if type(anchor) is not str or not anchor.startswith("device."):
+        return None
+    rest = anchor[len("device."):]
+    if not rest:
+        return None
+    if "." not in rest:
+        return (rest, None) if name(rest) else None
+    dev_id, attr = rest.split(".", 1)
+    return (dev_id, attr) if (name(dev_id) and name(attr)) else None
+
+
 def _load_or_init_device_id(root: Path, vault_id: str, explicit: str | None = None) -> str:
     node_path = root / "node.json"
     require(not node_path.is_symlink(), "refusing symlinked node identity")
@@ -537,6 +550,81 @@ class Workspace:
         out.sort(key=lambda r: (not r["is_self"], r.get("updated_at") or "", r["thread_id"]))
         return out
 
+    def _resolve_device_profiles_unlocked(self, session, books, scope, day, visible_levels):
+        """Resolve authorized Layer-2 ``device.<device_id>[.*]`` objective device states."""
+        gate = self.broker
+        cur_dev = session.profile.device_id or self.device_id
+        visible_set = set(visible_levels)
+        candidate_anchors = {f"device.{cur_dev}"}
+        for lvl in visible_levels:
+            b = books[lvl]
+            for (domain, anchor, _) in b.by_key:
+                if domain == scope and parse_device_anchor(anchor) is not None:
+                    candidate_anchors.add(anchor)
+        # Also probe exact current-device sub-anchors only if the caller might hit a higher partition
+        for b in books.values():
+            for (domain, anchor, _) in b.by_key:
+                if domain == scope:
+                    parsed = parse_device_anchor(anchor)
+                    if parsed is not None and parsed[0] == cur_dev:
+                        candidate_anchors.add(anchor)
+
+        devices = []
+        touched_levels = []
+        self_perm_required = None
+        for anchor in sorted(candidate_anchors):
+            parsed = parse_device_anchor(anchor)
+            if parsed is None:
+                continue
+            dev_id, attr = parsed
+            is_cur = dev_id == cur_dev
+            res, res_lvl = gate._resolve(session, books, scope, anchor, day)
+            st = res.get("status")
+            if st == "absent":
+                continue
+            if st == "permission_required":
+                # Never leak protected anchor names or non-current device existence.
+                if is_cur:
+                    req = res["required_level"]
+                    if self_perm_required is None or rank(req) > rank(self_perm_required["required_level"]):
+                        self_perm_required = {"status": "permission_required", "required_level": req}
+                continue
+            if res_lvl is not None and res_lvl not in visible_set:
+                continue
+            entry = {
+                "anchor": anchor,
+                "device_id": dev_id,
+                "is_current_device": is_cur,
+                "navigation_only": True,
+            }
+            if attr is not None:
+                entry["attribute"] = attr
+            if st == "disputed":
+                entry["status"] = "disputed"
+                if "from" in res:
+                    entry["from"] = res["from"]
+            elif st == "pending" or res.get("action_status"):
+                # Blueprint §9.5: never serve an unverified old value on verify_change.
+                entry["status"] = "pending"
+                entry["reason"] = res.get("action_status") or res.get("reason") or "pending"
+            elif st == "ready" and res_lvl in visible_set:
+                entry.update(
+                    status="ready",
+                    level=res_lvl,
+                    value=res["value"],
+                    until=res["until"],
+                )
+                entry["from"] = res["from"]
+                require(rank(screen(entry)) <= rank(res_lvl), "device profile classification changed")
+            else:
+                continue
+            if res_lvl in visible_set:
+                touched_levels.append(res_lvl)
+            devices.append(entry)
+
+        devices.sort(key=lambda e: (not e["is_current_device"], e["device_id"], e["anchor"]))
+        return devices, touched_levels, self_perm_required
+
     def board(self, session, scope, day, *, level=None, task=_UNSELECTED,
               clear_focus=False, note=_UNSELECTED, include_terminal=False):
         """Dots-style scoped task lifecycle, checkpoint device ownership and multithread board."""
@@ -627,12 +715,16 @@ class Workspace:
                     touched_levels.append(lvl)
             for th in threads:
                 touched_levels.append(th["level"])
+            devices, dev_levels, self_dev_perm = self._resolve_device_profiles_unlocked(
+                session, books, scope, day, visible_levels,
+            )
+            touched_levels.extend(dev_levels)
             focus_task = self_rec.get("task")
             cards.sort(key=lambda c: (c["task"] != focus_task, phase_rank[c["effective_phase"]], c["task"]))
             if not gate._current(stamp) or not gate._live(session, scope):
                 return PENDING.copy()
             session.taint = highest(session.taint, *touched_levels)
-            self_view = next((th for th in threads if th["is_self"]), {
+            self_view = dict(next((th for th in threads if th["is_self"]), {
                 "thread_id": session.thread_id,
                 "is_self": True,
                 "device_id": self_rec["device_id"],
@@ -640,10 +732,16 @@ class Workspace:
                 "environment": self_rec["environment"],
                 "level": self_rec["level"],
                 "task": self_rec["task"],
-            })
+            }))
+            cur_profiles = [d for d in devices if d["is_current_device"]]
+            if cur_profiles:
+                self_view["device_profile"] = cur_profiles
+            if self_dev_perm is not None:
+                self_view["device_profile_status"] = self_dev_perm
             return {
                 "status": "ready",
                 "self": self_view,
+                "devices": devices,
                 "threads": threads,
                 "tasks": cards,
             }
