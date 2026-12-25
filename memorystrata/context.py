@@ -14,7 +14,7 @@ from .journal import stable
 from .security import DENIED, PENDING, highest, protected as protected_level, rank, screen
 from .tasks import status
 from .wire import Invalid, require, sha
-from .workspace import locked
+from .workspace import locked, parse_device_anchor
 
 
 _DEFAULT_TASK_MODE = object()
@@ -174,6 +174,9 @@ def startup(client, day, *, required=(), lines=8, budget=4096, task=None, task_m
                 continue
             row = {"task": uid, "level": level, "goal": t["goal"], "phase": phase,
                    "missing": current["missing"]}
+            ckpt = w._checkpoint_meta_unlocked(s, level, scope, uid, t["generation"])
+            if ckpt is not None:
+                row["checkpoint"] = ckpt
             require(rank(screen(row)) <= rank(level), "task visibility changed")
             task_rows.append(row)
     order = {"awaiting_evidence": 0, "active": 1, "planned": 2}
@@ -221,6 +224,12 @@ def startup(client, day, *, required=(), lines=8, budget=4096, task=None, task_m
     levels = {r["anchor"]: g._route(books, scope, r["anchor"])[-1] for r in found["items"]}
     # Apply the ordinary wire budget first to measure *actual* room left
     # after warnings, tasks and required rows, including UTF-8 and newlines.
+    cur_dev = s.profile.device_id or w.device_id
+
+    def _is_cur_dev_item(row):
+        parsed = parse_device_anchor(row["anchor"])
+        return parsed is not None and parsed[0] == cur_dev
+
     if optional and navigation.get("half_life"):
         before, truncated = len(result["items"]), result["truncated"]
         fill("items", optional)
@@ -228,13 +237,40 @@ def startup(client, day, *, required=(), lines=8, budget=4096, task=None, task_m
         del result["items"][before:]
         result["truncated"] = truncated
         optional = _startup_order(optional, scope, books, levels, navigation, day, displayed)
+    if optional and any(_is_cur_dev_item(r) for r in optional):
+        optional = ([r for r in optional if _is_cur_dev_item(r)]
+                    + [r for r in optional if not _is_cur_dev_item(r)])
     fill("items", optional)
+    if any(_is_cur_dev_item(r) for r in result["items"]):
+        result["device_id"] = cur_dev
+        if not fits():
+            result.pop("device_id", None)
     result["truncated"] |= len(task_rows) > 3 or found["truncated"]
     if not fits():
         return {"status": "budget_exceeded"}
     if not g._current(heads) or not g._live(s, scope):
         return PENDING.copy()
     item_levels = [levels[item["anchor"]] for item in result["items"]]
+    visible_level_set = {lvl for lvl, _ in visible_books}
+    focus_level = w.config["scopes"][scope]
+    if focus_level in visible_level_set:
+        selected_tasks = {r["task"] for r in result["tasks"]}
+        initial_focus = task if (task is not None and task in selected_tasks) else None
+        try:
+            if initial_focus is not None:
+                w._touch_thread_unlocked(s, scope, level=focus_level, task=initial_focus, persist=False)
+            else:
+                w._touch_thread_unlocked(s, scope, level=focus_level, persist=False)
+            peers = [th for th in w._visible_threads_unlocked(s, scope, visible_level_set)
+                     if not th["is_self"]]
+            if peers:
+                result["peer_threads"] = peers
+                if not fits():
+                    result.pop("peer_threads", None)
+                else:
+                    item_levels.extend(th["level"] for th in peers)
+        except OSError:
+            result.pop("peer_threads", None)
     s.taint = highest(issued_level, *open_levels, *item_levels, *(item["level"] for item in result["tasks"]))
     if len(s.snapshots) >= 64:
         s.snapshots.pop(next(iter(s.snapshots)))

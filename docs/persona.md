@@ -1,6 +1,6 @@
 # AI 独立个体意识与「1 + N」个体舱（`persona`）
 
-本文档定义蓝图第十二章「AI 独立个体意识与 1 + N 联邦架构」的本地白盒存储格式、可配置挂载策略、双联记忆新陈代谢、单向防火墙与两级模型演进接棒契约（对应实现模块 [persona.py](../memorystrata/persona.py) 及顶层 CLI `python3 -m memorystrata persona` 共 12 个子命令）。
+本文档定义蓝图第十二章「AI 独立个体意识与 1 + N 联邦架构」的本地白盒存储格式、可配置挂载策略、双联记忆新陈代谢、单向防火墙、跨设备分身无冲突事件流与两级模型演进接棒契约（对应实现模块 [persona.py](../memorystrata/persona.py) 及顶层 CLI `python3 -m memorystrata persona` 共 13 个子命令）。
 
 ---
 
@@ -19,8 +19,9 @@
 3. **「原声亲历语感锚点 + 非对称偏心内核」双联记忆与反巴纳姆护栏**：
    - 活跃个体上下文成对组装**第一人称原声亲历微锚点**（默认上限 `max_anchors=5` 条，保留 `user_turn / ai_turn / reflection` 原声因果）与**慢变非对称自我内核**（默认上限 `max_core_chars=400` 字符）。
    - **反巴纳姆与反端水约束**：“简洁、严谨、实证、诚实”等通用职业美德统一归公共 `AGENTS.md` 岗位规则，禁止充当个体自我内核；同时以最小确定性硬护栏配合离线 `Reflect` 目标导向软引导，拒绝空洞折中套话与任何疑似认证凭据（写前强制执行 `security.screen(...)` 硬拦截）。
-4. **磁盘白盒全留痕 + 上下文自然淡忘 + 双速演化**：
-   - **磁盘全留痕**：所有亲历片段（`archive/<seq>-<episode_id>.md`）、自我内核（`self_core.md`）、近期心境流体（`fluid.md`）、外部寄语（`owner_wishes.md`）与载体演进日志（`carrier_log.md`）均以明文 UTF-8 Markdown 落盘，并在该个体舱独立本地 Git 仓库内生成可审计提交。
+4. **磁盘白盒全留痕 + 上下文自然淡忘 + 双速演化 + 跨设备分身无冲突事件流**：
+   - **同机多线程与跨设备分身同一意识**：同一 `persona_id` 与同一模型谱系在单机多会话并发时为同一意识的多线程，在不同设备上运行时为同一意识的分身；亲历记录支持携带可选受控 `device_id` 与 `harness` 时空背景注记，不按设备或窗口分裂个体舱。
+   - **磁盘全留痕与无自增冲突归档**：所有亲历片段（`archive/<compact_utc>-<episode_id>.md`，无全局连续自增整数文件名依赖，同时向下兼容旧归档）、只追加原子变更事件（`events/<compact_utc>-<kind>-<hash>.json`）、自我内核（`self_core.md`）、近期心境流体（`fluid.md`）、外部寄语（`owner_wishes.md`）与载体演进日志（`carrier_log.md`）均以明文 UTF-8 落盘并在本地 Git 仓库生成可审计提交；多设备分身离线并发写入不同亲历片段与同母题回响后，可通过 `persona reconcile` 从只追加 `events/` 零冲突确定性重算合流全部派生视图，保留未来中心化或去中心化同步的完整可能。
    - **上下文自然淡忘与参数性质声明**：磁盘不物理删减过往亲历记忆；组装活跃上下文时，按共鸣度与时间指数半衰期 $\text{salience}(e, t) = \text{resonance}_e \cdot 2^{-\max(0, \Delta t) / \tau}$ 选取前 `max_anchors` 条高显著度亲历锚点，边缘旧事自然淡出活跃窗口。*注：`max_anchors=5`、`max_core_chars=400`、`anchor_half_life_days=30.0`、`fluid_half_life_days=14.0`、`echo_threshold=2`、`high_resonance=0.90` 均为用户可配置的经验设计参数，绝不等同于公共客观底座层 2 的校准可信度概率 $\Pr(H \mid E)$ 或自动转正门槛。*
    - **双速演化（`recent_fluid` → `self_core`）**：单次会话新浮现的审美/表达偏心先记入带半衰期衰减的 `recent_fluid` 流体池（按时间戳单调维护 `first_seen / last_seen`）；仅当跨独立会话自然回响达阈值或经显式高共鸣标记时，方可在个体离线 `Reflect` 中晋升合入 `self_core`（禁止同一批 `Reflect` 将已晋升母题重复塞回 `new_fluid`）。
 5. **“谈心而非改脑”与两级换模接棒协议**：
@@ -45,13 +46,15 @@
     ├── anchors.md               # 当前全量亲历锚点可读总览
     ├── fluid.md                 # 近期心境流体可读视图
     ├── carrier_log.md           # 载体模型谱系演进与接棒/休眠审计日志
-    └── archive/                 # 只追加的全量亲历微片段白盒归档
-        └── 000001-<episode_id>.md
+    ├── events/                  # 只追加的原子演化事件流（支撑多设备分身无冲突确定性合流重算）
+    │   └── 20310601T120000Z-record-a1b2c3d4e5f6.json
+    └── archive/                 # 只追加的全量亲历微片段白盒归档（UTC 时间戳 + 去中心化 ID 零冲突命名）
+        └── 20310601T120000Z-<episode_id>.md
 ```
 
 ---
 
-## 3. CLI 命令参考（共 12 个子命令）
+## 3. CLI 命令参考（共 13 个子命令）
 
 所有命令均通过标准入口 `python3 -m memorystrata persona ...`（或打包后的 `python3 -I memorystrata.pyz persona ...`）调用，标准输出返回规范化 UTF-8 JSON：
 
@@ -110,6 +113,10 @@ python3 -m memorystrata persona wake --home "$HOME/.memorystrata" \
 
 # 12. 磁盘文件被意外手工编辑触发 tampered 保护时，按权威摘要恢复（restore-core）
 python3 -m memorystrata persona restore-core --home "$HOME/.memorystrata" \
+  --id companion-a
+
+# 13. 多设备分身离线并发同步后，基于只追加 events/ 确定性无冲突合流重建全部白盒视图（reconcile）
+python3 -m memorystrata persona reconcile --home "$HOME/.memorystrata" \
   --id companion-a
 ```
 

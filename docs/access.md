@@ -8,7 +8,12 @@ use non-sensitive inputs there. The broker accepts no paths, commands,
 credentials, network instructions or raw owner mutations from a session.
 
 Profiles bind actor, model, environment, scope membership, read ceilings,
-auto-mount ceiling, collection, assessment and optional raw-text access.
+auto-mount ceiling, collection, assessment, optional raw-text access, and
+optional trusted embodiment tags (`device_id`, `harness`). When a workspace
+issues a session without an explicit profile `device_id`, it stamps the
+workspace's local `node.json` `device_id`; collected Layer-3 `capture`
+receipts record verified `device_id` and `harness` provenance when present
+without trusting model-asserted strings or leaking private OS hostnames/paths.
 A session grant cannot exceed any ceiling. The host must independently verify
 the environment before admitting sensitive material. A fresh session starts
 without grants or pins. Do not reuse old context as an untainted new session.

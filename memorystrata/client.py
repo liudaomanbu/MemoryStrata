@@ -13,7 +13,7 @@ from .recall import Lexicon, Navigator
 from .security import DENIED, PENDING, highest, rank, screen
 from .tasks import status
 from .wire import Invalid, require, sha
-from .workspace import locked
+from .workspace import _UNSELECTED, locked
 
 SCHEMA = {
     "start": ("day", "required lines budget task task_mode",
@@ -50,7 +50,11 @@ SCHEMA = {
     "mount_refresh": ("snapshot day", "", "Revalidate this connection's whole bound slice before using it."),
     "mount_read": ("snapshot member anchor day", "", "Read by zero-based member index on this bound slice."),
     "mount_check": ("snapshot pin day", "", "Recheck this slice's own read receipt; stop on any non-ready result."),
-    "tasks": ("day level", "task", "Inspect authorized work items or a named task; a step is not completion."),
+    "tasks": ("day level", "task include_all include_runtime",
+              "Inspect authorized work items or a named task; a step is not completion."),
+    "board": ("day", "level task clear_focus note include_terminal",
+              "Inspect the dots-style scoped task status, checkpoint device ownership and active multithread board; "
+              "optionally bind or clear this thread's active task focus."),
     "handoff": ("task level", "content previous", "Read or replace a scoped five-field checkpoint by version."),
 }
 
@@ -58,11 +62,12 @@ SCHEMA = {
 class Client:
     """Per transport connection. Do not reissue it to evade a taint or revoke."""
 
-    def __init__(self, workspace, scope, profile="local", *, triage_source=None, mount_scopes=()):
+    def __init__(self, workspace, scope, profile="local", *, triage_source=None, mount_scopes=(), harness=None):
         self.w = workspace
         self.profile = profile
         self.scope = scope
-        self.session = workspace.issue(profile)
+        self.harness = harness
+        self.session = workspace.issue(profile, harness=harness)
         self.gate = workspace.broker
         require(name(scope) and self.gate._live(self.session, scope), "scope not admitted")
         self.nav = Navigator(self.gate)
@@ -99,6 +104,7 @@ class Client:
         return True
 
     def close(self):
+        self.w.release_thread(self.session)
         self.gate.revoke(self.session)
 
     def call(self, obj):
@@ -117,6 +123,17 @@ class Client:
                 return self._mount_call(op, args)
             if op == "handoff":
                 return self.w.handoff(self.session, args.pop("level"), self.scope, **args)
+            if op == "board":
+                return self.w.board(
+                    self.session,
+                    self.scope,
+                    args["day"],
+                    level=args.get("level"),
+                    task=args["task"] if "task" in args else _UNSELECTED,
+                    clear_focus=args.get("clear_focus", False),
+                    note=args["note"] if "note" in args else _UNSELECTED,
+                    include_terminal=args.get("include_terminal", False),
+                )
             with locked(self.w.lockfile):
                 if not self.gate._live(self.session, self.scope):
                     return DENIED.copy()
@@ -362,6 +379,14 @@ class Client:
                     break
         else:
             require(effective_time(a["day"]), "day required")
+            include_all = a.get("include_all", False)
+            include_runtime = a.get("include_runtime", False)
+            require(type(include_all) is bool and type(include_runtime) is bool, "invalid task flags")
+            by_task = {}
+            if include_runtime:
+                for th in self.w._visible_threads_unlocked(s, scope, {level}):
+                    if th.get("task"):
+                        by_task.setdefault(th["task"], []).append(th["thread_id"])
             items = []
             for (domain, tid), task in book.tasks.items():
                 if domain != scope or ("task" in a and tid != a["task"]):
@@ -373,8 +398,17 @@ class Client:
                         return PENDING.copy()
                     continue
                 value = status(book, scope, tid, a["day"])
-                if "task" in a or value["effective_phase"] in ("planned", "active", "awaiting_evidence"):
-                    items.append({k: value[k] for k in ("task", "goal", "effective_phase", "missing")})
+                if ("task" in a or include_all
+                        or value["effective_phase"] in ("planned", "active", "awaiting_evidence")):
+                    row = {k: value[k] for k in ("task", "goal", "effective_phase", "missing")}
+                    if include_runtime:
+                        row["phase"] = task["phase"]
+                        row["generation"] = task["generation"]
+                        row["checkpoint"] = self.w._checkpoint_meta_unlocked(
+                            s, level, scope, tid, task["generation"],
+                        )
+                        row["active_threads"] = by_task.get(tid, [])
+                    items.append(row)
         if not g._current(stamp) or not g._live(s, scope):
             return PENDING.copy()
         if items:

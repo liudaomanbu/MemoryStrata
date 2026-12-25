@@ -41,12 +41,15 @@ class Profile:
     reader: str | None = None
     edition: str = "v1"
     loopback_port: int | None = None
+    device_id: str | None = None
+    harness: str | None = None
 
     def __post_init__(self):
         require(all(name(x) for x in (self.actor, self.model, self.environment)) and
                 type(self.scopes) is tuple and names(list(self.scopes)), "profile identity")
         require(all(type(x) is bool for x in (self.collect, self.process, self.raw_access)), "profile roles")
-        require(name(self.edition) and all(v is None or name(v) for v in (self.source, self.reader)),
+        require(name(self.edition) and all(v is None or name(v)
+                for v in (self.source, self.reader, self.device_id, self.harness)),
                 "invalid collection group")
         require(self.loopback_port is None or (type(self.loopback_port) is int and
                 1024 <= self.loopback_port <= 65535 and self.model != "unspecified"), "invalid model binding")
@@ -70,6 +73,16 @@ class Session:
     direct_reads: dict = field(default_factory=dict)
     retired_scopes: set = field(default_factory=set)
     mounts: dict = field(default_factory=dict)  # Trusted host, read-only projection handles.
+    active_scope: str | None = None
+    active_level: str | None = None
+    active_task: str | None = None
+    active_note: str | None = None
+    started_at: str = field(default_factory=utc)
+    updated_at: str = field(default_factory=utc)
+
+    @property
+    def thread_id(self) -> str:
+        return "th-" + sha(self.nonce.encode())[:16]
 
 
 class Broker:
@@ -402,7 +415,7 @@ class Broker:
         if context is not None:
             data["context"] = context
         if edition == session.profile.edition:
-            for key in ("source", "reader"):
+            for key in ("source", "reader", "device_id", "harness"):
                 group = getattr(session.profile, key)
                 if group is not None:
                     data[key] = group
