@@ -1,15 +1,162 @@
 name: Windows Desktop local baseline
 on:
   pull_request:
-    paths:
-      - 'desktop/windows/**'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
+
+  scope:
+    name: scope / desktop
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run_required: ${{ steps.scope.outputs.run_required }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.11'
+      - name: Determine applicable checks
+        id: scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          python - <<'SCOPE'
+          import os
+          import subprocess
+
+          # These are the exact positive path patterns from this workflow's former
+          # paths filters: literal paths and recursive directory prefixes.
+          EXACT_PATHS = ()
+          PREFIX_PATHS = ('desktop/windows/',)
+          HEX = frozenset("0123456789abcdef")
+          MODES = {"000000", "100644", "100755", "120000", "160000"}
+
+          def oid(value):
+              return (isinstance(value, str) and len(value) in (40, 64)
+                      and set(value.lower()) <= HEX and set(value) != {"0"})
+
+          def diff_paths(raw):
+              """Decode the entire original NUL-separated raw diff or return unknown."""
+              if not isinstance(raw, bytes):
+                  return None
+              if not raw:
+                  return ()
+              if not raw.endswith(b"\0"):
+                  return None
+              parts = raw.split(b"\0")[:-1]
+              if len(parts) % 2:
+                  return None
+              paths = []
+              for index in range(0, len(parts), 2):
+                  try:
+                      header = parts[index].decode("ascii", errors="strict")
+                      path = parts[index + 1].decode("utf-8", errors="strict")
+                  except UnicodeDecodeError:
+                      return None
+                  if not header.startswith(":"):
+                      return None
+                  fields = header[1:].split(" ")
+                  if len(fields) != 5:
+                      return None
+                  old_mode, new_mode, old_oid, new_oid, status = fields
+                  if (old_mode not in MODES or new_mode not in MODES
+                          or status not in {"A", "D", "M", "T"}):
+                      return None
+                  if len(old_oid) not in (40, 64) or len(old_oid) != len(new_oid):
+                      return None
+                  if not (set(old_oid) <= HEX and set(new_oid) <= HEX):
+                      return None
+                  old_absent, new_absent = old_mode == "000000", new_mode == "000000"
+                  if ((old_absent, new_absent) != {
+                          "A": (True, False), "D": (False, True),
+                          "M": (False, False), "T": (False, False)}[status]
+                          or old_absent != (set(old_oid) == {"0"})
+                          or new_absent != (set(new_oid) == {"0"})):
+                      return None
+                  if (not path or any(part in {"", ".", ".."} for part in path.split("/"))
+                          or "\\" in path or any(ord(ch) < 32 for ch in path)):
+                      return None
+                  paths.append(path)
+              if len(set(paths)) != len(paths):
+                  return None
+              return tuple(paths)
+
+          def applies(paths):
+              # Unknown evidence never exempts a heavy job.
+              if paths is None:
+                  return True
+              return any(path in EXACT_PATHS or path.startswith(PREFIX_PATHS) for path in paths)
+
+          def read_diff(base, head):
+              try:
+                  proc = subprocess.run(
+                      ["git", "diff", "--raw", "--no-abbrev", "--no-renames", "-z", base, head, "--"],
+                      capture_output=True,
+                  )
+              except OSError:
+                  return None
+              return diff_paths(proc.stdout) if proc.returncode == 0 else None
+
+          def read_merge_base(base, head):
+              try:
+                  proc = subprocess.run(["git", "merge-base", "--all", "--", base, head],
+                                        capture_output=True)
+                  if proc.returncode != 0 or not isinstance(proc.stdout, bytes):
+                      return None
+                  bases = proc.stdout.decode("ascii", errors="strict").splitlines()
+              except (OSError, UnicodeDecodeError):
+                  return None
+              # A missing or ambiguous merge base is not evidence for skipping.
+              if len(bases) != 1 or not oid(bases[0]):
+                  return None
+              return bases[0]
+
+          def pr_applies(base, head):
+              if not oid(base) or not oid(head):
+                  return True
+              # Preserve the exact preview delta AND the original GitHub paths filter's
+              # three-dot topic delta. A path changed independently on the base may be
+              # absent from the preview even though it was in the original topic delta.
+              preview = read_diff(base, "HEAD")
+              if preview is None:
+                  return True
+              common = read_merge_base(base, head)
+              if common is None:
+                  return True
+              topic = read_diff(common, head)
+              return applies(preview) or applies(topic)
+
+          def main():
+              event = os.environ.get("EVENT_NAME", "")
+              run_required = True
+              if event == "pull_request":
+                  run_required = pr_applies(os.environ.get("PR_BASE", ""),
+                                            os.environ.get("PR_HEAD", ""))
+              elif event == "push":
+                  base = os.environ.get("PUSH_BEFORE", "")
+                  if oid(base):
+                      run_required = applies(read_diff(base, "HEAD"))
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+                  out.write(f"run_required={'true' if run_required else 'false'}\n")
+              print(f"run_required={'true' if run_required else 'false'}")
+
+          if __name__ == "__main__":
+              main()
+          SCOPE
+
   desktop:
+    needs: [scope]
+    if: needs.scope.outputs.run_required == 'true'
     runs-on: windows-latest
     timeout-minutes: 6
     steps:
@@ -34,3 +181,44 @@ jobs:
           if ($LASTEXITCODE) { throw 'Could not resolve the checked-out tree.' }
           python -I -O -B tools/check_desktop_windows_installer.py $env:EXPECTED_HEAD $tree
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+  required:
+    name: required / desktop
+    needs: [scope, desktop]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.11'
+      - name: Verify applicable checks
+        env:
+          SCOPE_RESULT: ${{ needs.scope.result }}
+          RUN_REQUIRED: ${{ needs.scope.outputs.run_required }}
+          TEST_RESULT: ${{ needs.desktop.result }}
+        run: |
+          python - <<'GATE'
+          import os
+
+          def gate_result(prerequisite, required, result):
+              if prerequisite != "success":
+                  return 1, "required gate failed: preflight/scope did not succeed"
+              if required == "true" and result == "success":
+                  return 0, "applicable checks passed"
+              if required == "false" and result == "skipped":
+                  return 0, "not-applicable: scope proved no work required"
+              return 1, "required gate failed: missing, failed, or inconsistent result"
+
+          def main():
+              code, message = gate_result(
+                  os.environ.get("SCOPE_RESULT", ""),
+                  os.environ.get("RUN_REQUIRED", ""),
+                  os.environ.get("TEST_RESULT", ""),
+              )
+              print(message)
+              return code
+
+          if __name__ == "__main__":
+              raise SystemExit(main())
+          GATE
