@@ -4,11 +4,13 @@ from __future__ import annotations
 import json
 from io import BytesIO
 from pathlib import Path
+import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from memorystrata import persona
 from memorystrata.client import Client
@@ -1018,6 +1020,178 @@ class PersonaCabinTests(unittest.TestCase):
         summary = cli("status", "--home", str(vault))
         self.assertEqual(len(summary["cabins"]), 2)
 
+    def test_largest_cli_json_event_round_trips_without_truncation(self):
+        # A valid JSON input exactly at the existing CLI 1 MiB limit can
+        # produce a larger serialized event because of its envelope.
+        persona.create_cabin(self.home, "companion-a", lineage="gemini-4", at="2031-06-01")
+        payload = {
+            "session_id": "s1",
+            "recorded_at": "2031-06-02",
+            "fluid": [{"motif": "taste.rain", "statement": "我喜欢雨声。"}],
+        }
+        cli_limit = 1024 * 1024
+        padding = cli_limit - len(persona.stable(payload))
+        payload["fluid"][0]["statement"] = " " * padding + payload["fluid"][0]["statement"]
+        raw = persona.stable(payload)
+        self.assertEqual(len(raw), cli_limit)
+        cli_input = self.home.parent / "ordinary-input.json"
+        cli_input.write_bytes(raw)
+
+        def cli(*args):
+            proc = subprocess.run(
+                [sys.executable, "-m", "memorystrata", "persona", *args,
+                 "--home", str(self.home), "--id", "companion-a"],
+                cwd=Path(__file__).resolve().parents[1],
+                capture_output=True,
+                timeout=60,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace"))
+            return json.loads(proc.stdout.decode("utf-8"))
+
+        saved = cli("record", "--from", str(cli_input))
+        self.assertEqual(saved["status"], "recorded")
+        cdir = self.home / "personas" / "companion-a"
+        event, = (cdir / "events").glob("*-record-*.json")
+        event_bytes = event.read_bytes()
+        self.assertGreater(len(event_bytes), cli_limit)
+        self.assertLessEqual(len(event_bytes), persona.MAX_EVENT_BYTES)
+        self.assertEqual(persona.parse(event_bytes)["data"]["fluid"], payload["fluid"])
+        self.assertEqual(persona._git_cabin(cdir, "show", "HEAD:events/" + event.name), event_bytes)
+        replayed = cli("reconcile")
+        self.assertEqual(replayed["head_commit"], saved["head_commit"])
+        self.assertEqual(replayed["events_replayed"], 2)
+        self.assertEqual(event.read_bytes(), event_bytes)
+
+    def test_oversized_event_write_rejects_before_managed_changes(self):
+        persona.create_cabin(self.home, "companion-a", lineage="gemini-4", at="2031-06-01")
+        cdir = self.home / "personas" / "companion-a"
+        head = persona._read_git_head(cdir)
+        names = persona._git_cabin(cdir, "ls-tree", "-r", "--name-only", "HEAD").decode().splitlines()
+        originals = {name: (cdir / name).read_bytes() for name in names}
+
+        self.assertEqual(persona.MAX_EVENT_BYTES, 8 * 1024 * 1024)
+        payload = {
+            "session_id": "s1",
+            "recorded_at": "2031-06-02",
+            "episode": {
+                "episode_id": "ep-rain",
+                "topic": "雨声",
+                "user_turn": "雨停了。",
+                "ai_turn": "我喜欢雨声。",
+            },
+            # Ordinary Python input originally allowed arbitrary surrounding
+            # whitespace. Its full event serialization exceeds the new bound.
+            "fluid": [{"motif": "taste.rain",
+                       "statement": " " * persona.MAX_EVENT_BYTES + "我喜欢雨声。"}],
+        }
+        with self.assertRaisesRegex(Invalid, "^invalid persona event size$"):
+            persona.record_interaction(self.home, "companion-a", payload)
+        self.assertEqual(persona._read_git_head(cdir), head)
+        self.assertEqual({name: (cdir / name).read_bytes() for name in names}, originals)
+        self.assertEqual(persona._git_cabin(cdir, "status", "--porcelain"), b"")
+        self.assertEqual(list((cdir / "archive").iterdir()), [])
+
+    def test_reconcile_rejects_oversized_regular_event_and_preserves_bytes(self):
+        persona.create_cabin(self.home, "companion-a", lineage="gemini-4", at="2031-06-01")
+        cdir = self.home / "personas" / "companion-a"
+        head = persona._read_git_head(cdir)
+        event, = (cdir / "events").glob("*.json")
+        original = event.read_bytes()
+        oversized = original + b" " * (persona.MAX_EVENT_BYTES + 1 - len(original))
+        self.assertEqual(len(oversized), persona.MAX_EVENT_BYTES + 1)
+        event.write_bytes(oversized)
+        views = {name: (cdir / name).read_bytes() for name in persona._CABIN_VIEW_FILES}
+        with self.assertRaisesRegex(Invalid, "^invalid persona event size$"):
+            persona.reconcile_cabin(self.home, "companion-a")
+        self.assertEqual(event.read_bytes(), oversized)
+        self.assertEqual(persona._read_git_head(cdir), head)
+        self.assertEqual({name: (cdir / name).read_bytes() for name in views}, views)
+        self.assertEqual(persona._git_cabin(cdir, "diff", "--cached", "--name-only", "-z"), b"")
+        self.assertEqual(list((cdir / "archive").iterdir()), [])
+        event.write_bytes(original)
+        self.assertEqual(persona.reconcile_cabin(self.home, "companion-a")["head_commit"], head)
+
+    def test_event_bounded_read_checks_size_and_regular_type(self):
+        # Isolated ordinary file metadata/read mocks only; no special
+        # physical files or actual filesystem races.
+        limit = persona.MAX_EVENT_BYTES
+        path = MagicMock()
+        source = path.open.return_value.__enter__.return_value
+        regular = SimpleNamespace(st_mode=stat.S_IFREG, st_size=limit)
+        path.lstat.return_value = regular
+        raw = b" " * (limit - 1) + b"\n"
+        source.read.return_value = raw
+        with patch.object(persona.os, "fstat", side_effect=[regular, regular]):
+            self.assertEqual(persona._read_event_bytes(path), raw)
+        source.read.assert_called_once_with(limit + 1)
+
+        source.reset_mock()
+        source.read.return_value = raw + b" "
+        with patch.object(persona.os, "fstat", return_value=regular):
+            with self.assertRaisesRegex(Invalid, "^invalid persona event size$"):
+                persona._read_event_bytes(path)
+        source.read.assert_called_once_with(limit + 1)
+
+        # Ordinary directory-type metadata is rejected before opening.
+        path.open.reset_mock()
+        path.lstat.return_value = SimpleNamespace(st_mode=stat.S_IFDIR, st_size=0)
+        with self.assertRaisesRegex(Invalid, "^invalid persona event file type$"):
+            persona._read_event_bytes(path)
+        path.open.assert_not_called()
+
+        # A post-read metadata mismatch is a fixed error, not a successful
+        # shortened read. No live object is replaced in this test.
+        path.lstat.return_value = regular
+        source.read.return_value = raw
+        after = SimpleNamespace(st_mode=stat.S_IFREG, st_size=limit - 1)
+        with patch.object(persona.os, "fstat", side_effect=[regular, after]):
+            with self.assertRaisesRegex(Invalid, "^invalid persona event size$"):
+                persona._read_event_bytes(path)
+
+    def test_reconcile_rejects_event_filename_and_committed_byte_mismatch(self):
+        # Ordinary local synthetic records; no physical identity or permission test.
+        created = persona.create_cabin(self.home, "companion-a", lineage="gemini-4",
+                                       at="2031-06-01T10:00:00Z")
+        cdir = self.home / "personas" / "companion-a"
+        event = next((cdir / "events").glob("*.json"))
+        original = event.read_bytes()
+        head = created["head_commit"]
+        views = {name: (cdir / name).read_bytes() for name in persona._CABIN_VIEW_FILES}
+
+        def verify_no_publish():
+            self.assertEqual(persona._read_git_head(cdir), head)
+            self.assertEqual({name: (cdir / name).read_bytes() for name in views}, views)
+            self.assertEqual(persona._git_cabin(cdir, "diff", "--cached", "--name-only", "-z"), b"")
+
+        wrong_name = event.with_name("ordinary-misnamed.json")
+        wrong_name.write_bytes(original)
+        with self.assertRaisesRegex(Invalid, "filename differs from content"):
+            persona.reconcile_cabin(self.home, "companion-a")
+        self.assertEqual(wrong_name.read_bytes(), original)
+        verify_no_publish()
+        wrong_name.unlink()
+
+        # Same parsed JSON but different bytes; HEAD remains the authority.
+        event.write_bytes(original + b"\n")
+        with self.assertRaisesRegex(Invalid, "differs from committed version"):
+            persona.reconcile_cabin(self.home, "companion-a")
+        self.assertEqual(event.read_bytes(), original + b"\n")
+        verify_no_publish()
+        event.write_bytes(original)
+
+        # Simulate an ordinary incomplete offline copy of committed files.
+        event.unlink()
+        with self.assertRaisesRegex(Invalid, "committed persona event is missing"):
+            persona.reconcile_cabin(self.home, "companion-a")
+        self.assertFalse(event.exists())
+        verify_no_publish()
+        event.write_bytes(original)
+
+        # Restoration of the original ordinary bytes permits normal reconciliation.
+        result = persona.reconcile_cabin(self.home, "companion-a")
+        self.assertEqual(result["head_commit"], head)
+        self.assertEqual(result["events_replayed"], 1)
+
     def test_multi_device_avatar_conflict_free_events_and_reconcile(self):
         import shutil
 
@@ -1106,12 +1280,35 @@ class PersonaCabinTests(unittest.TestCase):
         self.assertEqual(merged["events_replayed"], 3)
         self.assertEqual(merged["episodes_total"], 2)
 
+        def committed_inputs(cdir, events, archives):
+            names = set(
+                persona._git_cabin(cdir, "ls-tree", "-r", "--name-only", "HEAD").decode().splitlines()
+            )
+            self.assertEqual({name for name in names if name.startswith("events/")},
+                             {"events/" + name for name in events})
+            self.assertEqual({name for name in names if name.startswith("archive/")},
+                             {"archive/" + name for name in archives})
+            for name in sorted(names):
+                if name.startswith(("events/", "archive/")):
+                    self.assertEqual(persona._git_cabin(cdir, "show", "HEAD:" + name),
+                                     (cdir / name).read_bytes())
+            self.assertEqual(persona._git_cabin(cdir, "status", "--porcelain"), b"")
+
+        committed_inputs(cabin_a, ev_a | ev_b, arch_a | arch_b)
+        repeated = persona.reconcile_cabin(home_a, "shared-mind")
+        self.assertEqual(repeated["head_commit"], merged["head_commit"])
+        self.assertEqual(repeated["events_replayed"], 3)
+        committed_inputs(cabin_a, ev_a | ev_b, arch_a | arch_b)
+
         # Reconciling in the opposite direction (A into B) must yield the exact same logical state!
         for f in (cabin_a / "events").glob("*.json"):
             target = cabin_b / "events" / f.name
             if not target.exists():
                 shutil.copy2(f, target)
-        persona.reconcile_cabin(home_b, "shared-mind")
+        merged_b = persona.reconcile_cabin(home_b, "shared-mind")
+        committed_inputs(cabin_b, ev_a | ev_b, arch_a | arch_b)
+        self.assertEqual(persona.reconcile_cabin(home_b, "shared-mind")["head_commit"],
+                         merged_b["head_commit"])
 
         pkg_a = persona.build_reflect_package(home_a, "shared-mind", day="2031-06-02")
         pkg_b = persona.build_reflect_package(home_b, "shared-mind", day="2031-06-02")
