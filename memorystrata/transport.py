@@ -43,6 +43,14 @@ def _schema(key):
         return {"type": "array", "items": TEXT}
     if key in ("lines", "limit", "budget"):
         return {"type": "integer", "minimum": 1}
+    if key == "expected_generation":
+        return {"type": ["string", "null"], "description":
+                "Omit for legacy behavior. Explicit null acquires the current named generation read-only; "
+                "omit content and previous. A returned generation requires an explicit previous version."}
+    if key == "previous":
+        return {"type": ["string", "null"], "description":
+                "Observed checkpoint version; explicit null means observed absent. Required with a non-null "
+                "expected_generation; omit when acquiring the generation."}
     if key == "content":
         return {"type": "object", "required": HANDOFF, "properties": {k: TEXT for k in HANDOFF},
                 "additionalProperties": False}

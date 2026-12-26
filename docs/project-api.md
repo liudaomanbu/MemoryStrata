@@ -123,7 +123,37 @@ scoped task and active multithread/device board showing all non-terminal tasks,
 checkpoint `device_id`/`same_device` metadata, live peer threads, and authorized
 Layer-2 `device.<device_id>[.*]` objective device profiles with the current
 machine pinned first), source (level and receipt, only with explicit raw-text
-rights), and handoff (level, task, optional content and previous version). `project init`
+rights), and handoff (level, task, optional content, previous version and
+`expected_generation`). The scope-bound, already-authorized Client and its
+MCP/JSONL protocol preserve the existing version-only behavior if the new
+field is omitted. Explicit JSON `"expected_generation": null` with no
+content or previous is an authorized read-only acquisition for the named
+task; absent returns the current generation and null version, while present
+returns the authorized checkpoint. Subsequent generation-protected reads or
+writes must supply the actual returned generation and explicit previous
+version (JSON null only for an observed absent checkpoint). The existing
+authority transaction compares both in its current lock, and the Client
+still returns the usual `{"status":"denied"}` for stale or invalid requests;
+re-read and revalidate instead of dropping guard fields. This is the
+existing scope-bound Client path, not Worktree location verification or a
+new grant. Device/harness and same-device checkpoint metadata are unchanged.
+
+For the ordinary single-partition, non-protected `project handoff` CLI,
+`--acquire-generation` is a read-only named acquisition and cannot be
+combined with `--write`, `--expected-generation`, `--previous` or
+`--previous-none`. With an actual observed generation use
+`--expected-generation GEN` and explicitly choose exactly one of
+`--previous VERSION` (observed checkpoint version) or `--previous-none`
+(observed absence, sent as JSON null). These combinations permit either a
+read or, with `--write` and the five-field JSON object on stdin, a write.
+`--previous-none` alone is invalid; no mode guesses the absent version.
+If all three new flags are omitted, the original CLI behavior is unchanged:
+legacy writes accept the optional `--previous` and legacy reads reject it.
+The existing short-lived ordinary workspace/profile restrictions remain.
+Do not treat this CLI as a verified Worktree binding or reuse an old
+authorization after a failed guarded request.
+
+`project init`
 accepts an optional privacy-safe `--device-id`, and client commands (`serve`,
 `mcp`, `send`, `handoff`, `revalidate`, `connect`) accept an optional
 `--harness` slug. See [workspace](workspace.md).

@@ -5,6 +5,7 @@ import unicodedata
 import sys
 
 from .adapters import RENDERERS, codex_table as codex_table, render
+from .book import name
 from .client import Client
 from .journal import parse
 from .operator import operate
@@ -60,7 +61,18 @@ def register(commands):
             p.add_argument("--task", required=True)
             p.add_argument("--level", required=True)
             p.add_argument("--write", action="store_true", help="replace the five fields from JSON stdin")
-            p.add_argument("--previous", help="the previously read checkpoint version")
+            generation = p.add_mutually_exclusive_group()
+            generation.add_argument("--expected-generation", metavar="GEN",
+                                    help="the previously observed current task generation")
+            generation.add_argument("--acquire-generation", action="store_true",
+                                    help="read the named task's current generation without previous or content")
+            previous = p.add_mutually_exclusive_group()
+            # Preserve the unambiguous prefixes of the existing --previous
+            # flag when adding a second long option with that same prefix.
+            previous.add_argument("--previous", "--pre", "--prev", "--previ", "--previo", "--previou",
+                                  metavar="VERSION", help="the previously read checkpoint version")
+            previous.add_argument("--previous-none", action="store_true",
+                                  help="explicitly no observed checkpoint, only with --expected-generation")
         if verb == "revalidate":
             p.add_argument("--day", required=True)
             selection = p.add_mutually_exclusive_group()
@@ -156,12 +168,27 @@ def connection(c, program, interpreter):
 
 def _one_shot_handoff(c, args):
     req = {"action": "handoff", "task": args.task, "level": args.level}
+    if args.acquire_generation:
+        require(not args.write and args.expected_generation is None and
+                args.previous is None and not args.previous_none,
+                "--acquire-generation is read only and excludes previous")
+        req["expected_generation"] = None
+    elif args.expected_generation is not None:
+        require(name(args.expected_generation), "invalid expected generation")
+        require((args.previous is not None) != args.previous_none,
+                "--expected-generation requires --previous or --previous-none")
+        req.update(expected_generation=args.expected_generation,
+                   previous=None if args.previous_none else args.previous)
+    else:
+        require(not args.previous_none, "--previous-none requires --expected-generation")
+        if not args.write:
+            require(args.previous is None, "--previous requires --write")
     if args.write:
         content = request(None, MAX_REQUEST)
         require(type(content) is dict, "handoff write requires a JSON object")
-        req.update(content=content, previous=args.previous)
-    else:
-        require(args.previous is None, "--previous requires --write")
+        req["content"] = content
+        if args.expected_generation is None:
+            req["previous"] = args.previous
     return c.call(req)
 
 
