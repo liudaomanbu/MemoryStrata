@@ -72,10 +72,12 @@ Git 版本须支持上述命令和 NUL porcelain 格式，否则失败关闭。�
 原子替换和结案清理，不复制第二写入口，不另造锁。
 
 - 从可信本地、已授权活会话对明确任务调用原 `Workspace.handoff`，
-  显式 `expected_generation=None`、不传 `content` 或 `previous`，只读取
-  当前 `generation` 与 `version`，绝不写入。无断点时返回
+  显式 `expected_generation=None`、不传 `content` 或 `previous`，是对
+  当前代次的只读获取，绝不写入。无断点时返回
   `{"status": "absent", "generation": ..., "version": None}`，
-  不返回五字段正文；该授权元数据按现有读取污点规则处理。
+  不返回五字段正文；该授权元数据按现有读取污点规则处理。已存在断点时，
+  仍按原授权规则返回该当前代次的 `ready` 断点（含 generation/version、
+  五字段及 #301 的设备信息），而非仅返回元数据。
 - 后续带真实 `expected_generation` 的显式读写必须同时提交 `previous`
   （明确无断点时为 `None`）；在原事务同一临界区中，先确认授权与
   任务非终态，再比较当前代次及断点版本。代次或版本不符抛出原有
@@ -83,8 +85,21 @@ Git 版本须支持上述命令和 NUL porcelain 格式，否则失败关闭。�
   才继续原读写语义。
 - 旧调用仍兼容未传代次的版本式读写，包括原无断点响应
   `{"status": "absent"}` 与原污点行为，不能冒充已保护的代次交接；
-  旧协议不会自动获得显式代次校验。MCP/JSONL 的参数透传、
-  project CLI 与宿主生命周期接线留待 Wave 2。
+  未声明代次的协议调用不会自动获得显式代次校验。#306 的外层协议阶段
+  使原已授权 Client / MCP / JSONL 能显式透传 `expected_generation`：
+  省略与 JSON null 不等同；显式首次获取必须省略 content 和 previous，
+  后续传真实代次并明示已观察的版本或确认无断点的 null。Client 的
+  Stale/Invalid 仍沿既有 denied 包络，不可降级成省略代次的重试。
+  这不是 Worktree 定位或新许可；可信宿主生命周期接线尚未完成。
+
+- 同一普通外层的短命 `project handoff` 仍严格限定单普通分区与非受保护
+  profile。用 `--acquire-generation` 只读获取，不能同时传 write、代次或
+  previous 选项；已观察当前代次后显式 `--expected-generation GEN`，
+  必须二选一明确给出 `--previous VERSION` 或确认无断点的 `--previous-none`
+  （实际传 JSON null），可以只读或配合 `--write`。单独 previous-none
+  拒绝，不依据省略自动猜版本。三新选项都省略时原 CLI 行为原样。
+  详见 [project-api](project-api.md)，不将此普通协议声称为 Worktree
+  位置核验或受保护跨树门卫接线。
 
 当前 `guarded_handoff` 尚未获准接通原事务，仍保持显式读写一律
 `denied`，不委托 legacy 接口，也不另加调用路径。原事务的最小原子

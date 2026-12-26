@@ -1,5 +1,8 @@
 """Actual Git worktrees and a wholly synthetic vault; no real host or data."""
+from argparse import ArgumentParser
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stderr
+from io import BytesIO, StringIO
 from pathlib import Path
 from shutil import which
 import json
@@ -11,7 +14,10 @@ from threading import Barrier
 import unittest
 from unittest.mock import patch
 
+from memorystrata import project_cli
 from memorystrata import worktree_bind as binding
+from memorystrata.client import Client
+from memorystrata.transport import serve
 from memorystrata.workspace import Workspace, default_config
 from memorystrata.wire import Invalid, Stale
 from test_workspace import handoff, task
@@ -307,6 +313,196 @@ print(json.dumps(b.navigation(w, owner, Path(sys.argv[6]), local_environment=Tru
                               str(self.app), str(self.git), str(self.linked)], cwd=self.app,
                              check=True, timeout=60, capture_output=True)
         self.assertEqual(json.loads(run.stdout), {"status": "navigation_only", "navigation_only": True})
+
+
+@unittest.skipUnless(which("git"), "requires Git")
+class GenerationProtocol(unittest.TestCase):
+    """Ordinary single-scope protocol tests; no physical Worktree binding."""
+
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.w = Workspace.create(self.root / "vault", default_config("unit"),
+                                  device_id="fixture-device")
+        self.w.owner("private", [task("fixture-round", "active", tid="alpha")], expected=0)
+        self.named = {"action": "handoff", "task": "alpha", "level": "private"}
+
+    def wire(self, requests, *, mcp=False):
+        source = BytesIO(b"".join(json.dumps(req).encode("utf-8") + b"\n"
+                                  for req in requests))
+        output = BytesIO()
+        # Real ordinary protocol, with its normal per-connection Client.
+        # BytesIO carries only the invented fixture messages in this process.
+        serve(Client(self.w, "unit", harness="codex"), source, output, mcp=mcp)
+        return [json.loads(line) for line in output.getvalue().splitlines()]
+
+    def jsonl(self, **fields):
+        return self.wire([{**self.named, **fields}])[0]
+
+    def mcp(self, **fields):
+        requests = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+             "params": {"protocolVersion": "2025-11-25"}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+             "params": {"name": "memory_handoff",
+                        "arguments": {"task": "alpha", "level": "private", **fields}}},
+        ]
+        init, listing, call = self.wire(requests, mcp=True)
+        self.assertIn("protocolVersion", init["result"])
+        schema = next(item["inputSchema"] for item in listing["result"]["tools"]
+                      if item["name"] == "memory_handoff")
+        self.assertEqual(set(schema["required"]), {"task", "level"})
+        self.assertEqual(schema["properties"]["expected_generation"]["type"], ["string", "null"])
+        self.assertEqual(schema["properties"]["previous"]["type"], ["string", "null"])
+        self.assertNotIn("default", schema["properties"]["expected_generation"])
+        self.assertNotIn("default", schema["properties"]["previous"])
+        self.assertFalse(schema["additionalProperties"])
+        self.assertFalse(call["result"]["isError"])
+        return json.loads(call["result"]["content"][0]["text"])
+
+    def ordinary_round(self, perform):
+        # Legacy omission does not disclose metadata or select a round.
+        self.assertEqual(perform(), {"status": "absent"})
+        start = perform(expected_generation=None)
+        self.assertEqual(start, {"status": "absent", "generation": "fixture-round", "version": None})
+        self.assertEqual(list((self.w.root / "work").iterdir()), [])
+        guard = {"expected_generation": start["generation"], "previous": start["version"]}
+        first = perform(**guard, content=handoff("fictional first checkpoint"))
+        self.assertEqual(first["status"], "ready")
+        self.assertEqual(first["generation"], start["generation"])
+        self.assertEqual(first["device_id"], "fixture-device")
+        self.assertEqual(first["harness"], "codex")
+        self.assertTrue(first["same_device"])
+        second = perform(expected_generation=start["generation"], previous=first["version"],
+                         content=handoff("fictional next checkpoint"))
+        self.assertEqual(second["status"], "ready")
+        self.assertNotEqual(first["version"], second["version"])
+        before = [file.read_bytes() for file in (self.w.root / "work").iterdir()]
+        self.assertEqual(perform(expected_generation=start["generation"], previous=second["version"]), second)
+        self.assertEqual(perform(expected_generation=None), second)
+        self.assertEqual(perform(), second)
+        self.assertEqual([file.read_bytes() for file in (self.w.root / "work").iterdir()], before)
+
+    def test_generation_jsonl_ordinary_protocol(self):
+        self.ordinary_round(self.jsonl)
+
+    def test_generation_mcp_ordinary_protocol(self):
+        self.ordinary_round(self.mcp)
+
+
+    def cli(self, *flags, content=None):
+        # Exercise the real command, either the source or the actual zipapp
+        # that loaded this test; never a replacement for the bound Worktree.
+        program = getattr(project_cli.__loader__, "archive", None)
+        command = ([sys.executable, "-I", program] if program else
+                   [sys.executable, "-m", "memorystrata"])
+        cwd = self.root if program else Path(__file__).resolve().parents[1]
+        run = subprocess.run(
+            command + ["project", "handoff", "--home", str(self.w.root),
+                       "--scope", "unit", "--task", "alpha", "--level", "private",
+                       "--harness", "codex", *flags],
+            input=b"" if content is None else json.dumps(content).encode("utf-8"),
+            cwd=cwd, capture_output=True, timeout=60, check=True,
+        )
+        return json.loads(run.stdout)
+
+    def test_generation_cli_ordinary_protocol(self):
+        self.assertEqual(self.cli(), {"status": "absent"})
+        initial = self.cli("--acquire-generation")
+        self.assertEqual(initial, {"status": "absent", "generation": "fixture-round", "version": None})
+        generation = ("--expected-generation", initial["generation"])
+        self.assertEqual(self.cli(*generation, "--previous-none"), initial)
+        self.assertEqual(list((self.w.root / "work").iterdir()), [])
+        first = self.cli(*generation, "--previous-none", "--write", content=handoff("ordinary first"))
+        self.assertEqual(first["status"], "ready")
+        self.assertEqual(first["generation"], initial["generation"])
+        self.assertEqual(first["device_id"], "fixture-device")
+        self.assertEqual(first["harness"], "codex")
+        self.assertTrue(first["same_device"])
+        second = self.cli(*generation, "--previous", first["version"], "--write",
+                          content=handoff("ordinary second"))
+        self.assertEqual(second["status"], "ready")
+        self.assertEqual(second["content"], handoff("ordinary second"))
+        self.assertNotEqual(first["version"], second["version"])
+        before = [file.read_bytes() for file in (self.w.root / "work").iterdir()]
+        self.assertEqual(self.cli(*generation, "--previous", second["version"]), second)
+        self.assertEqual(self.cli("--acquire-generation"), second)
+        self.assertEqual(self.cli(), second)
+        self.assertEqual([file.read_bytes() for file in (self.w.root / "work").iterdir()], before)
+
+    def test_cli_legacy_write_version_contract(self):
+        self.assertEqual(self.cli(), {"status": "absent"})
+        # All new flags omitted: existing first write and explicit previous
+        # version update are still the same ordinary supported operations.
+        first = self.cli("--write", content=handoff("legacy first"))
+        self.assertEqual(first["status"], "ready")
+        self.assertEqual(self.cli(), first)
+        second = self.cli("--write", "--previous", first["version"], content=handoff("legacy second"))
+        self.assertEqual(second["status"], "ready")
+        self.assertEqual(second["content"], handoff("legacy second"))
+        self.assertNotEqual(first["version"], second["version"])
+        self.assertEqual(self.cli(), second)
+
+
+class GenerationCLIParameters(unittest.TestCase):
+    """Pure argument-shape assertions, not an authorization or stale-write test."""
+
+    def setUp(self):
+        self.parser = ArgumentParser()
+        project_cli.register(self.parser.add_subparsers(dest="command", required=True))
+        self.base = ["project", "handoff", "--home", "unused-fixture-location",
+                     "--task", "alpha", "--level", "private"]
+        self.named = {"action": "handoff", "task": "alpha", "level": "private"}
+
+    def parse(self, *options):
+        return self.parser.parse_args([*self.base, *options])
+
+    def test_normal_generation_parameter_shapes(self):
+        # Only record what the CLI would send. This stub has no workspace,
+        # no session/permission/ledger and performs no handoff operation.
+        recorder = unittest.mock.Mock()
+        recorder.call.side_effect = lambda request: request
+        form = project_cli._one_shot_handoff
+        self.assertEqual(form(recorder, self.parse()), self.named)
+        self.assertEqual(form(recorder, self.parse("--acquire-generation")),
+                         {**self.named, "expected_generation": None})
+        self.assertEqual(form(recorder, self.parse("--expected-generation", "fixture-round", "--previous-none")),
+                         {**self.named, "expected_generation": "fixture-round", "previous": None})
+        self.assertEqual(form(recorder, self.parse("--expected-generation", "fixture-round",
+                                                   "--previous", "fixture-version")),
+                         {**self.named, "expected_generation": "fixture-round", "previous": "fixture-version"})
+        payload = handoff("shape fixture")
+        with patch.object(project_cli, "request", return_value=payload):
+            self.assertEqual(form(recorder, self.parse("--write")),
+                             {**self.named, "content": payload, "previous": None})
+            # The previously unambiguous long-option prefixes stay usable.
+            self.assertEqual(form(recorder, self.parse("--write", "--pre", "fixture-version")),
+                             {**self.named, "content": payload, "previous": "fixture-version"})
+
+    def test_generation_parameter_mutual_exclusion_and_format(self):
+        recorder = unittest.mock.Mock()
+        # These are parse/format failures only: none reaches the Client,
+        # reads input, builds a workspace or attempts a handoff.
+        for options in (
+                ("--acquire-generation", "--expected-generation", "fixture-round"),
+                ("--expected-generation", "fixture-round", "--previous", "fixture-version", "--previous-none")):
+            with self.subTest(options=options), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                self.parse(*options)
+        for options in (
+                ("--acquire-generation", "--write"),
+                ("--acquire-generation", "--previous", "fixture-version"),
+                ("--acquire-generation", "--previous-none"),
+                ("--expected-generation", "fixture-round"),
+                ("--expected-generation", "fixture-round", "--write"),
+                ("--expected-generation", "not a valid id", "--previous-none"),
+                ("--previous-none",),
+                ("--previous", "fixture-version")):
+            with self.subTest(options=options), patch.object(project_cli, "request") as read:
+                with self.assertRaises(Invalid):
+                    project_cli._one_shot_handoff(recorder, self.parse(*options))
+                read.assert_not_called()
+        recorder.call.assert_not_called()
 
 
 if __name__ == "__main__":

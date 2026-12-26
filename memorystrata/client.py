@@ -55,7 +55,11 @@ SCHEMA = {
     "board": ("day", "level task clear_focus note include_terminal",
               "Inspect the dots-style scoped task status, checkpoint device ownership and active multithread board; "
               "optionally bind or clear this thread's active task focus."),
-    "handoff": ("task level", "content previous", "Read or replace a scoped five-field checkpoint by version."),
+    "handoff": ("task level", "content previous expected_generation",
+                "Read or replace a scoped five-field checkpoint. Omit expected_generation for the legacy version "
+                "contract. Explicit null acquires the current authorized named generation read-only, without content "
+                "or previous. For a generation-protected read or write, provide the observed generation and previous "
+                "version explicitly (null if observed absent). Never drop guard fields to retry a denied request."),
 }
 
 
