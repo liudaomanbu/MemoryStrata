@@ -24,10 +24,10 @@ MAX_QUEUE = 32
 MAX_CAPTURE_BYTES = 65536
 MAX_RESULTS = 128
 MAX_REQUEST_BYTES = 65536
-# No new host control, owner mutation, original-source reader, task write,
-# model endpoint or mount binding is introduced by this component.
-_READ_ACTIONS = frozenset(("start", "refresh", "read", "check", "recall",
-                           "reflect", "tasks", "board", "loop_phase", "skill"))
+# Reuse ordinary Client operations only. Handoff writes carry the existing
+# generation/version fence, never retry through a weaker path.
+_CALL_ACTIONS = frozenset(("start", "refresh", "read", "check", "recall",
+                           "reflect", "tasks", "board", "loop_phase", "skill", "handoff"))
 
 
 def _integer(value, low, high):
@@ -72,6 +72,16 @@ class _Bound:
     digest_pending: bool = False
     capture_muted: bool = False
     paused_tasks: set = field(default_factory=set)
+    track_natural_retirement: bool = False
+
+
+@dataclass(frozen=True)
+class NaturalRetirement:
+    """Pure process-local lifecycle evidence; no Client, Session or old grant."""
+    authority: tuple
+    taint: str
+    profile: object = field(repr=False)
+    kind: str = "natural_ttl_clean_retired"
 
 
 @dataclass
@@ -81,6 +91,7 @@ class _Queued:
     request: dict
     fingerprint: str
     level: str
+    automatic: bool = False
 
 
 class LocalEngineCore:
@@ -104,6 +115,7 @@ class LocalEngineCore:
         self._bindings = OrderedDict()
         self._queue = deque()
         self._results = OrderedDict()
+        self._natural_retirements = OrderedDict()
         self._last = monotonic()
         self._paused = False
         self._stopping = False
@@ -167,10 +179,12 @@ class LocalEngineCore:
 
     def _retire_all(self):
         # One retirement failure must never skip the remaining bindings.
+        self._natural_retirements.clear()
         for token in list(self._bindings):
             self._retire(token)
 
     def _forget(self, token):
+        self._natural_retirements.pop(token, None)
         self._retire(token)
         if self._retirement_unconfirmed:
             self._retire_all()
@@ -178,11 +192,52 @@ class LocalEngineCore:
     def _cleanup_status(self):
         return {"status": "cleanup_unconfirmed"} if self._retirement_unconfirmed else None
 
+    def _natural_snapshot(self, bound):
+        """Only before actual natural expiry, never infer a cause from absence."""
+        if (not bound.track_natural_retirement or self._paused or self._stopping
+                or self._retirement_unconfirmed or bound.paused_tasks):
+            return None
+        c = bound.client
+        try:
+            if bound.check is not None and bound.check() is not True:
+                return None
+            with locked(c.w.lockfile), c.gate.lock:
+                s = c.session
+                if (not c.w.scope_active(c.scope)
+                        or parse((c.w.root/"identity").read_bytes()) != {"vault": c.w.identity}
+                        or not c.gate._live(s, c.scope)
+                        or s.refused or s.granted or s.retired_scopes
+                        or s.profile.limit != "private" or s.profile.automatic != "private"
+                        or rank(s.taint) > rank("private")
+                        or c.gate._access(s, c.scope, "private") is not None):
+                    return None
+                return NaturalRetirement(c.w.owner_authority(c.scope), s.taint, s.profile)
+        except Exception:
+            return None
+
     def _expire(self):
         now = monotonic()
         for token, bound in list(self._bindings.items()):
             if now >= bound.expires:
+                mark = self._natural_snapshot(bound)
                 self._forget(token)
+                if mark is not None and not self._retirement_unconfirmed:
+                    # Only the original clean retirement itself can create
+                    # this bounded observation. It cannot reissue a token.
+                    if len(self._natural_retirements) >= MAX_SESSIONS:
+                        self._natural_retirements.popitem(last=False)
+                    self._natural_retirements[token] = mark
+
+    def take_natural_retirement(self, token):
+        """Consume a prior observed clean expiry once, not a session permit.
+
+        The owning service must independently check its same trusted route
+        and still-current owner authority before issuing a new Client.
+        """
+        with self._lock:
+            if self._paused or self._stopping or self._retirement_unconfirmed:
+                return None
+            return self._natural_retirements.pop(token, None) if type(token) is Binding else None
 
     def _find(self, token):
         self._expire()
@@ -194,17 +249,20 @@ class LocalEngineCore:
             return None
         return bound
 
-    def bind(self, client, *, lifecycle_check=None, digest_budget=0):
+    def bind(self, client, *, lifecycle_check=None, digest_budget=0, track_natural_retirement=False):
         """Transfer ownership of one verified Client; no reissue or rebinding.
 
         The optional check receives neither data nor tokens and can only block.
         Digestion is the original local structured Worker, with a fixed maximum
-        attempt budget; no provider callback is accepted.
+        attempt budget; no provider callback is accepted. An explicit
+        ordinary service owner may track actual clean natural expiration;
+        this does not extend TTL or issue/transfer any authorization.
         """
         require(type(client) is Client and client.w is self._workspace
                 and client.gate is self._workspace.broker
                 and (lifecycle_check is None or callable(lifecycle_check))
-                and _integer(digest_budget, 0, 100000), "invalid trusted binding")
+                and _integer(digest_budget, 0, 100000)
+                and type(track_natural_retirement) is bool, "invalid trusted binding")
         with self._lock:
             self._expire()
             require(not self._paused and not self._stopping
@@ -212,7 +270,7 @@ class LocalEngineCore:
                     and all(b.client.session is not client.session for b in self._bindings.values()),
                     "runtime binding unavailable")
             bound = _Bound(client, monotonic()+self._ttl, check=lifecycle_check,
-                           attempts=digest_budget)
+                           attempts=digest_budget, track_natural_retirement=track_natural_retirement)
             require(self._live(bound), "original binding unavailable")
             if digest_budget:
                 require(client.session.profile.loopback_port is None,
@@ -248,6 +306,16 @@ class LocalEngineCore:
             b = self._find(token)
             require(b is not None, "binding unavailable")
             b.capture_muted = muted
+            if muted:
+                # Only not-yet-published automatic drafts are discarded.
+                # Existing explicitly selected manual work and receipts stay.
+                retained = deque()
+                for item in self._queue:
+                    if item.binding is token and item.automatic:
+                        self._remember_result(item, {"status": "discarded", "reason": "capture_muted"})
+                    else:
+                        retained.append(item)
+                self._queue = retained
             self._touch()
 
     def pause_task(self, token, task, paused):
@@ -289,7 +357,7 @@ class LocalEngineCore:
             return {"status": "denied", "reason": reason} if reason else {"status": "not_blocked_locally"}
 
     def call(self, token, request):
-        """Serialize existing ordinary reads; do not return a cached answer.
+        """Serialize ordinary reads and generation-bound handoff; no cached answer.
 
         A read carrying a processing budget is rejected here: the explicit
         bounded worker pump is the only background-processing entry in this
@@ -297,11 +365,14 @@ class LocalEngineCore:
         """
         try:
             require(type(request) is dict and type(request.get("action")) is str
-                    and request["action"] in _READ_ACTIONS, "unsupported operation")
+                    and request["action"] in _CALL_ACTIONS, "unsupported operation")
             op = request["action"]
             exact({k: v for k, v in request.items() if k != "action"}, *SCHEMA[op][:2])
             require(not (op == "read" and "budget" in request)
-                    and not (op == "board" and request.keys() & {"task", "note", "clear_focus"}),
+                    and not (op == "board" and request.keys() & {"task", "note", "clear_focus"})
+                    and not (op == "handoff" and request.get("content") is not None
+                             and (request.get("expected_generation") is None
+                                  or "previous" not in request)),
                     "use the original authorized operation")
             raw = stable(request)
             require(len(raw) <= MAX_REQUEST_BYTES, "request too large")
@@ -313,10 +384,89 @@ class LocalEngineCore:
             b = self._find(token)
             if b is None or self._paused or self._stopping:
                 return DENIED.copy()
+            if op == "handoff" and clean.get("content") is not None and clean["task"] in b.paused_tasks:
+                return {"status": "denied", "reason": "work_paused"}
             self._touch()
             # Original Client performs all authorization, currentness,
             # taint, physical data integrity and pin semantics.
             return b.client.call(clean)
+
+    def session_active(self, token):
+        """Check the original binding, without returning a session credential."""
+        with self._lock:
+            return self._find(token) is not None and not self._paused and not self._stopping
+
+    def navigation(self, token, day, *, budget):
+        """Render with the owned ordinary Client and original authority checks."""
+        from .layer1_cache import render_layer1
+        with self._lock:
+            bound = self._find(token)
+            if bound is None or self._paused or self._stopping:
+                return DENIED.copy()
+            self._touch()
+            return render_layer1(bound.client, day, budget=budget)
+
+    def persona_mount_metadata(self, token):
+        """Resolve only an owned, current ordinary binding, never cabin text.
+
+        The existing persona classification precheck is authoritative. Hold
+        the original Core -> Workspace -> Broker order and take the persona
+        lock only inside the bounded resolver; no new Session or permit.
+        """
+        from .layer1_cache import _ordinary
+        from .persona import resolve_persona
+
+        with self._lock:
+            bound = self._find(token)
+            if bound is None or self._paused or self._stopping:
+                return None
+            c = bound.client
+            try:
+                with locked(c.w.lockfile), c.gate.lock:
+                    if _ordinary(c) != "private" or monotonic() >= bound.expires:
+                        return None
+                    try:
+                        resolution = resolve_persona(c.w.root, scope=c.scope, max_allowed_level="private")
+                    except (Invalid, OSError, TypeError, KeyError, ValueError, AttributeError,
+                            UnicodeError, RecursionError, OverflowError):
+                        resolution = None
+                    # An ordinary persona lookup is not a lease renewal. Do
+                    # not release its result after expiry or scope change.
+                    if _ordinary(c) != "private" or monotonic() >= bound.expires:
+                        return None
+            except (Invalid, OSError, TypeError, KeyError, ValueError, AttributeError,
+                    UnicodeError, RecursionError, OverflowError):
+                return None
+
+            # The resolver may know cabin identity, content and lineage. Only
+            # this fixed, body-free metadata schema leaves the center.
+            unknown = {"status": "unverified", "mounted": False}
+            if type(resolution) is not dict:
+                return unknown
+            status, mounted, mode = (resolution.get(k) for k in ("status", "mounted", "mode"))
+            if (status not in ("ready", "unmounted", "tampered", "dormant",
+                               "handover_required", "permission_required")
+                    or type(mounted) is not bool or mounted != (status == "ready")
+                    or mode not in ("off", "scoped", "global")):
+                return unknown
+            result = {"status": status, "mounted": mounted, "mode": mode}
+            if status == "permission_required":
+                level = resolution.get("required_level")
+                if level not in ("sensitive", "restricted"):
+                    return unknown
+                result["required_level"] = level
+            return result
+
+    def runtime_state(self):
+        """Current scheduling metadata, never queued originals."""
+        with self._lock:
+            self._expire()
+            return {"active_sessions": len(self._bindings), "queue_depth": len(self._queue),
+                    "digest_pending": self._undrained or any(b.digest_pending for b in self._bindings.values()),
+                    "cleanup_unconfirmed": self._retirement_unconfirmed,
+                    "workspace_paused": self._paused,
+                    "stopping": self._stopping,
+                    "work_paused": any(b.paused_tasks for b in self._bindings.values())}
 
     def _capture_level(self, bound, request):
         c = bound.client
@@ -333,7 +483,7 @@ class LocalEngineCore:
                     and rank(screen(data)) <= rank(level), "intake unavailable")
             return level
 
-    def submit_capture(self, token, external_id, content, *, edition=None, context=None):
+    def submit_capture(self, token, external_id, content, *, edition=None, context=None, automatic=False):
         """Queue an explicitly selected original from the trusted caller.
 
         The ticket is process-local, NOT publication. Reject before buffering
@@ -343,7 +493,7 @@ class LocalEngineCore:
         """
         request = {"action": "capture", "id": external_id, "text": content}
         try:
-            require(name(external_id) and text(content)
+            require(type(automatic) is bool and name(external_id) and text(content)
                     and len(content) <= MAX_CAPTURE_BYTES, "invalid capture")
             if edition is not None:
                 require(name(edition), "invalid edition")
@@ -380,13 +530,13 @@ class LocalEngineCore:
                 if (item.binding is token and item.request["id"] == external_id
                         and item.request.get("edition", b.client.session.profile.edition)
                         == request.get("edition", b.client.session.profile.edition)):
-                    if item.fingerprint == fingerprint:
+                    if item.fingerprint == fingerprint and item.automatic is automatic:
                         return item.ticket, {"status": "queued"}
                     return None, DENIED.copy()
             if len(self._queue) >= self._capacity:
                 return None, {"status": "pending", "reason": "queue_full"}
             ticket = Ticket()
-            self._queue.append(_Queued(token, ticket, parse(raw), fingerprint, level))
+            self._queue.append(_Queued(token, ticket, parse(raw), fingerprint, level, automatic))
             self._touch()
             return ticket, {"status": "queued"}
 
@@ -445,6 +595,10 @@ class LocalEngineCore:
                 if self._retirement_unconfirmed:
                     return self._cleanup_status()
                 if b is None:
+                    return {"status": "discarded"}
+                if job.automatic and b.capture_muted:
+                    self._remember_result(job, {"status": "discarded", "reason": "capture_muted"})
+                    self._touch()
                     return {"status": "discarded"}
                 try:
                     # Refuse if the initial classification is already

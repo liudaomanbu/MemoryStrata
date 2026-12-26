@@ -28,6 +28,7 @@ harness_plugins
 anchor_extract
 local_engine
 engine_cli
+engine_service
 """.split()
 DOCS = """
 access authority calibration intake journal manual-markdown persona project-api
