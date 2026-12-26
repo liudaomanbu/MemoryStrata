@@ -51,10 +51,10 @@ class EngineCLI(unittest.TestCase):
     def initialize(self, **options):
         return self.guidance("skill", "init", "--scope", "fixture-a", **options)
 
-    def plugin(self, *args, **options):
+    def plugin(self, *args, host="agy", binding_id="fixture-binding", **options):
         return self.cli("plugin", *args, "--home", self.home, "--root", self.out,
-                        "--program", self.program, "--host", "agy", "--host-version", "fixture-v1",
-                        "--scope", "fixture-a", "--binding-id", "fixture-binding", **options)
+                        "--program", self.program, "--host", host, "--host-version", "fixture-v1",
+                        "--scope", "fixture-a", "--binding-id", binding_id, **options)
 
     def test_guidance_global_scoped_utf8_and_idempotency(self):
         self.assertEqual(self.initialize(), {"status": "ready"})
@@ -139,6 +139,212 @@ class EngineCLI(unittest.TestCase):
         self.assertEqual(list(self.out.iterdir()), [])
         self.assertEqual(list(self.home.iterdir()), [])
 
+    def test_scheme_a_current_process_confirmed_isolated_materialization(self):
+        # Real original apply_install in its issuing process, not an engine
+        # stub. Neither registration nor a live host is involved in this
+        # isolated positives-only check; the complete CLI must attach #325.
+        from memorystrata import engine_cli, harness_plugins
+        from memorystrata.__main__ import parser
+        for automatic in (False, True):
+            options = ["--auto-capture"] if automatic else []
+            preview = self.plugin("plan", *options)["preview"]
+            self.assertIs(preview["auto_capture"], automatic)
+            confirm = preview["confirm"]
+            args = ["plugin", "install", "--home", str(self.home), "--root", str(self.out),
+                    "--program", str(self.program), "--host", "agy", "--host-version", "fixture-v1",
+                    "--scope", "fixture-a", "--binding-id", "fixture-binding", *options,
+                    "--confirm", confirm]
+            if automatic:
+                args += ["--confirm-auto-capture", "auto-capture:" + confirm]
+            plan, receipt = engine_cli._materialize_plugin(parser().parse_args(args))
+            self.assertIs(type(receipt), harness_plugins.InstallReceipt)
+            self.assertEqual(receipt.preview_id, confirm)
+            self.assertEqual(receipt.target, plan.target)
+            self.assertEqual({name for name, _ in receipt.files},
+                             {path.name for path in plan.target.iterdir()})
+            for name, digest in receipt.files:
+                self.assertEqual(sha256((plan.target / name).read_bytes()).hexdigest(), digest)
+            command = engine_cli._hook_command(plan)
+            self.assertEqual(command["args"], ["-I", str(self.program), "hook-emit",
+                                                "--host", "agy", "--home", str(self.home),
+                                                "--binding-id", "fixture-binding", "--scope", "fixture-a"])
+            self.assertFalse(plan.preview()["native_install_verified"])
+
+    def test_actual_cli_install_registers_only_after_confirmed_scheme_a(self):
+        # Real #325 registration + real current-process package materialization
+        # through the source and assembled portable CLI. Neither starts a
+        # listener, opens a native host or acts on a real vault.
+        from memorystrata.engine_cli import _capture_reply, _engine_status, _navigation_reply
+        from memorystrata.harness_plugins import encode_startup
+        from memorystrata.engine_service import EngineRuntime, binding_registered
+        from memorystrata.journal import parse
+        from memorystrata.workspace import Workspace, default_config
+        self.home = self.lab / "registered-vault"
+        Workspace.create(self.home, default_config("fixture-a"))
+        for host, binding_id, automatic, packaged in (
+                ("agy", "fixture-binding", False, False),
+                ("codex", "fixture-codex", True, True),
+                ("claude-code", "fixture-claude", True, False)):
+            options = ["--auto-capture"] if automatic else []
+            preview = self.plugin("plan", *options, packaged=packaged, host=host,
+                                  binding_id=binding_id)["preview"]
+            confirm = preview["confirm"]
+            if automatic:
+                options += ["--confirm-auto-capture", "auto-capture:" + confirm]
+            result = self.plugin("install", *options, "--confirm", confirm, packaged=packaged,
+                                 host=host, binding_id=binding_id)
+            self.assertEqual(result["status"], "installed")
+            self.assertTrue(result["materialized"])
+            self.assertTrue(result["binding_registered"])
+            self.assertFalse(result["native_install_verified"])
+            self.assertEqual(result["receipt_lifetime"], "current_process_only")
+            self.assertIs(result["auto_capture"], automatic)
+            self.assertTrue(binding_registered(self.home, binding_id, host=host, scope="fixture-a"))
+            record = parse((self.home / "runtime" / "engine-bindings.json").read_bytes())
+            self.assertIs(record["bindings"][binding_id]["auto_capture"], automatic)
+            self.assertEqual(result["hook_command"]["args"],
+                             ["-I", str(self.program), "hook-emit", "--host", host,
+                              "--home", str(self.home), "--binding-id", binding_id,
+                              "--scope", "fixture-a"])
+
+        # Same actual registered private fixture, now exercise the real
+        # server's in-process dispatcher directly. This is not a listener
+        # test or a fake server, and no brand host executes a callback here.
+        runtime = EngineRuntime(self.home, program_digest=sha256(self.program.read_bytes()).hexdigest())
+        self.addCleanup(runtime.close)
+        report = _engine_status(runtime.dispatch({"op": "status"}))
+        self.assertIs(report["native_route_ready"], True)
+        self.assertEqual(report["active_sessions"], 0)
+        self.assertEqual(report["queue_depth"], 0)
+        prompts = []
+        for host, binding_id in (("agy", "fixture-binding"), ("codex", "fixture-codex"),
+                                 ("claude-code", "fixture-claude")):
+            native = "fictional-" + host + "-conversation"
+            route = {"binding": binding_id, "host": host, "scope": "fixture-a", "day": "2020-01-10"}
+            event = ({"hookEventName": "SessionStart", "conversationId": native}
+                     if host == "agy" else
+                     {"hook_event_name": "SessionStart", "source": "startup", "session_id": native})
+            summary = runtime.dispatch({**route, "op": "session_start", "event": event})
+            self.assertEqual(summary["persona"], {"status": "unmounted", "mounted": False,
+                                                 "mode": "off"})
+            self.assertTrue(summary["navigation_only"])
+            self.assertEqual(_navigation_reply(host, "startup", summary),
+                             encode_startup(host, summary["text"]))
+            if host == "agy":
+                continue  # this installation explicitly leaves auto-capture off
+            prompt = "Fictional original from the ordinary " + host + " route."
+            turn = ({"turn_id": "fixture-turn-one"} if host == "codex" else
+                    {"prompt_id": "12345678-1234-4234-8234-123456789abc"})
+            event = {"hook_event_name": "UserPromptSubmit", "session_id": native,
+                     **turn, "prompt": prompt}
+            reply = runtime.dispatch({**route, "op": "capture", "event": event})
+            self.assertEqual(_capture_reply(reply), {"status": "received"})
+            prompts.append(prompt)
+        book = runtime.workspace.broker.stores["private"].read()
+        for prompt in prompts:
+            self.assertEqual(sum(item["text"] == prompt for item in book.raw.values()), 1)
+
+    def test_real_ordinary_persona_startup_ttl_and_agy_missing_turn(self):
+        # Actual merged center and original private persona resolver. Only
+        # the synthetic lifecycle clock is substituted; no native transport,
+        # prior pin/write re-use, real host, source proof or permission probe.
+        from unittest.mock import patch
+        from memorystrata import harness_plugins, local_engine, persona
+        from memorystrata.engine_cli import _capture_reply, _navigation_reply
+        from memorystrata.engine_service import EngineRuntime, register_binding
+        from memorystrata.workspace import Workspace, default_config
+
+        self.home = self.lab / "ordinary-vault"
+        Workspace.create(self.home, default_config("fixture-a"))
+        persona.create_cabin(self.home, "fictional-cabin", lineage="fictional-lineage",
+                             level="private", owner_wishes="Fictional quiet conversation.",
+                             at="2020-01-01")
+        persona.configure_policy(self.home, mode="scoped", bind_scopes={"fixture-a": "fictional-cabin"})
+        for host, scope in (("codex", "ordinary"), ("agy", "ordinary-agy")):
+            self.assertEqual(register_binding(self.home, binding_id=scope, host=host,
+                                              scope="fixture-a", auto_capture=host == "agy"),
+                             {"status": "ready"})
+        clock = [1000.0]
+        with patch.object(local_engine, "monotonic", side_effect=lambda: clock[0]):
+            runtime = EngineRuntime(self.home, program_digest=sha256(self.program.read_bytes()).hexdigest())
+            self.addCleanup(runtime.close)
+            pair = ("ordinary", "fictional-native")
+            route = {"binding": pair[0], "host": "codex", "scope": "fixture-a", "day": "2020-01-10"}
+            event = {"hook_event_name": "SessionStart", "source": "startup", "session_id": pair[1]}
+            request = {**route, "op": "session_start", "event": event}
+            reply = runtime.dispatch(request)
+            self.assertEqual(reply["persona"], {"status": "ready", "mounted": True, "mode": "scoped"})
+            self.assertEqual(_navigation_reply("codex", "startup", reply),
+                             harness_plugins.encode_startup("codex", reply["text"]))
+            first = runtime._sessions[pair].client
+            clock[0] += 301
+            self.assertEqual(runtime.tick()["status"], "idle")
+            self.assertNotIn(pair, runtime._sessions)
+            persona.configure_policy(self.home, mode="off")
+            renewed = runtime.dispatch(request)
+            self.assertEqual(renewed["persona"], {"status": "unmounted", "mounted": False, "mode": "off"})
+            self.assertIsNot(first, runtime._sessions[pair].client)
+            self.assertEqual(runtime._sessions[pair].client.session.taint, "private")
+            self.assertEqual(_navigation_reply("codex", "startup", renewed),
+                             harness_plugins.encode_startup("codex", renewed["text"]))
+            # Ordinary compaction retirement yields only the fixed navigation
+            # reminder. It neither restores old authorization nor emits persona.
+            compact = runtime.dispatch({**route, "op": "compact_start",
+                                        "event": {**event, "source": "compact"}})
+            self.assertNotIn("persona", compact)
+            self.assertEqual(_navigation_reply("codex", "compact_start", compact),
+                             harness_plugins.encode_startup("codex", compact["text"], compact=True))
+            self.assertNotIn(pair, runtime._sessions)
+
+            agy = {"binding": "ordinary-agy", "host": "agy", "scope": "fixture-a", "day": "2020-01-10"}
+            native = "fictional-agy-conversation"
+            summary = runtime.dispatch({**agy, "op": "session_start", "event": {
+                "hookEventName": "SessionStart", "conversationId": native}})
+            self.assertEqual(_navigation_reply("agy", "startup", summary),
+                             harness_plugins.encode_startup("agy", summary["text"]))
+            ordinary = runtime.dispatch({**agy, "op": "capture", "event": {
+                "hookEventName": "PreInvocation", "conversationId": native, "invocationNum": 0,
+                "lastUserInput": "Fictional AGY ordinary input."}})
+            self.assertEqual(_capture_reply(ordinary),
+                             {"status": "manual_required", "reason": "missing_native_turn_id"})
+            self.assertEqual(runtime.dispatch({"op": "status"})["queue_depth"], 0)
+            for muted in (True, False):
+                self.assertEqual(runtime.dispatch({"op": "control", "action": "mute_capture",
+                                                   "scope": "fixture-a", "muted": muted}),
+                                 {"status": "ready"})
+                self.assertIs(runtime.dispatch({"op": "status"})["capture_muted"], muted)
+
+    def test_scheme_a_short_lived_retirement_is_unavailable(self):
+        for packaged in (False, True):
+            for verb in ("upgrade", "uninstall"):
+                # Do not furnish or reconstruct a receipt; a new short-lived
+                # process has none. Check only its fixed documented outcome.
+                self.assertEqual(self.cli("plugin", verb, code=1, packaged=packaged),
+                                 {"status": "unavailable", "reason": "in_process_receipt_required"})
+        self.assertEqual(list(self.home.iterdir()), [])
+        self.assertEqual(list(self.out.iterdir()), [])
+
+    def test_unlink_registered_ordinary_config_preserves_skill_and_user_entries(self):
+        from memorystrata import guidance_sync
+        self.initialize()
+        original_skill = skill("ordinary").encode("utf-8")
+        self.guidance("skill", "add", "--name", "ordinary", payload=original_skill)
+        # Two normal JSON configuration files, no symlink, hardlink, ACL
+        # experiments, real host config or permission mutations.
+        original = {"entries": [{"path": "fixture-user-skills", "exclude": ["manual-user"]}],
+                    "enabled": True}
+        for i, packaged in enumerate((False, True)):
+            host = self.lab / f"fixture-host-{i}"
+            host.mkdir()
+            config = host / "skills.json"
+            config.write_text(json.dumps(original), encoding="utf-8")
+            self.assertEqual(guidance_sync.map_antigravity(self.home, config)["status"], "mapped")
+            self.assertEqual(self.guidance("skill", "unlink", "--target", config, packaged=packaged),
+                             {"status": "unmapped"})
+            self.assertEqual(json.loads(config.read_text("utf-8")), original)
+            self.assertEqual((self.home / "guidance" / "global" / "skills" / "ordinary" /
+                              "SKILL.md").read_bytes(), original_skill)
+
     def test_inactive_hook_entry_has_no_native_output(self):
         # Ordinary fictional startup events in known dialects. No real
         # host source/endpoint, credential, capture or permission operation.
@@ -171,6 +377,69 @@ class EngineCLI(unittest.TestCase):
                          {"status": "invalid"})
         self.assertEqual(list(self.home.iterdir()), [])
         self.assertEqual(list(self.out.iterdir()), [])
+
+    def test_engine_and_bound_hook_help_on_source_and_portable_entry(self):
+        # The new registered commands are actual CLI entry points. Help
+        # exercises parsing without opening a vault, starting a server,
+        # constructing credentials, or running a native host.
+        for prefix, cwd in (([sys.executable, "-B", "-m", "memorystrata"], ROOT),
+                            ([sys.executable, "-I", str(self.program)], self.lab)):
+            for words, expected in (
+                (["engine", "--help"], ("start", "status", "stop", "mute", "unmute")),
+                (["engine", "mute", "--help"], ("--home", "--scope")),
+                (["hook-emit", "--help"], ("--host", "--home", "--binding-id", "--scope")),
+            ):
+                result = subprocess.run(prefix + words, capture_output=True, cwd=cwd,
+                                        timeout=60, check=False)
+                self.assertEqual(result.returncode, 0)
+                self.assertEqual(result.stderr, b"")
+                for fragment in expected:
+                    self.assertIn(fragment.encode(), result.stdout)
+        self.assertEqual(list(self.home.iterdir()), [])
+        self.assertEqual(list(self.out.iterdir()), [])
+
+    def test_ordinary_navigation_formatter_for_three_dialects(self):
+        # Pure formatter contract, not an engine or simulated receipt:
+        # the source data is an explicitly ordinary fictional navigation line.
+        from memorystrata.engine_cli import _capture_reply, _navigation_reply
+        from memorystrata.wire import encode
+        text = "合成导航：先核验实际记忆；不将摘要视为已确认。"
+        projection = {"status": "selected", "navigation_only": True,
+                      "text": text, "lines": 1, "bytes": len(text.encode("utf-8")),
+                      "truncated": False}
+        for target in ("agy", "codex", "claude-code"):
+            for kind in ("startup", "compact_start"):
+                message = _navigation_reply(target, kind, projection)
+                if target == "agy":
+                    content = message["injectSteps"][0]["systemMessage"]["systemMessage"]
+                else:
+                    self.assertEqual(message["hookSpecificOutput"]["hookEventName"], "SessionStart")
+                    content = message["hookSpecificOutput"]["additionalContext"]
+                self.assertIn(text, content)
+                self.assertIn("verify", content)
+                if kind == "compact_start":
+                    self.assertIn("After compaction", content)
+                self.assertLessEqual(len(encode(message)) + 1, 8192)
+        self.assertEqual(_capture_reply({"status": "manual_required", "reason": "missing_native_turn_id"}),
+                         {"status": "manual_required", "reason": "missing_native_turn_id"})
+        self.assertEqual(_capture_reply({"status": "manual_required", "reason": "compaction_revalidation_required"}),
+                         {"status": "manual_required", "reason": "compaction_revalidation_required"})
+        self.assertEqual(_navigation_reply("codex", "startup", {"status": "ready"}), {"status": "ready"})
+
+    def test_session_refresh_required_is_a_fixed_non_injecting_state(self):
+        # Pure reply-formatting contract only, not an engine fixture or
+        # evidence that expiration, rebind, authorization or a write ran.
+        from memorystrata.engine_cli import (_SERVICE_STATES, _capture_reply,
+                                             _engine_status, _navigation_reply)
+        state = {"status": "session_refresh_required"}
+        self.assertIn(state["status"], _SERVICE_STATES)
+        for reply in (state, {**state, "reason": "ordinary diagnostic fixture",
+                              "text": "ordinary non-navigation fixture"}):
+            self.assertEqual(_engine_status(reply), state)
+            self.assertEqual(_capture_reply(reply), state)
+            for host in ("agy", "codex", "claude-code"):
+                for kind in ("startup", "compact_start"):
+                    self.assertEqual(_navigation_reply(host, kind, reply), state)
 
     def test_actual_portable_cli_from_outside_source_tree(self):
         self.assertEqual(self.initialize(packaged=True), {"status": "ready"})
