@@ -6,7 +6,7 @@ from pathlib import Path
 from shutil import which
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, gettempdir
 import unittest
 
 from memorystrata.client import Client
@@ -22,7 +22,16 @@ DENIED = {"status": "denied"}
 @unittest.skipUnless(which("git"), "requires Git")
 class OpenRulesAndSkills(unittest.TestCase):
     def setUp(self):
-        self.base = Path(self.enterContext(TemporaryDirectory())).resolve()
+        # One isolated root per test process; never adopt an existing path.
+        base = Path(gettempdir()).resolve() / f"memorystrata-open-rules-{os.getpid()}"
+        # Preserve standard cross-platform cleanup of the isolated fixture.
+        def cleanup():
+            with TemporaryDirectory(dir=base.parent, ignore_cleanup_errors=False) as trash:
+                base.rename(Path(trash) / base.name)
+
+        base.mkdir(mode=0o700, exist_ok=False)
+        self.addCleanup(cleanup)
+        self.base = base.resolve()
         self.project = self.base / "project"
         self.skill_dir = self.project / ".agents" / "skills"
         self.skill_dir.mkdir(parents=True)
