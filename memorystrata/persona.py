@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import hashlib
 import math
 import os
 from pathlib import Path
@@ -42,6 +43,9 @@ from .wire import Invalid, Stale, require, sha
 CABIN_FORMAT = "persona-cabin-v1"
 EVENT_FORMAT = "persona-event-v1"
 POLICY_FORMAT = "persona-policy-v1"
+CLASSIFICATION_FORMAT = "persona-classification-v1"
+CLASSIFICATION_FILE = "classification.json"
+MAX_CLASSIFICATION_BYTES = 512
 MODES = ("off", "scoped", "global")
 LIFECYCLES = ("active", "dormant")
 ORIGIN_MODES = ("seeded", "newborn")
@@ -483,6 +487,49 @@ def _cabin_dir(personas_dir: Path, persona_id: str) -> Path:
     return personas_dir / persona_id
 
 
+def _read_cabin_classification_unlocked(personas_dir: Path, persona_id: str) -> dict | None:
+    """Read only the small, committed classification metadata, never cabin content."""
+    try:
+        cdir = _cabin_dir(personas_dir, persona_id)
+        _no_symlink(cdir, "persona cabin")
+        require(cdir.is_dir(), "invalid persona cabin directory")
+        path = cdir / CLASSIFICATION_FILE
+        _no_symlink(path, "persona classification metadata")
+        require(path.is_file(), "missing persona classification metadata")
+        with path.open("rb") as source:
+            raw = source.read(MAX_CLASSIFICATION_BYTES + 1)
+        require(0 < len(raw) <= MAX_CLASSIFICATION_BYTES, "invalid classification metadata size")
+        meta = parse(raw)
+        exact(meta, "format persona_id level")
+        require(
+            meta["format"] == CLASSIFICATION_FORMAT
+            and type(meta["persona_id"]) is str
+            and meta["persona_id"] == persona_id
+            and type(meta["level"]) is str
+            and meta["level"] in ORDER,
+            "invalid persona classification metadata",
+        )
+
+        # Use only this metadata's Git tree entry to avoid trusting an
+        # uncommitted sidecar left by an interrupted existing cabin write.
+        entry = _git_cabin(cdir, "ls-tree", "-z", "HEAD", "--", CLASSIFICATION_FILE)
+        match = re.fullmatch(
+            rb"100644 blob ([0-9a-f]{40}|[0-9a-f]{64})\t" +
+            re.escape(CLASSIFICATION_FILE.encode("ascii")) + rb"\x00", entry,
+        )
+        require(match is not None, "classification metadata is not committed")
+        oid = match[1]
+        algo = "sha1" if len(oid) == 40 else "sha256"
+        blob = b"blob " + str(len(raw)).encode("ascii") + b"\x00" + raw
+        require(hashlib.new(algo, blob).hexdigest().encode("ascii") == oid,
+                "classification metadata differs from committed version")
+        return meta
+    except (OSError, ValueError):
+        # A limited mount must not load legacy cabin.json to determine why
+        # metadata is absent or invalid; no path or cabin ID is disclosed.
+        return None
+
+
 def _load_cabin_unlocked(
     personas_dir: Path,
     persona_id: str,
@@ -573,6 +620,7 @@ def _persist_cabin_unlocked(
     _ensure_private_dir(cdir / "archive", "persona archive")
     _ensure_private_dir(cdir / "events", "persona event log")
     staged_paths = [
+        CLASSIFICATION_FILE,
         "cabin.json",
         "owner_wishes.md",
         "self_core.md",
@@ -580,6 +628,14 @@ def _persist_cabin_unlocked(
         "fluid.md",
         "carrier_log.md",
     ]
+    # Publish the classification together with the existing commit. Write it
+    # before content so a changed classification cannot leave the old one
+    # matching HEAD if the normal writer stops partway through.
+    _atomic_json(cdir / CLASSIFICATION_FILE, {
+        "format": CLASSIFICATION_FORMAT,
+        "persona_id": persisted["persona_id"],
+        "level": persisted["level"],
+    })
     if extra_staged:
         for rel in extra_staged:
             if rel not in staged_paths:
@@ -858,6 +914,54 @@ def get_policy(home: Path | str) -> dict:
         return _read_policy_unlocked(personas_dir)
 
 
+def _load_cabin_for_mount_unlocked(
+    personas_dir: Path,
+    persona_id: str,
+    max_allowed_level: str | None,
+) -> tuple[dict | None, dict | None, dict | None]:
+    """Return cabin and integrity, or a minimal refusal before loading content."""
+    if max_allowed_level is None:
+        # Preserve the existing explicitly trusted, uncapped operator path.
+        _, cabin, detail = _load_cabin_unlocked(personas_dir, persona_id, require_intact=False)
+        return cabin, detail, None
+
+    meta = _read_cabin_classification_unlocked(personas_dir, persona_id)
+    if meta is None:
+        return None, None, {
+            "status": "unmounted",
+            "mounted": False,
+            "persona_id": None,
+            "reason": "classification_metadata_unavailable",
+        }
+    if rank(meta["level"]) > rank(max_allowed_level):
+        return None, None, {
+            "status": "permission_required",
+            "mounted": False,
+            "persona_id": None,
+            "required_level": meta["level"],
+            "reason": "cabin_level_exceeds_session_limit",
+        }
+    try:
+        _, cabin, detail = _load_cabin_unlocked(personas_dir, persona_id, require_intact=False)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        # Existing full integrity failures must also stop a limited mount;
+        # do not disclose paths or a possibly inconsistent cabin identity.
+        return None, None, {
+            "status": "tampered",
+            "mounted": False,
+            "persona_id": None,
+            "reason": "cabin_integrity_unavailable",
+        }
+    if cabin["level"] != meta["level"] or cabin["persona_id"] != meta["persona_id"]:
+        return None, None, {
+            "status": "tampered",
+            "mounted": False,
+            "persona_id": None,
+            "reason": "classification_metadata_mismatch",
+        }
+    return cabin, detail, None
+
+
 def _resolve_persona_unlocked(
     personas_dir: Path,
     *,
@@ -892,18 +996,9 @@ def _resolve_persona_unlocked(
     else:
         target = (cfg["scope_bindings"].get(scope) if scope is not None else None) or cfg["global_persona"]
 
-    _, cabin, detail = _load_cabin_unlocked(personas_dir, target, require_intact=False)
-    if max_allowed_level is not None and rank(cabin["level"]) > rank(max_allowed_level):
-        # Blueprint §8.2 & §12.3: never leak high-level identifiers or content on permission_required.
-        return {
-            "status": "permission_required",
-            "mounted": False,
-            "mode": mode,
-            "scope": scope,
-            "persona_id": None,
-            "required_level": cabin["level"],
-            "reason": "cabin_level_exceeds_session_limit",
-        }, None
+    cabin, detail, refusal = _load_cabin_for_mount_unlocked(personas_dir, target, max_allowed_level)
+    if refusal is not None:
+        return {**refusal, "mode": mode, "scope": scope}, None
     if detail["overall"] != "ok":
         return {
             "status": "tampered",
@@ -1585,11 +1680,12 @@ def render_dual_block_context(
 
     personas_dir = _personas_root(home, create=False)
     if not personas_dir.exists():
-        require(persona_id is None, f"unknown persona cabin: {persona_id}")
+        if max_allowed_level is None:
+            require(persona_id is None, f"unknown persona cabin: {persona_id}")
         return {
             "status": "unmounted",
             "mounted": False,
-            "reason": "mode_off",
+            "reason": "classification_metadata_unavailable" if persona_id is not None else "mode_off",
             "persona_id": None,
             "effective_taint": base_taint,
             "workspace_block": work_only,
@@ -1620,14 +1716,12 @@ def render_dual_block_context(
                     out["required_level"] = resolution["required_level"]
                 return out
         else:
-            _, cabin, detail = _load_cabin_unlocked(personas_dir, persona_id, require_intact=False)
-            if max_allowed_level is not None and rank(cabin["level"]) > rank(max_allowed_level):
+            cabin, detail, refusal = _load_cabin_for_mount_unlocked(
+                personas_dir, persona_id, max_allowed_level,
+            )
+            if refusal is not None:
                 return {
-                    "status": "permission_required",
-                    "mounted": False,
-                    "reason": "cabin_level_exceeds_session_limit",
-                    "persona_id": None,
-                    "required_level": cabin["level"],
+                    **refusal,
                     "effective_taint": base_taint,
                     "workspace_block": work_only,
                     "persona_block": None,

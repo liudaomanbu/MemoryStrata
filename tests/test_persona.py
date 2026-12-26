@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import json
+from io import BytesIO
 from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from memorystrata import persona
 from memorystrata.client import Client
@@ -172,6 +174,201 @@ class PersonaCabinTests(unittest.TestCase):
         mismatch = persona.resolve_persona(self.home, scope="code", candidate_lineage="deepseek-v4")
         self.assertFalse(mismatch["mounted"])
         self.assertEqual(mismatch["status"], "handover_required")
+
+    def test_bounded_mount_retains_existing_positive_render_contract(self):
+        persona.create_cabin(
+            self.home, "companion-a", lineage="gemini-4", level="private",
+            owner_wishes="Synthetic ordinary greeting.", at="2031-06-01",
+        )
+        persona.configure_policy(
+            self.home, mode="scoped", bind_scopes={"notes": "companion-a"},
+        )
+        resolved = persona.resolve_persona(
+            self.home, scope="notes", max_allowed_level="private",
+        )
+        self.assertTrue(resolved["mounted"])
+        self.assertEqual(resolved["persona_id"], "companion-a")
+        self.assertEqual(resolved["cabin_level"], "private")
+        scoped = persona.render_dual_block_context(
+            self.home, day="2031-06-01", scope="notes",
+            max_allowed_level="private", current_taint="public",
+        )
+        explicit = persona.render_dual_block_context(
+            self.home, day="2031-06-01", persona_id="companion-a",
+            max_allowed_level="private", current_taint="public",
+        )
+        self.assertEqual(scoped, explicit)
+        self.assertEqual(scoped["status"], "mounted")
+        self.assertEqual(scoped["effective_taint"], "private")
+        self.assertIn("Synthetic ordinary greeting.", scoped["persona_block"])
+        owner = persona.render_dual_block_context(
+            self.home, day="2031-06-01", persona_id="companion-a",
+        )
+        self.assertEqual(owner, explicit)
+
+    def test_classification_precheck_precedes_body_loading_for_mounts(self):
+        persona.create_cabin(self.home, "companion-a", lineage="gemini-4",
+                             level="private", at="2031-06-01")
+        persona.configure_policy(self.home, mode="scoped",
+                                 bind_scopes={"notes": "companion-a"})
+
+        def resolve_and_render(max_level):
+            return [
+                persona.resolve_persona(self.home, scope="notes",
+                                        max_allowed_level=max_level),
+                persona.render_dual_block_context(
+                    self.home, day="2031-06-01", scope="notes",
+                    max_allowed_level=max_level,
+                ),
+                persona.render_dual_block_context(
+                    self.home, day="2031-06-01", persona_id="companion-a",
+                    max_allowed_level=max_level,
+                ),
+            ]
+
+        # Ordinary synthetic classification result, with the full loader
+        # replaced by a spy so no cabin content can be opened on this path.
+        with patch.object(persona, "_load_cabin_unlocked") as load:
+            for reply in resolve_and_render("public"):
+                self.assertEqual(reply["status"], "permission_required")
+                self.assertFalse(reply["mounted"])
+                self.assertIsNone(reply["persona_id"])
+                self.assertEqual(reply["required_level"], "private")
+                self.assertIsNone(reply.get("persona_block"))
+            load.assert_not_called()
+
+        # A legacy/unavailable pure-metadata result must also stop both forms
+        # of mount before loading anything, without attempting a backfill.
+        with patch.object(persona, "_read_cabin_classification_unlocked", return_value=None), \
+                patch.object(persona, "_load_cabin_unlocked") as load, \
+                patch.object(persona, "_persist_cabin_unlocked") as persist:
+            for reply in resolve_and_render("private"):
+                self.assertEqual(reply["status"], "unmounted")
+                self.assertEqual(reply["reason"], "classification_metadata_unavailable")
+                self.assertFalse(reply["mounted"])
+                self.assertIsNone(reply["persona_id"])
+                self.assertIsNone(reply.get("persona_block"))
+            load.assert_not_called()
+            persist.assert_not_called()
+
+        with patch.object(persona, "_load_cabin_unlocked",
+                          wraps=persona._load_cabin_unlocked) as load:
+            for reply in resolve_and_render("private"):
+                self.assertTrue(reply["mounted"])
+                self.assertEqual(reply["persona_id"], "companion-a")
+            self.assertEqual(load.call_count, 3)
+
+    def test_cabin_classification_metadata_unavailable_and_bounded(self):
+        persona.create_cabin(self.home, "companion-a", lineage="gemini-4",
+                             level="private", at="2031-06-01")
+        root = self.home / "personas"
+        (root / "legacy").mkdir()
+        # An ordinary empty directory without classification data; the body
+        # loader is mocked so this fixture performs no legacy content read.
+        with patch.object(persona, "_load_cabin_unlocked") as load:
+            reply = persona.render_dual_block_context(
+                self.home, day="2031-06-01", persona_id="legacy",
+                max_allowed_level="private",
+            )
+            self.assertEqual(reply["status"], "unmounted")
+            self.assertEqual(reply["reason"], "classification_metadata_unavailable")
+            self.assertIsNone(reply["persona_id"])
+            load.assert_not_called()
+
+        # Mock only the small metadata reader with ordinary malformed input.
+        malformed = (
+            b"not-json",
+            b" " * (persona.MAX_CLASSIFICATION_BYTES + 1),
+            json.dumps({"format": persona.CLASSIFICATION_FORMAT,
+                        "persona_id": "companion-a", "level": "private",
+                        "note": "Synthetic extra field."}).encode(),
+        )
+        for raw in malformed:
+            with self.subTest(raw_length=len(raw)), \
+                    patch.object(Path, "open", return_value=BytesIO(raw)), \
+                    patch.object(persona, "_git_cabin") as git:
+                self.assertIsNone(persona._read_cabin_classification_unlocked(root, "companion-a"))
+                git.assert_not_called()
+
+    def test_classification_precheck_rechecks_loaded_identity_and_level(self):
+        persona.create_cabin(self.home, "companion-a", lineage="gemini-4",
+                             level="private", at="2031-06-01")
+        persona.configure_policy(self.home, mode="scoped",
+                                 bind_scopes={"notes": "companion-a"})
+        # Only ordinary synthetic return values: no inconsistent on-disk
+        # contents, no permission or physical-path probe.
+        for fixture in (
+            {"persona_id": "companion-a", "level": "public"},
+            {"persona_id": "another-fixture", "level": "private"},
+        ):
+            with self.subTest(fixture=fixture), patch.object(
+                persona, "_load_cabin_unlocked", return_value=(None, fixture, {"overall": "ok"}),
+            ) as load:
+                results = [
+                    persona.resolve_persona(self.home, scope="notes",
+                                            max_allowed_level="private"),
+                    persona.render_dual_block_context(
+                        self.home, day="2031-06-01", scope="notes",
+                        max_allowed_level="private",
+                    ),
+                    persona.render_dual_block_context(
+                        self.home, day="2031-06-01", persona_id="companion-a",
+                        max_allowed_level="private",
+                    ),
+                ]
+                self.assertEqual(load.call_count, 3)
+                for result in results:
+                    self.assertEqual(result["status"], "tampered")
+                    self.assertEqual(result["reason"], "classification_metadata_mismatch")
+                    self.assertFalse(result["mounted"])
+                    self.assertIsNone(result["persona_id"])
+                    self.assertIsNone(result.get("persona_block"))
+
+    def test_classification_metadata_is_committed_and_kept_by_normal_writes(self):
+        persona.create_cabin(
+            self.home, "companion-a", lineage="gemini-4", level="private",
+            owner_wishes="Synthetic greeting.", at="2031-06-01",
+        )
+        root = self.home / "personas"
+        cdir = root / "companion-a"
+        metadata = cdir / persona.CLASSIFICATION_FILE
+        expected = {"format": persona.CLASSIFICATION_FORMAT,
+                    "persona_id": "companion-a", "level": "private"}
+
+        def verify():
+            raw = metadata.read_bytes()
+            self.assertLessEqual(len(raw), persona.MAX_CLASSIFICATION_BYTES)
+            self.assertEqual(json.loads(raw), expected)
+            self.assertEqual(persona._git_cabin(
+                cdir, "show", "HEAD:" + persona.CLASSIFICATION_FILE,
+            ), raw)
+            self.assertEqual(persona._read_cabin_classification_unlocked(root, "companion-a"),
+                             expected)
+
+        verify()
+        # An isolated synthetic cabin committed in the prior format, without
+        # the new metadata entry. This is a regular test fixture file only.
+        persona._git_cabin(cdir, "rm", "--", persona.CLASSIFICATION_FILE)
+        persona._git_cabin(cdir, "commit", "--quiet", "-m", "Synthetic previous-format fixture")
+        with patch.object(persona, "_load_cabin_unlocked") as load:
+            limited = persona.render_dual_block_context(
+                self.home, day="2031-06-01", persona_id="companion-a",
+                max_allowed_level="private",
+            )
+            self.assertEqual(limited["status"], "unmounted")
+            self.assertEqual(limited["reason"], "classification_metadata_unavailable")
+            self.assertIsNone(limited["persona_id"])
+            load.assert_not_called()
+        self.assertFalse(metadata.exists())
+        self.assertTrue(persona.render_dual_block_context(
+            self.home, day="2031-06-01", persona_id="companion-a",
+        )["mounted"])
+        self.assertFalse(metadata.exists())
+        # The existing trusted ordinary owner write upgrades the sidecar.
+        persona.set_owner_wishes(self.home, "companion-a", "Synthetic new greeting.", at="2031-06-02")
+        verify()
+        self.assertEqual(persona.reconcile_cabin(self.home, "companion-a")["status"], "reconciled")
+        verify()
 
     def test_security_credential_interception_and_level_ceiling(self):
         with self.assertRaises(Invalid):
