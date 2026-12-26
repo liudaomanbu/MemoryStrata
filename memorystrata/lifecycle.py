@@ -8,7 +8,8 @@ from dataclasses import dataclass
 from enum import Enum
 from threading import RLock
 
-from .wire import require
+from .wire import Invalid, require
+from .security import DENIED, highest, protected, rank
 from .workspace import Workspace
 
 EVENT_BUDGET = 4096
@@ -134,4 +135,321 @@ class TrustedLifecycle:
                 return self.workspace.rotate_context(self.scope)
             except Exception:
                 self._fault = True
+                raise
+
+
+class _SessionEpoch:
+    """Ordered compaction pairing for a single logical conversation.
+
+    The caller owns the source and retirement of its actual Broker session.
+    Unlike the legacy scope rotation, a completed pair is never itself a
+    live session. Keep the bounded replay history across rebinds.
+    """
+
+    def __init__(self):
+        self.generation = 1
+        self.awaiting_rebind = False
+        self.failed = False
+        self._operations = set()
+        self._op_ids = set()
+        self._pending = {}
+        self._ended = {}
+
+    @property
+    def ready_to_rebind(self):
+        return self.awaiting_rebind and not self._pending and not self.failed
+
+    def rebound(self):
+        require(self.ready_to_rebind, "completed owned compaction required")
+        self.generation += 1
+        self.awaiting_rebind = False
+
+    def _fail(self):
+        self.failed = True
+        return False
+
+    def observe(self, event):
+        """Return true only on the first start retiring a live generation."""
+        if self.failed:
+            return False
+        if event.kind is Kind.TURN_END:
+            turn, terminal = event.turn_id, event.terminal
+            if not valid_id(turn) or terminal not in ("completed", "failed", "interrupted"):
+                return self._fail()
+            if turn in self._ended:
+                return self._fail() if self._ended[turn] != terminal else False
+            if len(self._ended) >= EVENT_BUDGET:
+                return self._fail()
+            if self.awaiting_rebind and (not self._pending or terminal != "completed" or
+                                         any(key[0] != turn or not done
+                                             for key, done in self._pending.items())):
+                return self._fail()
+            self._ended[turn] = terminal
+            self._pending.clear()
+            return False
+        if event.kind not in (Kind.COMPACTION_START, Kind.COMPACTION_END):
+            return False
+        turn, operation = event.turn_id, event.operation_id
+        if not (valid_id(turn) and valid_id(operation)):
+            return self._fail()
+        key = (turn, operation)
+        if event.kind is Kind.COMPACTION_END:
+            if key in self._pending:
+                self._pending[key] = True
+            elif key not in self._operations:
+                return self._fail()
+            return False
+        if key in self._operations:
+            return False
+        # A second operation in this same, not yet settled turn may be
+        # legitimate. It cannot retire a new authorization a second time.
+        if (turn in self._ended or operation in self._op_ids
+                or len(self._operations) >= EVENT_BUDGET
+                or (self.awaiting_rebind and
+                    (not self._pending or any(k[0] != turn for k in self._pending)
+                     or not all(self._pending.values())))):
+            return self._fail()
+        self._operations.add(key)
+        self._op_ids.add(operation)
+        self._pending[key] = False
+        first = not self.awaiting_rebind
+        self.awaiting_rebind = True
+        return first
+
+
+class _SessionCompactionRegistry:
+    """Private binding table for one trusted vault runtime.
+
+    Host-owned Clients only. A registry lives for the runtime's logical
+    contexts, including failed/retired contexts; never reconstruct it from
+    a reconnect, a model, or a transcript. It issues no permissions.
+    """
+
+    def __init__(self, workspace):
+        require(type(workspace) is Workspace and workspace.active(), "live workspace required")
+        self._root, self._identity = workspace.root, workspace.identity
+        self._lock = RLock()
+        self._contexts = {}
+        self._ids = set()
+        self._sources = set()
+        self._sessions = set()
+
+    def _check_client(self, client):
+        from .client import Client
+        from .access import Session
+        require(type(client) is Client and type(client.w) is Workspace
+                and client.w.root == self._root and client.w.identity == self._identity
+                and client.gate is client.w.broker and type(client.session) is Session,
+                "independently authorized local client required")
+
+    def _claim(self, client):
+        # Hold the registry and the Client's own Broker locks. The trusted
+        # receiver must supply an independently issued, as-yet-undispatched
+        # Client and retain exclusive ownership; empty handles alone are not
+        # evidence of that provenance.
+        g, s = client.gate, client.session
+        require(g._live(s, client.scope) and client.w.scope_active(client.scope)
+                and s.nonce not in self._sessions and len(self._sessions) < EVENT_BUDGET
+                and not (s.pins or s.snapshots or s.mounts or s.direct_reads or client._wire_mounts)
+                and not any(entry[0] == s.nonce for entry in g.approvals.values())
+                and not any((s.active_scope, s.active_level, s.active_task, s.active_note)),
+                "exclusive new authorized connection required")
+
+    def _bind_context(self, client, context_id, *, source, decode):
+        self._check_client(client)
+        require(type(source) is object and valid_id(context_id) and callable(decode),
+                "owned session binding required")
+        with self._lock, client.gate.lock:
+            key = (client.scope, context_id)
+            require(key not in self._contexts and context_id not in self._ids
+                    and source not in self._sources and len(self._contexts) < EVENT_BUDGET,
+                    "context and receiver must be exclusive")
+            self._claim(client)
+            guard = _SessionAuthorityGuard(self, client, context_id, source, decode)
+            self._contexts[key] = guard
+            self._ids.add(context_id)
+            self._sources.add(source)
+            self._sessions.add(client.session.nonce)
+            return guard
+
+
+class _SessionAuthorityGuard:
+    """Exclusive local receiver and business dispatcher for one context.
+
+    Only the trusted receiver holds the source object and the Clients. All
+    business dispatch and ordered lifecycle delivery use this guard. It is
+    not a wire control; the existing Client and Broker remain the authority.
+    """
+
+    def __init__(self, registry, client, context_id, source, decode):
+        self._registry, self._client, self._source = registry, client, source
+        self._decode = decode
+        self.scope, self.context_id = client.scope, context_id
+        self._origin = client.w
+        self._authority = client.w.owner_authority(self.scope)
+        self._lock = RLock()
+        self._epoch = _SessionEpoch()
+        self._sequence = 0
+        self._taint_floor = highest("public", client.session.taint)
+
+    def _live_scope(self):
+        return self._origin.scope_active(self.scope)
+
+    def _remember_taint(self):
+        # Called under the actual Broker lock. Accept no claimed level from
+        # a record, user, model or previous summary.
+        s = self._client.session
+        self._taint_floor = highest(self._taint_floor, s.taint)
+        s.taint = self._taint_floor
+        return self._taint_floor
+
+    def _retire(self):
+        # Core revocation is authoritative, including pins, snapshots, mounts,
+        # direct reads and approvals. Do not create substitute credentials.
+        g, s = self._client.gate, self._client.session
+        with g.lock:
+            try:
+                self._remember_taint()
+            finally:
+                g.revoke(s)
+
+    def _fail(self):
+        self._epoch.failed = True
+        self._retire()
+
+    @property
+    def session_epoch(self):
+        with self._lock:
+            return self._epoch.generation
+
+    @property
+    def effective_taint(self):
+        with self._lock, self._client.gate.lock:
+            return highest(self._taint_floor, self._client.session.taint)
+
+    @property
+    def failed(self):
+        with self._lock:
+            return self._epoch.failed
+
+    def safe_to_dispatch(self):
+        with self._lock, self._client.gate.lock:
+            if self._epoch.failed:
+                return False
+            if not self._live_scope():
+                self._fail()
+                return False
+            if self._epoch.awaiting_rebind:
+                return False
+            if not self._client.gate._live(self._client.session, self.scope):
+                self._fail()
+                return False
+            self._remember_taint()
+            return True
+
+    def record_taint(self, *, source):
+        """Checkpoint only the actual bound Session's monotonic watermark."""
+        require(source is self._source, "owned receiver required")
+        with self._lock, self._client.gate.lock:
+            require(self.safe_to_dispatch(), "live context required")
+            return self._remember_taint()
+
+    def call(self, request, *, source):
+        """Dispatch ordinary Client operations; never expose a Client reference."""
+        require(source is self._source, "owned receiver required")
+        with self._lock:
+            if not self.safe_to_dispatch():
+                return DENIED.copy()
+            # Client.call uses the existing workspace and Broker locks. Do
+            # not hold a Broker lock across it (opposite lock order). The
+            # private context lock serializes this receiver's own delivery.
+            try:
+                result = self._client.call(request)
+            finally:
+                with self._client.gate.lock:
+                    self._remember_taint()
+            return result if self.safe_to_dispatch() else DENIED.copy()
+
+    def stop(self, *, source):
+        """The receiver reports a verified source loss/continuity gap."""
+        require(source is self._source, "owned receiver required")
+        with self._lock:
+            if not self._epoch.failed:
+                self._fail()
+
+    def observe(self, record, *, source, sequence, settled=False):
+        """Consume one event on the receiver-owned, verified ordered stream.
+
+        The receiver supplies the contiguous local delivery number and
+        independently verified stable terminal status out of band. Neither
+        is a native vendor field or an attestation from a notification.
+        """
+        if source is not self._source:
+            return False
+        with self._lock, self._client.gate.lock:
+            if self._epoch.failed:
+                return False
+            if not self._live_scope() or (not self._epoch.awaiting_rebind
+                    and not self._client.gate._live(self._client.session, self.scope)):
+                self._fail()
+                return False
+            try:
+                require(type(sequence) is int and sequence == self._sequence + 1
+                        and sequence <= (1 << 63) - 1 and type(settled) is bool,
+                        "owned delivery continuity required")
+                self._sequence = sequence
+                event = self._decode(record, self.context_id)
+                if event is None:
+                    require(not settled, "stable terminal event required")
+                    return False
+                require(type(event) is LifecycleEvent and type(event.kind) is Kind
+                        and event.context_id == self.context_id, "exclusive context required")
+                require(not settled or event.kind is Kind.TURN_END,
+                        "stable terminal event required")
+                if event.kind is Kind.TURN_END and event.terminal == "completed":
+                    require(settled, "independently verified stable terminal required")
+                retired = self._epoch.observe(event)
+                if retired or self._epoch.failed:
+                    self._retire()
+                return retired
+            except Exception:
+                # Decoder exceptions may contain the native record. Never
+                # echo its text or continue on a discontinuous binding.
+                self._fail()
+                raise Invalid("unreadable owned lifecycle event; stop this binding") from None
+
+    def rebind_context(self, client, *, source):
+        """Rebind a new independently authorized Client before any dispatch."""
+        require(source is self._source, "owned receiver required")
+        r = self._registry
+        with self._lock:
+            if not self._live_scope():
+                self._fail()
+                require(False, "workspace authority changed")
+            require(self._epoch.ready_to_rebind, "completed owned compaction required")
+            # A failed rebind never transfers authority to the proposed
+            # Client. Its own trusted owner remains responsible for closing
+            # that connection; do not retire a different context's Session.
+            try:
+                r._check_client(client)
+                with r._lock, client.gate.lock:
+                    require(client.scope == self.scope
+                            and client.w.owner_authority(self.scope) == self._authority
+                            and self._live_scope(), "unchanged workspace authority required")
+                    r._claim(client)
+                    s = client.session
+                    effective = highest(self._taint_floor, s.taint)
+                    require(rank(effective) <= rank(s.profile.limit)
+                            and (not protected(effective) or client.gate.admitted),
+                            "new connection cannot carry inherited context")
+                    # Only a trusted receiver can give us a Client; never
+                    # copy old grants, refusals, approvals or other handles.
+                    s.taint = effective
+                    self._taint_floor = effective
+                    self._client = client
+                    r._sessions.add(s.nonce)
+                    self._epoch.rebound()
+                    return effective
+            except Exception:
+                self._fail()
                 raise

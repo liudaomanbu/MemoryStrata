@@ -77,3 +77,20 @@ python3 -I -c 'import json,sys; from pathlib import Path; app,home,root=map(Path
 - 解码器从真实、有文档且已核实的宿主字段映射上下文、轮次及操作 ID；不得从绑定值补造记录缺失的标识。只对已知无关的通知返回 `None`；遇到来源连续性缺口或相关通知无法解码，停止分派。来自其他上下文或来源的记录不能代替当前流。
 - 开始、完成与轮次结束共用既有 `TrustedLifecycle`。流的拥有者在每次分派前检查 `safe_to_dispatch()`；配对结束后仍要独立核实授权，用新连接的工作区 `rebind`，并按快照、任务和警示重新核对上下文。解码失败后不可用原绑定继续或重绑；停用该流，从独立核实的全新上下文接入。这不是自动授权。
 - 本仓库的 Codex App Server 兼容入口使用上述通道；另一个解码器仅为测试虚构的协议，用于验证不依赖某个厂商的事件布局。此项没有连接真实外部宿主、验证 GUI 或运行业务数据。
+
+## Phase 5 会话级压缩授权与事件配对（本机受信构造端）
+
+同一作用域可以同时有多个逻辑对话。现有 `TrustedLifecycle`、`OwnedLifecycleAdapter` 与 `TrustedCompaction` 仍采用原工作区代次轮换，不改变原入口。新增 `memorystrata.compaction.SessionCompactionRegistry` 是单个受信总库运行时的会话级协调器，**既不签发授权，也不添加任何 MCP 工具或公开 Hook 命令**。
+
+1. 受信宿主在真正确认实时、有序的独占原生流后，为单个总库运行时创建一个 registry，并为每个逻辑会话独立签发、在任何业务分派前交给它一个原有 `Client`（不共享 `Session`）。由已核接收器保管进程内 `source = object()`，调用 `bind_context(client, context_id, source=source, dialect=...)`；方言只能由受信构造端选择。受信端不可从用户 payload、历史转录、录制重放、模型工具参数生成来源或借新 registry 对原逻辑会话清空历史。初始及重绑的连接须未先分派；无读句柄等仅为本地防误接检查，不是签发来源或所有历史均未使用的证明。
+2. 接收器必须核实真实归属与连续性，再依序调用 guard 的 `observe(record, source=source, sequence=...)`。从 1 开始的连续整数是接收器本地投递计数，不是厂商新增字段或来源证明；稳定成功终止时才由受信接收器另行给出 `settled=True`。重复实际事件仍有新的投递序号，配对标识幂等；序号缺口、错域、相关事件无法解码或接收器发现原生流丢失（`stop(source=source)`）均停用原绑定。已知无关通知才可忽略。每次受控业务只走 guard 的 `call(request, source=source)`，先核 `safe_to_dispatch()` 再使用原 `Client.call`；绝不把内部 Client 裸露给其他分派器、把 guard 变成模型控制接口或当作系统级安全边界。单一逻辑会话自己的分派与事件接收按序处理，不声称取消已在运行的外部工作。
+3. 首个已匹配可信开始在原 Broker 锁内记下实际 `Session.taint`，调用现有 `Broker.revoke(session)`：仅退役这个独占 Session 的连接、读凭条、启动快照、未消费精确外发批准、受保护挂载及直接读缓存；共享可重建校验缓存可被清理，不触碰同域另一个 Session 的授权。既有工作区 `rotate_context(scope)`、全局暂停／撤权仍优先，旧绑定不因为载入最新工作区而复活；每次分派仍使用原核验。退役只作用于进程内已有 Broker，不写新的 scope 代次、账本或权限，不改变既有核验与外发门禁。
+4. 真正配对完成且确认本轮稳定成功后，仍不自动恢复业务。只有原受信接收器能以 `rebind_context(new_client, source=source)` 接回宿主独立签发的新独占 Client；同一 vault、scope、原 policy 和当前 scope epoch 均须未变。用 `security.highest(prior_taint_floor, new_client.session.taint)` 写入真实新会话的单调下界，独立模型／环境准入仍必须能承载该水位；不转移旧授权、拒绝记录、批准或凭条，不给新 Client 授权。随后按**已获准**快照、规则版本、任务和警示重验上下文。重复事件不再次开启代次，失败、未完成配对、未完成重绑而进入新轮或接收器断流均停止。容量有上限，不能通过丢掉旧记录继续复用原逻辑对话。
+
+### 三类受控方言：转换器不是宿主来源认证
+
+- Codex 旧入口不变；单会话专有流的转换器保留实际线程、轮次、操作标识，不从绑定值补造缺字段；发现实际通知中的线程错域不能用多路流的“忽略其他线程”逻辑继续。
+- dsh 按[官方压缩事件类型](https://github.com/deepseek-ai/deepseek-harness/blob/e018ed8b/packages/compaction/compaction/src/types.ts)与[会话事件契约](https://github.com/deepseek-ai/deepseek-harness/blob/e018ed8b/docs/subsystems/session.md)转换。受控 Cordis 接收器应从**实际已验证的活 Session 对象**携带真实会话标识及原生事件；编号 `turn` 与 `compactionId` 配对，失败的 `compaction/end` 不视为成功；旧 seed/重放即使字段相同也不可信。当前不接受缺编号的独立手工压缩 `turn: null` 作为可重绑事件。编号 `turn/end` 仅表示该轮事件，不能据此证明全会话空闲、原生存储刷新或其他自动工作已结算；须另有接收器独立核实稳定终态。
+- Pi 的[官方 JSON 事件](https://github.com/earendil-works/pi/blob/b4e3aa90/packages/coding-agent/docs/json.md)没有通用压缩操作配对 ID；受控扩展／自有 RPC 接收器必须先可靠关联其独占的实际会话、运行与压缩操作，再给出内部信封，并确认 `compaction_end` 携带真实匹配的完整成功结果，而非构造一个结果。按[官方 CompactionResult](https://github.com/earendil-works/pi/blob/b4e3aa90/packages/coding-agent/src/core/compaction/compaction.ts)核验必填 `summary / firstKeptEntryId / tokensBefore`、存在时的估算 token 数及实际结束标识，空对象不是完成证明。不保存摘要；形状检查也不替代来源核实。原始 RPC 字段不能自行取得可信身份；`agent_end` 仍可能有后续工作，须按[官方 RPC 生命周期](https://github.com/earendil-works/pi/blob/b4e3aa90/packages/coding-agent/docs/rpc.md)观察 `agent_settled` 并独立核实结果与重试已结算，方可交付稳定终态。失败、取消或缺结果的压缩不能恢复授权。
+
+上述方言按受信接收器合同验证，未连接外部真实宿主、执行真实 IPC 或自动配置插件。普通合成试验仅使用新建虚构私有总库和正常 Client 业务读取、配对、同域另一连接保留和重新授权继承；不等同于已完成旧凭条、精确批准、保护挂载、底层权限／竞态等全部专项验收。实际原生端的来源验证与独占接收器总装仍待实现／验收。原 `#145` 的标准 GUI、真实宿主原生压缩和业务接棒验收仍未覆盖，不能以本组件合成通过代替。
