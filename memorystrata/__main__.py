@@ -23,9 +23,10 @@ def parser():
     p = argparse.ArgumentParser(prog="memorystrata", description=__doc__)
     p.add_argument("--version", action="version", version=__version__)
     cmds = p.add_subparsers(dest="command", required=True)
-    from . import persona, project_cli
+    from . import engine_cli, persona, project_cli
     project_cli.register(cmds)
     persona.register_cli(cmds)
+    engine_cli.register_cli(cmds)
     cmds.add_parser("doctor", help="show runtime prerequisites and SQLite version")
     d = cmds.add_parser("demo", help="run the synthetic acceptance scenario")
     d.add_argument("--out", type=Path, help="keep databases in a new directory")
@@ -207,6 +208,9 @@ def main(argv=None):
         print("MemoryStrata requires Python 3.11 or later", file=sys.stderr)
         return 2
     args = parser().parse_args(argv)
+    from . import engine_cli
+    if args.command in engine_cli.COMMANDS:
+        return engine_cli.run_cli(args)
     try:
         try:
             result = _run(args)
