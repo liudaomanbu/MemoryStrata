@@ -234,7 +234,7 @@ class CoreTests(unittest.TestCase):
                 patch.object(self.w.broker, "revoke", wraps=revoke) as observed:
             self.assertEqual(e.close(), {"status": "cleanup_unconfirmed"})
             self.assertEqual([c.args[0] for c in observed.call_args_list],
-                             [first.session, second.session, second.session])
+                             [first.session, first.session, second.session, second.session])
         self.assertNotIn(first.session.nonce, self.w.broker.sessions)
         self.assertNotIn(second.session.nonce, self.w.broker.sessions)
         self.assertEqual(e.result(a, published), {"status": "denied"})
