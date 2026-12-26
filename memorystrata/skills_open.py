@@ -29,10 +29,18 @@ def _skill(value):
     return type(value) is str and len(value) <= 64 and bool(SKILL.fullmatch(value)) and _part(value)
 
 
+def _skill_parts(mapping):
+    layout = mapping.get("layout", "dot_agents")
+    require(type(layout) is str and layout in ("dot_agents", "canonical"),
+            "invalid open guidance layout")
+    return SKILLS if layout == "dot_agents" else ("skills",)
+
+
 def validate(mappings, scopes):
     require(type(mappings) is dict and mappings.keys() <= scopes.keys(), "invalid open guidance scopes")
     for mapping in mappings.values():
-        exact(mapping, "root", "skills")
+        exact(mapping, "root", "skills layout")
+        _skill_parts(mapping)
         raw = mapping["root"]
         require(type(raw) is str and 0 < len(raw) <= 1024 and
                 all(ord(c) >= 32 and c != "\x7f" for c in raw), "invalid open guidance root")
@@ -199,6 +207,7 @@ class OpenGuidance:
     def __init__(self, mapping):
         self.root = Path(mapping["root"])
         self.modes = mapping.get("skills", {})
+        self._skills = _skill_parts(mapping)
 
     def rules(self):
         try:
@@ -210,13 +219,13 @@ class OpenGuidance:
         if not _skill(key) or not visible(self.modes.get(key, {}), verified_model):
             return None
         try:
-            return _parse(_text(self.root.joinpath(*SKILLS, key, "SKILL.md")), key, body=body)
+            return _parse(_text(self.root.joinpath(*self._skills, key, "SKILL.md")), key, body=body)
         except (OSError, Invalid, ValueError):
             return None
 
     def summaries(self, reserved, verified_model):
         try:
-            with _directory(self.root.joinpath(*SKILLS)) as folder, os.scandir(folder) as entries:
+            with _directory(self.root.joinpath(*self._skills)) as folder, os.scandir(folder) as entries:
                 keys = [entry.name for entry in islice(entries, MAX_ENTRIES + 1)]
         except (OSError, Invalid, ValueError, NotImplementedError):
             return []
@@ -248,6 +257,6 @@ class OpenGuidance:
         if f"]({resource})" not in body and f"`{resource}`" not in body:
             return None
         try:
-            return _text(self.root.joinpath(*SKILLS, key, folder, file))
+            return _text(self.root.joinpath(*self._skills, key, folder, file))
         except (OSError, Invalid, ValueError):
             return None
