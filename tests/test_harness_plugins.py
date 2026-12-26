@@ -7,6 +7,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 import shutil
 import subprocess
 import sys
+from time import monotonic
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -27,6 +28,49 @@ def frame(**payload):
 
 def digest(value):
     return sha256(value).hexdigest()
+
+
+# Allow bounded startup/import/exit headroom on a loaded hosted Windows
+# runner. The previous successful full 30-test file took up to 16.7s on
+# Windows; two 15s timeouts do not establish either child's required time.
+# This is a fixture-only wait, not a product/protocol timeout or a retry.
+NODE_FIXTURE_TIMEOUT_SECONDS = 60
+
+
+def _captured_size(value):
+    # TimeoutExpired can expose bytes even with text=True. Report only a
+    # size (or an unavailable observation), never the captured contents.
+    if isinstance(value, bytes):
+        return f"{len(value)} bytes"
+    if isinstance(value, str):
+        return f"{len(value)} characters"
+    return "unavailable"
+
+
+def _run_node_fixture(node, code, case):
+    """Run one existing synthetic Node fixture with a finite wait."""
+    started = monotonic()
+    try:
+        return subprocess.run([node, "--input-type=module", "-e", code],
+                              capture_output=True, check=True, text=True,
+                              timeout=NODE_FIXTURE_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired as exc:
+        raise TimeoutError(
+            f"Node fixture {case} timed out (budget={NODE_FIXTURE_TIMEOUT_SECONDS}s, "
+            f"elapsed={monotonic() - started:.1f}s, stdout={_captured_size(exc.stdout)}, "
+            f"stderr={_captured_size(exc.stderr)}); assertion results unavailable"
+        ) from None
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError(
+            f"Node fixture {case} exited nonzero (exit={exc.returncode}, "
+            f"elapsed={monotonic() - started:.1f}s, stdout={_captured_size(exc.stdout)}, "
+            f"stderr={_captured_size(exc.stderr)}); assertion results unavailable"
+        ) from None
+    except OSError as exc:
+        raise RuntimeError(
+            f"Node fixture {case} launch failed ({type(exc).__name__}, "
+            f"elapsed={monotonic() - started:.1f}s); assertion results unavailable"
+        ) from None
 
 
 class VerifiedFixture:
@@ -633,8 +677,7 @@ class PreviewTests(unittest.TestCase):
                 + "if(localEndpoint('http://example.invalid')||uiConfirmed('yes',true)||uiConfirmed(true,false))throw Error('boundary');"
                 + "let refused=false;try{await openLocal('http://example.invalid',()=>true,()=>true)}catch{refused=true}"
                 + "if(!refused)throw Error('network accepted');console.log('inert');")
-        out = subprocess.run([node, "--input-type=module", "-e", code], capture_output=True, check=True,
-                             text=True, timeout=15)
+        out = _run_node_fixture(node, code, "profile_import")
         self.assertEqual(out.stdout.strip(), "inert")
 
     def test_plan_tampering_and_vault_are_not_general_file_api(self):
@@ -676,8 +719,7 @@ class PreviewTests(unittest.TestCase):
             "if(!correct||replay||wrong||!rejected||headlessConfirm(true,true)||!uiConfirmed(true,true)||localEndpoint('https://example.invalid'))throw Error('pairing boundary');"
             "console.log(JSON.stringify({hello:p.hello,server,fixedClient,fixedServer}));"
         )
-        out = subprocess.run([node, "--input-type=module", "-e", code], capture_output=True, check=True,
-                             text=True, timeout=15)
+        out = _run_node_fixture(node, code, "hmac_pairing")
         data = json.loads(out.stdout)
         hello = data["hello"]
         self.assertEqual(set(hello), {"type", "protocol_version", "workspace_id", "program_digest", "client_nonce", "proof"})
