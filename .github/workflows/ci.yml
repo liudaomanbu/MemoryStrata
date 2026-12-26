@@ -221,3 +221,44 @@ jobs:
       - run: python -m memorystrata demo --git
       - run: python tools/build_zipapp.py dist/memorystrata.pyz
       - run: python dist/memorystrata.pyz demo
+
+  required:
+    name: required / local-ledger
+    needs: [preflight, smoke]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.11'
+      - name: Verify applicable Local ledger checks
+        env:
+          SCOPE_RESULT: ${{ needs.preflight.result }}
+          RUN_REQUIRED: ${{ needs.preflight.outputs.run_matrix }}
+          TEST_RESULT: ${{ needs.smoke.result }}
+        run: |
+          python - <<'GATE'
+          import os
+
+          def gate_result(prerequisite, required, result):
+              if prerequisite != "success":
+                  return 1, "required gate failed: preflight/scope did not succeed"
+              if required == "true" and result == "success":
+                  return 0, "applicable checks passed"
+              if required == "false" and result == "skipped":
+                  return 0, "not-applicable: scope proved no work required"
+              return 1, "required gate failed: missing, failed, or inconsistent result"
+
+          def main():
+              code, message = gate_result(
+                  os.environ.get("SCOPE_RESULT", ""),
+                  os.environ.get("RUN_REQUIRED", ""),
+                  os.environ.get("TEST_RESULT", ""),
+              )
+              print(message)
+              return code
+
+          if __name__ == "__main__":
+              raise SystemExit(main())
+          GATE
