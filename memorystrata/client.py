@@ -108,8 +108,10 @@ class Client:
         return True
 
     def close(self):
-        self.w.release_thread(self.session)
-        self.gate.revoke(self.session)
+        try:
+            self.w.release_thread(self.session)
+        finally:
+            self.gate.revoke(self.session)
 
     def call(self, obj):
         try:
