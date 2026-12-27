@@ -22,22 +22,42 @@ class WorkflowContract(unittest.TestCase):
         cls.config = json.loads((ROOT/FLOW).read_text(encoding="utf-8"))
         cls.job = cls.config["jobs"]["handoff"]
 
-    def test_triggers_follow_the_same_build_and_handoff_inputs(self):
+    def test_triggers_report_required_check_even_when_handoff_not_applicable(self):
         events = self.config["on"]
-        self.assertEqual(set(events), {"pull_request", "push", "workflow_dispatch"})
-        self.assertEqual(events["push"]["branches"], ["main"])
-        inputs = {FLOW, "memorystrata/**", "tools/build_zipapp.py", "tools/accept_project.py",
-                  "tools/accept_cross_harness.py", "tests/test_multi_harness.py",
-                  "tests/test_multi_harness_ci.py", "docs/harness-ci.md", "docs/harness-adapters.md", "LICENSE"}
-        for trigger in ("pull_request", "push"):
-            self.assertEqual(set(events[trigger]["paths"]), inputs)
+        self.assertEqual(events, {"pull_request": {}, "push": {"branches": ["main"]},
+                                  "workflow_dispatch": {}})
+        self.assertEqual(set(self.config["jobs"]), {"scope", "handoff", "required"})
+        scope = self.config["jobs"]["scope"]
+        self.assertEqual(scope["outputs"], {"run_required": "${{ steps.scope.outputs.run_required }}"})
+        self.assertEqual(scope["runs-on"], "ubuntu-latest")
+        self.assertEqual(scope["timeout-minutes"], 5)
+        self.assertEqual(scope["steps"][0]["with"], {"persist-credentials": False, "fetch-depth": 0})
+        self.assertEqual(scope["steps"][-1]["env"], {
+            "EVENT_NAME": "${{ github.event_name }}",
+            "PR_BASE": "${{ github.event.pull_request.base.sha }}",
+            "PR_HEAD": "${{ github.event.pull_request.head.sha }}",
+            "PUSH_BEFORE": "${{ github.event.before }}",
+        })
+        self.assertEqual(self.job["needs"], ["scope"])
+        self.assertEqual(self.job["if"], "needs.scope.outputs.run_required == 'true'")
+        gate = self.config["jobs"]["required"]
+        self.assertEqual(gate["name"], "required / multi-harness")
+        self.assertEqual(gate["if"], "always()")
+        self.assertEqual(gate["needs"], ["scope", "handoff"])
+        self.assertEqual(gate["runs-on"], "ubuntu-latest")
+        self.assertEqual(gate["timeout-minutes"], 5)
+        self.assertEqual(gate["steps"][-1]["env"], {
+            "SCOPE_RESULT": "${{ needs.scope.result }}",
+            "RUN_REQUIRED": "${{ needs.scope.outputs.run_required }}",
+            "TEST_RESULT": "${{ needs.handoff.result }}",
+        })
 
     def test_three_platform_jobs_fail_independently_and_run_the_same_built_package(self):
         self.assertEqual(self.job["runs-on"], "${{ matrix.os }}")
         self.assertEqual(set(self.job["strategy"]["matrix"]["os"]),
                          {"ubuntu-latest", "macos-15-intel", "windows-latest"})
         self.assertIs(self.job["strategy"]["fail-fast"], False)
-        self.assertIn(self.job["timeout-minutes"], range(5, 21))
+        self.assertEqual(self.job["timeout-minutes"], 15)
         self.assertNotIn("continue-on-error", self.job)
         commands = [step["run"] for step in self.job["steps"] if "run" in step]
         self.assertEqual(commands, ["python -I tools/build_zipapp.py dist/memorystrata.pyz",
@@ -48,12 +68,21 @@ class WorkflowContract(unittest.TestCase):
 
     def test_permissions_and_pinned_actions(self):
         self.assertEqual(self.config["permissions"], {"contents": "read"})
-        self.assertNotIn("permissions", self.job)
-        actions = [s for s in self.job["steps"] if "uses" in s]
-        self.assertEqual([s["uses"].partition("@")[0] for s in actions], ["actions/checkout", "actions/setup-python"])
-        for s in actions:
-            self.assertRegex(s["uses"], r"@[0-9a-f]{40}$")
-        self.assertIs(actions[0]["with"]["persist-credentials"], False)
+        for job_id, job in self.config["jobs"].items():
+            with self.subTest(job=job_id):
+                self.assertNotIn("permissions", job)
+                self.assertNotIn("continue-on-error", job)
+                actions = [s for s in job["steps"] if "uses" in s]
+                self.assertEqual([s["uses"].partition("@")[0] for s in actions],
+                                 ["actions/setup-python"] if job_id == "required" else
+                                 ["actions/checkout", "actions/setup-python"])
+                for step in job["steps"]:
+                    self.assertNotIn("continue-on-error", step)
+                    self.assertNotIn("if", step)
+                for step in actions:
+                    self.assertRegex(step["uses"], r"@[0-9a-f]{40}$")
+                    if step["uses"].startswith("actions/checkout@"):
+                        self.assertIs(step["with"]["persist-credentials"], False)
 
 
 class ProgramSelection(unittest.TestCase):
