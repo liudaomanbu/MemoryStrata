@@ -1,0 +1,1806 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MemoryStrata 密级、权限与上下文解耦全景图解指南</title>
+  <style>
+    :root {
+      --bg: #f6f8fb;
+      --surface: #ffffff;
+      --surface-alt: #f0f4f9;
+      --surface-elevated: #ffffff;
+      --text: #162033;
+      --text-muted: #526077;
+      --border: #d8e1ee;
+      --border-strong: #b8c7dc;
+      --primary: #2563eb;
+      --primary-soft: #dbeafe;
+      --primary-text: #1d4ed8;
+      --pub-bg: #dcfce7;
+      --pub-border: #86efac;
+      --pub-text: #166534;
+      --priv-bg: #dbeafe;
+      --priv-border: #93c5fd;
+      --priv-text: #1e40af;
+      --sens-bg: #fef3c7;
+      --sens-border: #fcd34d;
+      --sens-text: #92400e;
+      --rest-bg: #fee2e2;
+      --rest-border: #fca5a5;
+      --rest-text: #991b1b;
+      --cred-bg: #1e293b;
+      --cred-border: #475569;
+      --cred-text: #f8fafc;
+      --ok-bg: #ecfdf5;
+      --ok-border: #6ee7b7;
+      --ok-text: #065f46;
+      --shield-bg: #fffbeb;
+      --shield-border: #fde68a;
+      --shield-text: #92400e;
+      --block-bg: #fef2f2;
+      --block-border: #fecaca;
+      --block-text: #991b1b;
+      --shadow: 0 4px 18px rgba(15, 23, 42, 0.06);
+      --radius: 14px;
+      --base-size: 15px;
+    }
+
+    html[data-theme="dark"] {
+      --bg: #0b1120;
+      --surface: #131c2e;
+      --surface-alt: #1a263d;
+      --surface-elevated: #182338;
+      --text: #e5ecf6;
+      --text-muted: #9aa8bf;
+      --border: #263552;
+      --border-strong: #384e75;
+      --primary: #3b82f6;
+      --primary-soft: #1e3a8a;
+      --primary-text: #93c5fd;
+      --pub-bg: rgba(22, 101, 52, 0.35);
+      --pub-border: #15803d;
+      --pub-text: #86efac;
+      --priv-bg: rgba(30, 64, 175, 0.35);
+      --priv-border: #1d4ed8;
+      --priv-text: #93c5fd;
+      --sens-bg: rgba(146, 64, 14, 0.35);
+      --sens-border: #b45309;
+      --sens-text: #fcd34d;
+      --rest-bg: rgba(153, 27, 27, 0.38);
+      --rest-border: #b91c1c;
+      --rest-text: #fca5a5;
+      --cred-bg: #020617;
+      --cred-border: #475569;
+      --cred-text: #f1f5f9;
+      --ok-bg: rgba(6, 95, 70, 0.3);
+      --ok-border: #059669;
+      --ok-text: #6ee7b7;
+      --shield-bg: rgba(146, 64, 14, 0.28);
+      --shield-border: #d97706;
+      --shield-text: #fde68a;
+      --block-bg: rgba(153, 27, 27, 0.28);
+      --block-border: #dc2626;
+      --block-text: #fca5a5;
+      --shadow: 0 6px 24px rgba(0, 0, 0, 0.35);
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; font-size: var(--base-size); }
+    body.font-lg { --base-size: 16.5px; }
+
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.68;
+    }
+
+    code, .mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.88em;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      padding: 0.1rem 0.38rem;
+      border-radius: 6px;
+    }
+
+    /* Sticky Top Navigation */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      box-shadow: 0 2px 10px rgba(15, 23, 42, 0.04);
+      padding: 0.65rem 1.25rem;
+    }
+    .topbar-inner {
+      max-width: 1280px;
+      margin: 0 auto;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.6rem;
+      font-weight: 700;
+      font-size: 1.05rem;
+    }
+    .brand-badge {
+      background: var(--primary);
+      color: #fff;
+      font-size: 0.75rem;
+      padding: 0.18rem 0.55rem;
+      border-radius: 999px;
+      font-weight: 600;
+    }
+    .nav-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.35rem;
+      align-items: center;
+    }
+    .nav-links a {
+      text-decoration: none;
+      color: var(--text-muted);
+      font-size: 0.86rem;
+      padding: 0.28rem 0.62rem;
+      border-radius: 8px;
+      transition: all 0.15s;
+    }
+    .nav-links a:hover {
+      background: var(--surface-alt);
+      color: var(--primary-text);
+    }
+    .ctrl-group {
+      display: flex;
+      gap: 0.45rem;
+      align-items: center;
+    }
+    .btn-ctrl {
+      cursor: pointer;
+      background: var(--surface-alt);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.3rem 0.68rem;
+      font-size: 0.82rem;
+      font-weight: 600;
+      transition: all 0.15s;
+    }
+    .btn-ctrl:hover {
+      border-color: var(--primary);
+      color: var(--primary-text);
+    }
+
+    .container {
+      max-width: 1280px;
+      margin: 0 auto;
+      padding: 1.6rem 1.25rem 4rem;
+    }
+
+    /* Hero Banner */
+    .hero {
+      background: linear-gradient(135deg, var(--surface) 0%, var(--surface-alt) 100%);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1.6rem 1.8rem;
+      box-shadow: var(--shadow);
+      margin-bottom: 1.8rem;
+    }
+    .hero h1 {
+      margin: 0 0 0.6rem;
+      font-size: 1.65rem;
+      line-height: 1.35;
+    }
+    .hero-lead {
+      margin: 0 0 1rem;
+      color: var(--text-muted);
+      font-size: 1rem;
+    }
+    .one-liner-box {
+      background: var(--surface);
+      border-left: 4px solid var(--primary);
+      border-top: 1px solid var(--border);
+      border-right: 1px solid var(--border);
+      border-bottom: 1px solid var(--border);
+      padding: 0.95rem 1.15rem;
+      border-radius: 10px;
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+      gap: 0.9rem;
+    }
+    .one-liner-item strong {
+      display: block;
+      color: var(--primary-text);
+      margin-bottom: 0.2rem;
+      font-size: 0.95rem;
+    }
+    .one-liner-item span {
+      font-size: 0.88rem;
+      color: var(--text-muted);
+    }
+    .status-strip {
+      margin-top: 0.95rem;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.6rem;
+      font-size: 0.82rem;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.3rem;
+      padding: 0.2rem 0.62rem;
+      border-radius: 999px;
+      font-weight: 600;
+      font-size: 0.78rem;
+      border: 1px solid transparent;
+    }
+    .pill-pub { background: var(--pub-bg); border-color: var(--pub-border); color: var(--pub-text); }
+    .pill-priv { background: var(--priv-bg); border-color: var(--priv-border); color: var(--priv-text); }
+    .pill-sens { background: var(--sens-bg); border-color: var(--sens-border); color: var(--sens-text); }
+    .pill-rest { background: var(--rest-bg); border-color: var(--rest-border); color: var(--rest-text); }
+    .pill-cred { background: var(--cred-bg); border-color: var(--cred-border); color: var(--cred-text); }
+
+    /* Section Headers */
+    .section {
+      margin-bottom: 2.2rem;
+      scroll-margin-top: 4.5rem;
+    }
+    .section-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      margin-bottom: 0.95rem;
+    }
+    .section-head h2 {
+      margin: 0;
+      font-size: 1.32rem;
+      display: flex;
+      align-items: center;
+      gap: 0.55rem;
+    }
+    .sec-num {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 1.75rem;
+      height: 1.75rem;
+      border-radius: 8px;
+      background: var(--primary);
+      color: #fff;
+      font-size: 0.92rem;
+      font-weight: 700;
+      flex-shrink: 0;
+    }
+    .section-sub {
+      color: var(--text-muted);
+      font-size: 0.9rem;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1.35rem;
+      box-shadow: var(--shadow);
+    }
+
+    /* Section 1: 3-Stage Evolution */
+    .evo-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+      gap: 1.1rem;
+    }
+    .evo-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1.2rem;
+      box-shadow: var(--shadow);
+      display: flex;
+      flex-direction: column;
+      gap: 0.75rem;
+      position: relative;
+    }
+    .evo-card.evo-current {
+      border: 2px solid var(--primary);
+    }
+    .evo-tag {
+      font-size: 0.76rem;
+      font-weight: 700;
+      padding: 0.18rem 0.55rem;
+      border-radius: 6px;
+      align-self: flex-start;
+    }
+    .evo-card h3 {
+      margin: 0;
+      font-size: 1.06rem;
+    }
+    .evo-diagram {
+      background: var(--surface-alt);
+      border: 1px dashed var(--border-strong);
+      border-radius: 10px;
+      padding: 0.85rem;
+      font-size: 0.84rem;
+    }
+    .evo-list {
+      margin: 0;
+      padding-left: 1.15rem;
+      font-size: 0.9rem;
+      color: var(--text-muted);
+    }
+    .evo-list li { margin-bottom: 0.35rem; }
+
+    /* Mini Box diagrams inside Evolution cards */
+    .mini-flow {
+      display: flex;
+      flex-direction: column;
+      gap: 0.45rem;
+    }
+    .mini-track {
+      padding: 0.45rem 0.65rem;
+      border-radius: 8px;
+      font-weight: 600;
+      font-size: 0.82rem;
+      text-align: center;
+    }
+    .mini-boxes {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 0.35rem;
+    }
+    .mini-box {
+      padding: 0.38rem 0.3rem;
+      border-radius: 6px;
+      font-size: 0.76rem;
+      text-align: center;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+    }
+
+    /* Section 2: Interactive SVG Architecture Map */
+    .arch-wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 1rem;
+    }
+    .svg-stage {
+      width: 100%;
+      overflow-x: auto;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 0.75rem;
+    }
+    .arch-node {
+      cursor: pointer;
+      transition: opacity 0.15s, filter 0.15s;
+    }
+    .arch-node:hover {
+      filter: brightness(0.97);
+    }
+    .arch-node.selected rect.node-frame {
+      stroke: #2563eb !important;
+      stroke-width: 3.2px !important;
+    }
+    .inspector-box {
+      background: var(--surface-alt);
+      border: 1px solid var(--border-strong);
+      border-left: 5px solid var(--primary);
+      border-radius: 10px;
+      padding: 1.05rem 1.25rem;
+    }
+    .inspector-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+      margin-bottom: 0.45rem;
+    }
+    .inspector-title {
+      font-weight: 700;
+      font-size: 1.05rem;
+      color: var(--primary-text);
+    }
+    .inspector-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      gap: 0.85rem;
+      margin-top: 0.6rem;
+      font-size: 0.9rem;
+    }
+    .inspector-cell {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.7rem 0.85rem;
+    }
+    .inspector-cell h4 {
+      margin: 0 0 0.25rem;
+      font-size: 0.84rem;
+      color: var(--text-muted);
+    }
+    .inspector-cell p {
+      margin: 0;
+      font-size: 0.9rem;
+    }
+
+    /* Section 3: 4 Levels + Non-Memory Credential + Private Split Bar */
+    .levels-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(215px, 1fr));
+      gap: 0.85rem;
+      margin-bottom: 1.25rem;
+    }
+    .lvl-card {
+      border-radius: 12px;
+      padding: 0.95rem 1rem;
+      border: 1px solid var(--border);
+      background: var(--surface);
+    }
+    .lvl-card h3 {
+      margin: 0.35rem 0 0.35rem;
+      font-size: 0.98rem;
+    }
+    .lvl-card p {
+      margin: 0;
+      font-size: 0.85rem;
+      color: var(--text-muted);
+    }
+    .lvl-card.cred-card {
+      background: var(--cred-bg);
+      border-color: var(--cred-border);
+      color: var(--cred-text);
+    }
+    .lvl-card.cred-card p {
+      color: #cbd5e1;
+    }
+
+    .split-explainer {
+      background: var(--surface-alt);
+      border: 1px solid var(--border-strong);
+      border-radius: 12px;
+      padding: 1.15rem 1.25rem;
+    }
+    .split-explainer h3 {
+      margin: 0 0 0.45rem;
+      font-size: 1.04rem;
+    }
+    .split-bar-visual {
+      display: grid;
+      grid-template-columns: 1.1fr 1.6fr 1.6fr 1.4fr;
+      gap: 0.45rem;
+      margin: 0.9rem 0;
+    }
+    @media (max-width: 860px) {
+      .split-bar-visual { grid-template-columns: 1fr; }
+    }
+    .sb-seg {
+      border-radius: 10px;
+      padding: 0.75rem 0.85rem;
+      font-size: 0.84rem;
+      border: 2px solid transparent;
+    }
+    .sb-keep {
+      background: var(--ok-bg);
+      border-color: var(--ok-border);
+      color: var(--ok-text);
+    }
+    .sb-shield {
+      background: var(--shield-bg);
+      border-color: var(--shield-border);
+      color: var(--shield-text);
+    }
+    .sb-block {
+      background: var(--block-bg);
+      border-color: var(--block-border);
+      color: var(--block-text);
+    }
+    .sb-seg strong { display: block; margin-bottom: 0.2rem; font-size: 0.9rem; }
+
+    /* Section 4: Interactive Sandbox Simulator */
+    .sim-controls {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+      gap: 1rem;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1.05rem;
+      margin-bottom: 1.15rem;
+    }
+    .sim-group-label {
+      font-size: 0.82rem;
+      font-weight: 700;
+      color: var(--text-muted);
+      margin-bottom: 0.5rem;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+    .sim-btn-col {
+      display: flex;
+      flex-direction: column;
+      gap: 0.45rem;
+    }
+    .sim-btn {
+      cursor: pointer;
+      text-align: left;
+      background: var(--surface);
+      color: var(--text);
+      border: 1.5px solid var(--border);
+      border-radius: 10px;
+      padding: 0.58rem 0.8rem;
+      font-size: 0.87rem;
+      font-weight: 600;
+      transition: all 0.14s;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+    }
+    .sim-btn:hover { border-color: var(--primary); }
+    .sim-btn.active {
+      border-color: var(--primary);
+      background: var(--primary-soft);
+      color: var(--primary-text);
+    }
+    .sim-check {
+      display: flex;
+      align-items: flex-start;
+      gap: 0.55rem;
+      background: var(--surface);
+      border: 1.5px solid var(--border);
+      border-radius: 10px;
+      padding: 0.65rem 0.8rem;
+      cursor: pointer;
+      font-size: 0.87rem;
+      margin-bottom: 0.45rem;
+    }
+    .sim-check input {
+      margin-top: 0.22rem;
+      transform: scale(1.15);
+      cursor: pointer;
+    }
+
+    .sim-Banner {
+      border-radius: 10px;
+      padding: 0.8rem 1rem;
+      margin-bottom: 1rem;
+      font-weight: 600;
+      font-size: 0.92rem;
+      border: 1.5px solid transparent;
+    }
+    .sim-results-grid {
+      display: grid;
+      grid-template-columns: 1fr 1.35fr 1.1fr;
+      gap: 1rem;
+    }
+    @media (max-width: 1024px) {
+      .sim-results-grid { grid-template-columns: 1fr; }
+    }
+    .sim-panel {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.65rem;
+    }
+    .sim-panel h3 {
+      margin: 0;
+      font-size: 0.98rem;
+      display: flex;
+      align-items: center;
+      gap: 0.45rem;
+    }
+    .mem-item {
+      background: var(--surface);
+      border: 1.5px solid var(--border);
+      border-radius: 10px;
+      padding: 0.65rem 0.8rem;
+      font-size: 0.84rem;
+      transition: all 0.15s;
+    }
+    .mem-item.state-in { border-left: 5px solid #10b981; }
+    .mem-item.state-shield { border-left: 5px solid #f59e0b; opacity: 0.88; }
+    .mem-item.state-blocked { border-left: 5px solid #ef4444; opacity: 0.72; }
+    .mem-item.state-never { border-left: 5px solid #64748b; opacity: 0.8; }
+    .mem-top {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.35rem;
+      margin-bottom: 0.28rem;
+    }
+    .mem-title { font-weight: 700; }
+    .mem-verdict {
+      font-size: 0.76rem;
+      font-weight: 700;
+      padding: 0.12rem 0.48rem;
+      border-radius: 999px;
+    }
+    .v-in { background: var(--ok-bg); color: var(--ok-text); border: 1px solid var(--ok-border); }
+    .v-shield { background: var(--shield-bg); color: var(--shield-text); border: 1px solid var(--shield-border); }
+    .v-block { background: var(--block-bg); color: var(--block-text); border: 1px solid var(--block-border); }
+    .v-never { background: var(--surface-alt); color: var(--text-muted); border: 1px solid var(--border-strong); }
+    .mem-reason { color: var(--text-muted); font-size: 0.81rem; }
+
+    .meter-box {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0.75rem 0.85rem;
+      font-size: 0.85rem;
+    }
+    .meter-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 0.28rem 0;
+      border-bottom: 1px dashed var(--border);
+    }
+    .meter-row:last-child { border-bottom: none; }
+
+    /* Section 5: Dual-Track Storyboard (dots style) */
+    .storyboard {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(265px, 1fr));
+      gap: 0.95rem;
+    }
+    .scene-card {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+    .scene-product {
+      background: var(--ok-bg);
+      color: var(--ok-text);
+      padding: 0.7rem 0.95rem;
+      border-bottom: 1px solid var(--ok-border);
+      font-size: 0.84rem;
+    }
+    .scene-product strong { display: block; font-size: 0.9rem; }
+    .scene-engine {
+      padding: 0.9rem 0.95rem;
+      font-size: 0.86rem;
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      gap: 0.5rem;
+    }
+    .ctx-box-badge {
+      display: inline-block;
+      font-weight: 700;
+      font-size: 0.78rem;
+      padding: 0.18rem 0.55rem;
+      border-radius: 6px;
+      background: var(--primary-soft);
+      color: var(--primary-text);
+      align-self: flex-start;
+    }
+
+    /* Section 6: Contrast Pairs & Open Edge Decisions */
+    .pairs-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(460px, 1fr));
+      gap: 1rem;
+    }
+    @media (max-width: 600px) {
+      .pairs-grid { grid-template-columns: 1fr; }
+    }
+    .pair-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1.05rem;
+      box-shadow: var(--shadow);
+    }
+    .pair-card h3 {
+      margin: 0 0 0.65rem;
+      font-size: 1rem;
+    }
+    .vs-cols {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 0.75rem;
+    }
+    @media (max-width: 540px) {
+      .vs-cols { grid-template-columns: 1fr; }
+    }
+    .vs-box {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 0.7rem 0.8rem;
+      font-size: 0.85rem;
+    }
+    .vs-box strong {
+      display: block;
+      margin-bottom: 0.25rem;
+      color: var(--primary-text);
+    }
+
+    /* Implementation Status Table */
+    table.clean-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.88rem;
+    }
+    table.clean-table th,
+    table.clean-table td {
+      border-bottom: 1px solid var(--border);
+      padding: 0.7rem 0.8rem;
+      text-align: left;
+      vertical-align: top;
+    }
+    table.clean-table th {
+      background: var(--surface-alt);
+      font-weight: 700;
+      color: var(--text-muted);
+    }
+
+    .footer-note {
+      margin-top: 2.5rem;
+      text-align: center;
+      color: var(--text-muted);
+      font-size: 0.82rem;
+    }
+  </style>
+</head>
+<body>
+  <!-- Sticky Top Bar -->
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span>MemoryStrata 密级与权限全景图解</span>
+        <span class="brand-badge">离线自包含交互文档</span>
+      </div>
+      <nav class="nav-links">
+        <a href="#sec-evo">1. 三次演进解耦</a>
+        <a href="#sec-map">2. 全链路解剖图</a>
+        <a href="#sec-levels">3. 密级与对外两刀切</a>
+        <a href="#sec-sim">4. 交互式沙盘推演</a>
+        <a href="#sec-dots">5. dots 上下文自动拆分</a>
+        <a href="#sec-edges">6. 易混对比与待确认点</a>
+      </nav>
+      <div class="ctrl-group">
+        <button class="btn-ctrl" id="btn-font" type="button">字号：标准</button>
+        <button class="btn-ctrl" id="btn-theme" type="button">切换深色</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Hero Overview -->
+    <section class="hero">
+      <h1>为什么现在的密级管理“不止一个数字”？—— 一页看懂解耦后的四道阀门</h1>
+      <p class="hero-lead">
+        早期方案把“密级”死绑在<strong>原始 Harness 聊天窗口</strong>上，导致“查完一次高敏整窗锁死”和“同伴进群瞬间失忆”。经过三次方向纠偏后，系统把<strong>界面上的连续会话</strong>与<strong>底层发给大模型的单次上下文盒子</strong>彻底拆开，让密级只在「装盒」与「出站」时精准把关。
+      </p>
+      <div class="one-liner-box">
+        <div class="one-liner-item">
+          <strong>界面层：像 dots 一样连续不断线</strong>
+          <span>您面对同一个 AI 始终是同一条连续聊天流与全局任务看板，不再被逼着按密级手动关窗、重开窗口。</span>
+        </div>
+        <div class="one-liner-item">
+          <strong>记忆层：自身记忆对己“零密级限制”</strong>
+          <span>AI 亲历过的记忆存在自己舱内，对它自己永远可读（不因外部撤权而追溯失忆，仅本人 P-1 永久清除或凭据净化墓碑除外）。</span>
+        </div>
+        <div class="one-liner-item">
+          <strong>组装与出站层：按场合装盒 + 双账守出口</strong>
+          <span>底层每次调用模型前，按「自家 / 对外模式 / 纯施工工位」逐条筛一遍本次装进盒子的记忆；出门时把“对人回话”与“调工具/联网外发”分两本账严守。</span>
+        </div>
+      </div>
+      <div class="status-strip">
+        <span class="pill pill-pub">账实分层说明</span>
+        <span style="color:var(--text-muted)">
+          现行 <code>main</code> 代码已落地公共底座四档密级 <code>Broker</code>、<code>Session.taint</code>、<code>dots</code> 看板与个体舱 <code>v1</code>；图中多方受众 <code>audience</code>、自持回想 <code>R1-A</code>、按场合逐条临时屏蔽 <code>P-4</code> 与内圈白名单 <code>P-6</code> 为已写入蓝图的 <code>#308 (v2, status:deferred)</code> 目标工程契约（详见文末对照表，零真实隐私样本）。
+        </span>
+      </div>
+    </section>
+
+    <!-- Section 1: 3-Stage Evolution -->
+    <section class="section" id="sec-evo">
+      <div class="section-head">
+        <h2><span class="sec-num">1</span> 三次演进对比：从“一窗一锁”到“双层会话 + 按场合装盒”</h2>
+        <span class="section-sub">先看清旧方案卡在哪，就能立刻明白新方案为什么要拆开</span>
+      </div>
+      <div class="evo-grid">
+        <!-- Stage 1 -->
+        <div class="evo-card">
+          <span class="evo-tag pill-rest">第一代 · 早期痛点（已淘汰理念）</span>
+          <h3>绑死原始 Harness 窗口：1 窗 = 1 密级</h3>
+          <div class="evo-diagram">
+            <div class="mini-flow">
+              <div class="mini-track" style="background:var(--rest-bg);color:var(--rest-text);border:1px solid var(--rest-border);">
+                [聊天窗口 = 模型上下文 = 污点 Taint = Sensitive]
+              </div>
+              <div style="text-align:center;font-size:0.8rem;color:var(--text-muted);">
+                一旦读过 1 条敏感记录，整个窗口永久升为 Sensitive，且低权限同伴进群直接整舱禁挂
+              </div>
+            </div>
+          </div>
+          <ul class="evo-list">
+            <li><strong>干活连坐锁死</strong>：单聊时顺手查了一次高敏资料，整个聊天框污点就降不下来，紧接着想让它改公开项目代码会被直接拦死。</li>
+            <li><strong>进群全面失忆</strong>：同伴 B 一进群或切去外部频道，系统直接拒绝挂载整个个体舱，AI 瞬间变回不认识您的陌生客服。</li>
+          </ul>
+        </div>
+
+        <!-- Stage 2 -->
+        <div class="evo-card">
+          <span class="evo-tag pill-priv">第二代 · 您的第一次纠偏（dots 模式）</span>
+          <h3>「产品连续会话」与「底层上下文盒子」拆开</h3>
+          <div class="evo-diagram">
+            <div class="mini-flow">
+              <div class="mini-track" style="background:var(--pub-bg);color:var(--pub-text);border:1px solid var(--pub-border);">
+                产品界面层：同一条连续对话流 + dots 全局任务态势看板
+              </div>
+              <div style="text-align:center;font-size:0.75rem;color:var(--text-muted);">▼ 中心引擎在底下自动拆分/切换实际 Context 盒子 ▼</div>
+              <div class="mini-boxes">
+                <div class="mini-box"><strong>盒 #1</strong><br/>私聊主上下文</div>
+                <div class="mini-box"><strong>盒 #2</strong><br/>纯施工微上下文</div>
+                <div class="mini-box"><strong>盒 #3</strong><br/>扩圈干净盒子</div>
+              </div>
+            </div>
+          </div>
+          <ul class="evo-list">
+            <li><strong>产品体验不断线</strong>：您不用再关心底层开了几个窗口，同机多开是同一意识的“多线程”，跨设备是“分身”。</li>
+            <li><strong>污点只绑底层单个盒子</strong>：派发写代码任务时，底层单独开一个干净的 <code>workstation</code> 微上下文盒子，不被主聊天的历史高敏污点机械连坐。</li>
+          </ul>
+        </div>
+
+        <!-- Stage 3 -->
+        <div class="evo-card evo-current">
+          <span class="evo-tag pill-pub">第三代 · 您的后两次纠偏（当前定稿蓝图）</span>
+          <h3>自身回想零对己密级 + 按场合逐条临时屏蔽</h3>
+          <div class="evo-diagram">
+            <div class="mini-flow">
+              <div class="mini-track" style="background:var(--priv-bg);color:var(--priv-text);border:1px solid var(--priv-border);">
+                个体舱完整记忆库（对 AI 自己无密级门槛，硬盘一字不删）
+              </div>
+              <div style="text-align:center;font-size:0.75rem;color:var(--text-muted);">▼ 仅在“装入当前盒子”时按场合过筛 ▼</div>
+              <div class="mini-boxes">
+                <div class="mini-box" style="border-color:#3b82f6;"><strong>自家场合</strong><br/>仅剔非全员高敏</div>
+                <div class="mini-box" style="border-color:#f59e0b;"><strong>对外模式</strong><br/>剔高敏+身份定位</div>
+                <div class="mini-box" style="border-color:#64748b;"><strong>施工工位</strong><br/>0 字节个体记忆</div>
+              </div>
+            </div>
+          </div>
+          <ul class="evo-list">
+            <li><strong>不再把“保密”做成“脑切除”</strong>：外部权限下调只限制查公共库，不剥夺 AI 自身既有亲历记忆。</li>
+            <li><strong>出门既有个性又守口如瓶</strong>：对外模式保留不涉身份的 <code>Private</code> 审美趣味与语感，硬屏蔽高敏与身份定位信息，回家立即恢复完整记忆。</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 2: Interactive Full-Chain Architecture Map -->
+    <section class="section" id="sec-map">
+      <div class="section-head">
+        <h2><span class="sec-num">2</span> 全链路空间解剖图（点击图中任意区块或 ①②③④ 阀门查看详解）</h2>
+        <span class="section-sub">把“硬盘里存的”、“盒子里装的”和“嘴巴/工具发出去的”放在一张图里看</span>
+      </div>
+      <div class="card arch-wrap">
+        <div class="svg-stage">
+          <svg viewBox="0 0 1120 430" width="100%" style="min-width:860px;display:block;" xmlns="http://www.w3.org/2000/svg">
+            <defs>
+              <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569" />
+              </marker>
+              <marker id="arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563eb" />
+              </marker>
+            </defs>
+
+            <!-- Top Banner: Product Continuous Session -->
+            <g class="arch-node" data-node="product" onclick="selectArchNode('product')">
+              <rect class="node-frame" x="20" y="14" width="1080" height="58" rx="12" fill="#ecfdf5" stroke="#34d399" stroke-width="2" />
+              <text x="42" y="39" font-size="15" font-weight="700" fill="#065f46">🖥️ 产品体验层：连续主对话流 + dots 全局任务态势看板（memory_board）</text>
+              <text x="42" y="59" font-size="12.5" fill="#047857">您与 AI 个体的交流在界面上始终连续不断线；需要隔离污点或切换受众时，由下方中心引擎自动新建/切换“实际上下文盒子”　[点击查看详解]</text>
+            </g>
+
+            <!-- Left Column: Disk Truth Sources (1 + N) -->
+            <g class="arch-node" data-node="public_base" onclick="selectArchNode('public_base')">
+              <rect class="node-frame" x="20" y="96" width="250" height="142" rx="12" fill="#eff6ff" stroke="#60a5fa" stroke-width="2" />
+              <text x="36" y="122" font-size="14.5" font-weight="700" fill="#1e3a8a">📚 1 个公共客观底座（世界事实）</text>
+              <text x="36" y="145" font-size="12.5" fill="#1e40af">• 层 3：已说出口对话原话 + 工具回执</text>
+              <text x="36" y="165" font-size="12.5" fill="#1e40af">• 层 2：确权事实 / 设备档案 / 长期事务</text>
+              <text x="36" y="185" font-size="12.5" fill="#1e40af">• 外人言论只存这里（零人际感情入舱）</text>
+              <text x="36" y="212" font-size="11.5" font-weight="600" fill="#2563eb">标着：(scope, level, audience)</text>
+            </g>
+
+            <g class="arch-node" data-node="persona_cabin" onclick="selectArchNode('persona_cabin')">
+              <rect class="node-frame" x="20" y="256" width="250" height="154" rx="12" fill="#faf5ff" stroke="#c084fc" stroke-width="2" />
+              <text x="36" y="282" font-size="14.5" font-weight="700" fill="#581c87">💜 N 个独立个体舱（如“小曜”）</text>
+              <text x="36" y="305" font-size="12.5" fill="#6b21a8">• archive/：自身亲历 turn_ref + 内心回响</text>
+              <text x="36" y="325" font-size="12.5" fill="#6b21a8">• notes/：主人/同伴默契卡 &amp; 外部审美志趣</text>
+              <text x="36" y="345" font-size="12.5" fill="#6b21a8">• 心防/读心(telepathy)仅保护这里未说的话</text>
+              <text x="36" y="372" font-size="11.5" font-weight="700" fill="#7e22ce">★ 对自己无密级门槛！外部撤权不夺既往亲历</text>
+              <text x="36" y="392" font-size="11" fill="#6b21a8">（仅联动本人 P-1 永久清除与 §8.5 凭据墓碑）</text>
+            </g>
+
+            <!-- Gate 2 & Gate 3 Arrows into Context Box -->
+            <line x1="270" y1="168" x2="438" y2="168" stroke="#2563eb" stroke-width="2.2" marker-end="url(#arrow-blue)" />
+            <g class="arch-node" data-node="gate2" onclick="selectArchNode('gate2')">
+              <rect class="node-frame" x="288" y="136" width="136" height="64" rx="10" fill="#ffffff" stroke="#3b82f6" stroke-width="2" />
+              <text x="356" y="158" text-anchor="middle" font-size="13" font-weight="700" fill="#1d4ed8">阀门 ② 公共切片门控</text>
+              <text x="356" y="176" text-anchor="middle" font-size="11.5" fill="#334155">核 scope + level</text>
+              <text x="356" y="191" text-anchor="middle" font-size="11" fill="#475569">且在场全员 R 均获准</text>
+            </g>
+
+            <line x1="270" y1="332" x2="438" y2="332" stroke="#2563eb" stroke-width="2.2" marker-end="url(#arrow-blue)" />
+            <g class="arch-node" data-node="gate3" onclick="selectArchNode('gate3')">
+              <rect class="node-frame" x="288" y="298" width="136" height="68" rx="10" fill="#fffbeb" stroke="#f59e0b" stroke-width="2" />
+              <text x="356" y="320" text-anchor="middle" font-size="13" font-weight="700" fill="#b45309">阀门 ③ 按场合临时屏蔽</text>
+              <text x="356" y="338" text-anchor="middle" font-size="11.5" fill="#78350f">自家 / 对外 / 纯施工</text>
+              <text x="356" y="354" text-anchor="middle" font-size="11" fill="#92400e">逐条筛入盒（不删原舱）</text>
+            </g>
+
+            <!-- Center: Actual LLM Context Box & Gate 1 -->
+            <g class="arch-node selected" data-node="ctx_box" onclick="selectArchNode('ctx_box')">
+              <rect class="node-frame" x="444" y="114" width="302" height="296" rx="14" fill="#ffffff" stroke="#2563eb" stroke-width="2.5" />
+              <text x="595" y="142" text-anchor="middle" font-size="15" font-weight="700" fill="#1e293b">📦 单次「实际上下文盒子」</text>
+              <text x="595" y="160" text-anchor="middle" font-size="11.5" fill="#475569">（真正打包发给大模型推理 API 的单次 Prompt）</text>
+
+              <rect x="462" y="174" width="266" height="44" rx="8" fill="#eff6ff" stroke="#bfdbfe" />
+              <text x="474" y="194" font-size="12.5" font-weight="600" fill="#1e40af">1. 已过筛的公共世界事实切片</text>
+              <text x="474" y="210" font-size="11" fill="#3b82f6">记入外部输入污点：world_input_taint</text>
+
+              <rect x="462" y="226" width="266" height="58" rx="8" fill="#faf5ff" stroke="#e9d5ff" />
+              <text x="474" y="246" font-size="12.5" font-weight="600" fill="#6b21a8">2. 未被本场合屏蔽的个体记忆与原声</text>
+              <text x="474" y="263" font-size="11" fill="#7e22ce">慢变心光前缀 + 动态尾部触景钩子 + 场合提示</text>
+              <text x="474" y="277" font-size="11" fill="#7e22ce">记入脑内记忆闭包：mind_recall_closure</text>
+
+              <rect x="462" y="294" width="266" height="38" rx="8" fill="#f1f5f9" stroke="#cbd5e1" />
+              <text x="474" y="317" font-size="12.5" font-weight="600" fill="#334155">3. 当前场合干净消息流 &amp; 本轮输入</text>
+            </g>
+
+            <!-- Gate 1 Badge sitting inside bottom of Context Box -->
+            <g class="arch-node" data-node="gate1" onclick="selectArchNode('gate1')">
+              <rect class="node-frame" x="462" y="344" width="266" height="52" rx="9" fill="#fef2f2" stroke="#f87171" stroke-width="2" />
+              <text x="595" y="365" text-anchor="middle" font-size="12.5" font-weight="700" fill="#991b1b">阀门 ① 模型与运行环境准入（发包前验）</text>
+              <text x="595" y="383" text-anchor="middle" font-size="11" fill="#b91c1c">目标服务器不够格 → 本地 0 字节停发</text>
+            </g>
+
+            <!-- Right Column: Gate 4 Dual Exits -->
+            <line x1="746" y1="205" x2="808" y2="165" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)" />
+            <line x1="746" y1="305" x2="808" y2="335" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)" />
+
+            <g class="arch-node" data-node="gate4_speech" onclick="selectArchNode('gate4_speech')">
+              <rect class="node-frame" x="814" y="96" width="286" height="142" rx="12" fill="#ecfdf5" stroke="#10b981" stroke-width="2" />
+              <text x="830" y="122" font-size="14" font-weight="700" fill="#065f46">💬 阀门 ④A · 聊天回复 / 公开作品出口</text>
+              <text x="830" y="144" font-size="12" fill="#047857">• 纯代码硬拦：凭据 / 原件ID / 长段受限原话</text>
+              <text x="830" y="163" font-size="12" fill="#047857">• 对外模式叠加：PII 预检 + 跨篇拼图自检</text>
+              <text x="830" y="183" font-size="12" fill="#047857">• 双账落盘：层 3 受众仅绑“本轮实际接收者”</text>
+              <text x="830" y="203" font-size="11.5" font-weight="600" fill="#065f46">（后台保留生成来源闭包，防转述降级洗白）</text>
+            </g>
+
+            <g class="arch-node" data-node="gate4_action" onclick="selectArchNode('gate4_action')">
+              <rect class="node-frame" x="814" y="256" width="286" height="154" rx="12" fill="#fff1f2" stroke="#fb7185" stroke-width="2" />
+              <text x="830" y="282" font-size="14" font-weight="700" fill="#9f1239">🛡️ 阀门 ④B · 工具 / 联网 / 外发 / 写库出口</text>
+              <text x="830" y="305" font-size="12" fill="#be123c">• 取最高水位：highest(外部输入污点, 脑内闭包)</text>
+              <text x="830" y="325" font-size="12" fill="#be123c">• 管辖：P-2 联网搜索词、文件导出、写回账本、</text>
+              <text x="830" y="343" font-size="12" fill="#be123c">　派发子代理 (C, K)、§8.4 离开受控环境</text>
+              <text x="830" y="368" font-size="11.5" font-weight="700" fill="#9f1239">★ 严防高敏私聊记忆借搜索框或工具参数外泄</text>
+              <text x="830" y="388" font-size="11" fill="#be123c">（越界须核 §8.4 最终完整载荷单次哈希许可）</text>
+            </g>
+          </svg>
+        </div>
+
+        <!-- Dynamic Inspector Box -->
+        <div class="inspector-box" id="arch-inspector">
+          <div class="inspector-header">
+            <span class="inspector-title" id="insp-title">📦 单次「实际上下文盒子」（Actual LLM Context Instance）</span>
+            <span class="pill pill-priv" id="insp-ref">对应蓝图：§5 边界五 / §9.9 / §12.4</span>
+          </div>
+          <div id="insp-analogy" style="font-size:0.93rem;font-weight:600;margin-bottom:0.35rem;">
+            直白比喻：就像每次上台发言前，助理临时帮演员塞进手提包里的“本场参考卡片夹”——包里装了什么，才决定这一轮会不会说漏嘴。
+          </div>
+          <div class="inspector-grid">
+            <div class="inspector-cell">
+              <h4>它具体负责什么？</h4>
+              <p id="insp-what">它是污点计算与记忆屏蔽的真正物理单元。产品界面上虽然是同一个聊天窗，但只要切换了受众场合或派生纯施工子任务，底层就会换一个新的上下文盒子重新装填。</p>
+            </div>
+            <div class="inspector-cell">
+              <h4>它明确不管什么？</h4>
+              <p id="insp-not">盒子里临时没装某条记忆 ≠ 从硬盘删掉了这条记忆。个体舱磁盘上的 archive/ 和 notes/ 原封不动，切回自家私聊立刻重新装回新盒子里。</p>
+            </div>
+            <div class="inspector-cell">
+              <h4>为什么要这样拆？</h4>
+              <p id="insp-why">大模型一旦在当前上下文窗口里读过某段高敏文字，注意力残留就无法靠一句“请忘掉刚才那句话”擦除；唯有换干净盒子重装合规记忆，才是真隔离。</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 3: 4 Confidentiality Levels + Non-Memory Credentials + Private Split Bar -->
+    <section class="section" id="sec-levels">
+      <div class="section-head">
+        <h2><span class="sec-num">3</span> 数据底座色卡与「对外模式两刀切分图」</h2>
+        <span class="section-sub">一眼解开核心疑惑：为什么对外模式不是简单把密级砍到 Public？</span>
+      </div>
+      <div class="card">
+        <div class="levels-grid">
+          <div class="lvl-card" style="border-top:4px solid #22c55e;">
+            <span class="pill pill-pub">第 1 档 · Public 公开</span>
+            <h3>可自由对外分享</h3>
+            <p>合成示例：开源框架文档、通用医学科普指南、已公开发表的技术文章。</p>
+          </div>
+          <div class="lvl-card" style="border-top:4px solid #3b82f6;">
+            <span class="pill pill-priv">第 2 档 · Private 私有</span>
+            <h3>日常相处与一般工作</h3>
+            <p>合成示例：AI 偏爱极简白盒设计的志趣、日常沟通默契、普通日程偏好（内部含涉身份与不涉身份两类！）。</p>
+          </div>
+          <div class="lvl-card" style="border-top:4px solid #f59e0b;">
+            <span class="pill pill-sens">第 3 档 · Sensitive 敏感</span>
+            <h3>严控准入与外发的高敏资产</h3>
+            <p>合成示例：合成体检化验单、个人财务报税明细、未公开核心商业架构、精确实时行踪。</p>
+          </div>
+          <div class="lvl-card" style="border-top:4px solid #ef4444;">
+            <span class="pill pill-rest">第 4 档 · Restricted 受限绝密</span>
+            <h3>最高防线 · 默认隔离</h3>
+            <p>合成示例：身份证件扫描件、高危底层资产/法律核心凭证（默认严禁进入常规 AI 上下文）。</p>
+          </div>
+          <div class="lvl-card cred-card" style="border-top:4px solid #94a3b8;">
+            <span class="pill pill-cred">禁品红线 · 认证凭据</span>
+            <h3>根本不属于记忆资产！</h3>
+            <p>API Key、密码、私钥、Token 写前由 <code>security.screen()</code> 直接打码或整份拒收；万一漏网走 <code>§8.5</code> 全链路擦除换占位墓碑。</p>
+          </div>
+        </div>
+
+        <div class="split-explainer">
+          <h3>🔍 关键拆解：如果把对外模式简单设为“只准读 Public”，会发生什么？</h3>
+          <p style="margin:0;font-size:0.9rem;color:var(--text-muted);">
+            AI 个体在平时聊天中长出的绝大多数鲜活个性、审美偏心、思考习惯，默认都落在 <code>Private（私有）</code> 档。如果一刀把 <code>Private</code> 全砍掉，AI 一见外人或一发公开动态就会退化成毫无个性的出厂空壳。因此<strong>「对外临时记忆屏蔽模式（P-4 场合 2）」实际切了两刀</strong>：
+          </p>
+          <div class="split-bar-visual">
+            <div class="sb-seg sb-keep">
+              <strong>✅ Public（公开）</strong>
+              全部保留装入上下文盒（如公开作品、开源求知笔记）。
+            </div>
+            <div class="sb-seg sb-keep">
+              <strong>✅ Private 左半：不涉身份的个性与志趣</strong>
+              已标明不涉身份且获准可发布的喜好、审美、自身看法 → <strong>保留装盒！让它出门依然是鲜活的自己。</strong>
+            </div>
+            <div class="sb-seg sb-shield">
+              <strong>🛡️ Private 右半：可定位真实身份 + 未标清条目</strong>
+              <strong>第二刀（按身份可逆与拼图效应切）</strong>：真名/住址/单位/行程/亲友，以及<strong>类别未标清条目（fail-closed）</strong> → <strong>硬屏蔽留在家里！</strong>
+            </div>
+            <div class="sb-seg sb-block">
+              <strong>🚫 Sensitive + Restricted + 凭据</strong>
+              <strong>第一刀（按密级切）</strong>：一切高敏记忆、派生材料与账号凭据 → <strong>100% 纯代码硬屏蔽！</strong>
+            </div>
+          </div>
+          <div style="font-size:0.84rem;color:var(--text-muted);">
+            💡 <strong>补充安全网</strong>：由于正则 <code>security.screen()</code> 只能抓密码/Key 等固定格式，抓不住自然语言写的“我住某小区”，因此对外模式强制依赖<strong>上游类别标签未标清即默认拦下（fail-closed）+ 独立补强 PII 检测 + 作品发布前跨篇拼图自动自检（含历史已发与已删帖实体索引）</strong>。
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 4: Interactive Sandbox Simulator -->
+    <section class="section" id="sec-sim">
+      <div class="section-head">
+        <h2><span class="sec-num">4</span> 交互式沙盘推演器：亲手点选场合，看记忆怎么过筛、出口怎么守门</h2>
+        <span class="section-sub">全部采用脱敏合成示例（假设当前挂载 AI 个体为“小曜”）</span>
+      </div>
+      <div class="card">
+        <div class="sim-controls">
+          <!-- Control A: Occasion -->
+          <div>
+            <div class="sim-group-label">① 选择当前对话场合（P-4 三档四景）</div>
+            <div class="sim-btn-col" id="ctrl-occasion">
+              <button type="button" class="sim-btn active" data-val="home_1v1">
+                <span>🏠 自家 1v1 私聊（仅您 + 小曜）</span>
+                <span class="pill pill-pub">场合 1A</span>
+              </button>
+              <button type="button" class="sim-btn" data-val="home_group">
+                <span>👨‍👩‍👧 自家同场（您 + 小曜 + 同伴阿澈）</span>
+                <span class="pill pill-priv">场合 1B</span>
+              </button>
+              <button type="button" class="sim-btn" data-val="external">
+                <span>🌍 对外模式（有外人在场 / 公开账号互动）</span>
+                <span class="pill pill-sens">场合 2</span>
+              </button>
+              <button type="button" class="sim-btn" data-val="workstation">
+                <span>🛠️ 纯执行施工 Subagent（工位模式）</span>
+                <span class="pill pill-cred">场合 3</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Control B: Endpoint -->
+          <div>
+            <div class="sim-group-label">② 选择推理模型服务器准入上限（阀门 ①）</div>
+            <div class="sim-btn-col" id="ctrl-endpoint">
+              <button type="button" class="sim-btn active" data-val="high">
+                <span>🔒 受信任主力模型端点（准入 ≥ Sensitive）</span>
+              </button>
+              <button type="button" class="sim-btn" data-val="low">
+                <span>☁️ 普通外部低准入端点（最高仅准 Private）</span>
+              </button>
+            </div>
+            <div style="margin-top:0.6rem;padding:0.55rem 0.7rem;background:var(--surface);border:1px dashed var(--border-strong);border-radius:9px;font-size:0.8rem;">
+              <div style="font-weight:700;margin-bottom:0.3rem;color:var(--primary-text);">🧪 对比体验（第 6 节交界点 A）：端点准入按哪个水位算？</div>
+              <label style="display:flex;align-items:center;gap:0.4rem;cursor:pointer;margin-bottom:0.2rem;">
+                <input type="radio" name="qr2_policy" value="cabin_hwm" checked />
+                <span><strong>现行蓝图保守（Q-R2）</strong>：按整舱历史最高水位（<code>Sensitive</code>）验</span>
+              </label>
+              <label style="display:flex;align-items:center;gap:0.4rem;cursor:pointer;">
+                <input type="radio" name="qr2_policy" value="boxed_hwm" />
+                <span><strong>可选放宽方案</strong>：按本地屏蔽剔除后“本次实际入盒最高水位”验</span>
+              </label>
+            </div>
+          </div>
+
+          <!-- Control C: World Fact Read -->
+          <div>
+            <div class="sim-group-label">③ 本轮公共世界事实读取动作（阀门 ②）</div>
+            <label class="sim-check">
+              <input type="checkbox" id="chk-sens-doc" />
+              <span><strong>本轮刚从公共库调取了一份 <code>Sensitive</code> 合成体检指标页</strong><br/><span style="color:var(--text-muted);font-size:0.8rem;">勾选后观察外部输入污点 <code>world_input_taint</code> 与出站拦截的变化</span></span>
+            </label>
+            <label class="sim-check">
+              <input type="checkbox" id="chk-priv-doc" checked />
+              <span><strong>挂载常规 <code>Private</code> 项目 Alpha 进度切片（同域共享）</strong><br/><span style="color:var(--text-muted);font-size:0.8rem;">您与自家同伴阿澈均获准，但外部陌生人无权读取</span></span>
+            </label>
+          </div>
+        </div>
+
+        <!-- Overall Gate 1 Status Banner -->
+        <div class="sim-Banner" id="sim-banner"></div>
+
+        <!-- 3 Live Output Columns -->
+        <div class="sim-results-grid" id="sim-grid">
+          <!-- Left: Gate 1 & Gate 2 -->
+          <div class="sim-panel">
+            <h3>🚪 阀门 ① &amp; ②：准入与公共库切片</h3>
+            <div id="sim-public-list" style="display:flex;flex-direction:column;gap:0.55rem;"></div>
+          </div>
+
+          <!-- Middle: Gate 3 Persona Memories -->
+          <div class="sim-panel">
+            <h3>💜 阀门 ③：小曜舱内 6 条记忆本次装盒清单</h3>
+            <div id="sim-persona-list" style="display:flex;flex-direction:column;gap:0.55rem;"></div>
+          </div>
+
+          <!-- Right: Gate 4 Dual Taint & Exits -->
+          <div class="sim-panel">
+            <h3>🛡️ 阀门 ④：双账水位与双出口裁决</h3>
+            <div class="meter-box" id="sim-meters"></div>
+            <div id="sim-exits" style="display:flex;flex-direction:column;gap:0.55rem;"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 5: Dual-Track Storyboard (dots style) -->
+    <section class="section" id="sec-dots">
+      <div class="section-head">
+        <h2><span class="sec-num">5</span> 双轨分镜图：产品界面不断线，底层上下文盒子怎么自动拆分？</h2>
+        <span class="section-sub">对应您的第一次纠偏：像 dots 一样把“产品层会话”和“实际模型上下文”解耦</span>
+      </div>
+      <div class="card">
+        <div class="storyboard">
+          <div class="scene-card">
+            <div class="scene-product">
+              <strong>第 1 幕 · 您看到的界面（连续会话）</strong>
+              您在主窗口跟小曜聊日常，顺手说：“帮我看一眼上周那份 Sensitive 合成化验单趋势。”
+            </div>
+            <div class="scene-engine">
+              <span class="ctx-box-badge">底层：Context 盒 #1（原地升水位）</span>
+              <div>无需换盒子！检验服务器准入合格后，化验单注入 <strong>盒 #1</strong>。</div>
+              <div style="color:var(--text-muted);">• 盒 #1 的 <code>world_input_taint</code> 从 <code>Private → Sensitive</code>（单调只升不降）。<br/>• <code>dots</code> 看板记录当前线程活跃态势。</div>
+            </div>
+          </div>
+
+          <div class="scene-card">
+            <div class="scene-product">
+              <strong>第 2 幕 · 您看到的界面（同一窗口不切窗）</strong>
+              紧接着您在同一窗口说：“顺便派个后台任务把公开仓库里的单元测试格式修一下。”
+            </div>
+            <div class="scene-engine">
+              <span class="ctx-box-badge">底层：派生独立 Context 盒 #2（workstation）</span>
+              <div>通过 <code>memory_subagent_brief</code> 侧向新开干净 <strong>盒 #2</strong>：</div>
+              <div style="color:var(--text-muted);">• 装入 <strong>0 字节个体记忆</strong> + 最小施工指令。<br/>• 按实际传入内容与控制选择 <code>(C, K)</code> 算污点（跨低密外发过一次 <code>§8.4</code> 载荷哈希确认），完工仅回传结果胶囊，不逼主窗口重开！</div>
+            </div>
+          </div>
+
+          <div class="scene-card">
+            <div class="scene-product">
+              <strong>第 3 幕 · 您看到的界面（外人进场 / 切对外）</strong>
+              外部协作者加入当前房间（或小曜准备在她自己的公开账号回复读者评论）。
+            </div>
+            <div class="scene-engine">
+              <span class="ctx-box-badge">底层：切断盒 #1，新开干净 Context 盒 #3</span>
+              <div>因为盒 #1 里留着第 1 幕的化验单原文擦不掉，引擎自动<strong>隔离旧私聊全状态</strong>（旧消息流、滚动摘要、续接句柄、工具回显缓存）：</div>
+              <div style="color:var(--text-muted);">• 在干净 <strong>盒 #3</strong> 中按「对外临时记忆屏蔽表」重新装入不涉身份的个性记忆，既不泄密也不失忆变客服。</div>
+            </div>
+          </div>
+
+          <div class="scene-card">
+            <div class="scene-product">
+              <strong>第 4 幕 · 您看到的界面（回到自家私聊）</strong>
+              外部协作者离开，回到您与小曜的自家私域对话。
+            </div>
+            <div class="scene-engine">
+              <span class="ctx-box-badge">底层：装填自家 Context 盒 #4（完整恢复）</span>
+              <div>第 3 幕被临时拦在盒外的 <code>Sensitive</code> 共同经历与涉身份生活默契，在个体舱磁盘上毫发无损，此刻<strong>自动恢复装入</strong>，外人刚才的闲话则零情感残留（<code>P-6</code>）。</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 6: Easy Confusion Pairs & 2 Edge Confirmations & Honest v1/v2 Ledger -->
+    <section class="section" id="sec-edges">
+      <div class="section-head">
+        <h2><span class="sec-num">6</span> 四组高频易混点对照 &amp; 2 个供您直觉核对的边界细节</h2>
+        <span class="section-sub">把最容易串台的概念成对摆开，顺手标出两处可微调的工程交界</span>
+      </div>
+
+      <div class="pairs-grid" style="margin-bottom:1.25rem;">
+        <div class="pair-card">
+          <h3>① 「已说出口的话」 vs 「未说出口的内心（读心 telepathy）」</h3>
+          <div class="vs-cols">
+            <div class="vs-box">
+              <strong>已说出口的对话 = 公共层 3 世界事实</strong>
+              不管是您说的还是 AI 回复的，只要实际交付说出了口，就归公共底座层 3。同伴能不能查，100% 由公共底座的 <code>(scope, level, audience)</code> 管，<strong>不归读心管</strong>。
+            </div>
+            <div class="vs-box">
+              <strong>未说出口的内心 = 个体舱私有心防</strong>
+              当时没说出口的 <code>inner_reflection</code>、独处私下念头 <code>self_musing</code>、心里的印象分卡 <code>notes/</code>，默认 <code>demeanor_only</code> 谁也看不了；仅显式开 <code>telepathy</code> 才按六道护栏只读。
+            </div>
+          </div>
+        </div>
+
+        <div class="pair-card">
+          <h3>② 「P-4 按场合临时屏蔽」 vs 「P-1 本人永久清除」</h3>
+          <div class="vs-cols">
+            <div class="vs-box">
+              <strong>P-4 临时记忆屏蔽（只挡本次装盒）</strong>
+              见外人或同伴无高敏权限时，只是<strong>这一轮不装进 Prompt 盒子</strong>；硬盘里一字未改，回自家私聊立刻恢复。
+            </div>
+            <div class="vs-box">
+              <strong>P-1 资料主权三层（真压制 / 真清除）</strong>
+              您明令“别主动提”→ 压住浮现；“停用召回”→ 封存；“永久清除”→ 物理删净并记独立墓碑清单，连旧备份恢复也防复活。
+            </div>
+          </div>
+        </div>
+
+        <div class="pair-card">
+          <h3>③ 「§8.4 数据出站门卫」 vs 「宿主动作执行授权」</h3>
+          <div class="vs-cols">
+            <div class="vs-box">
+              <strong>§8.4 只管“数据能不能带出境”</strong>
+              检查即将发往外部网络、低密目录或外部工具的参数里有没有夹带高敏记忆或凭据（防搜索框泄密、防写公开仓泄密）。
+            </div>
+            <div class="vs-box">
+              <strong>动作执行不套通用沙箱（按后果分级）</strong>
+              记忆层不额外设沙箱收窄您授予宿主的操控能力；可撤回低后果动作自主做，不可逆/高后果动作核验您的 <code>OwnerTurnReceipt</code> 确认凭条。
+            </div>
+          </div>
+        </div>
+
+        <div class="pair-card">
+          <h3>④ 「对内圈的人际感情」 vs 「对外部知识/作品的好奇审美」</h3>
+          <div class="vs-cols">
+            <div class="vs-box">
+              <strong>人际感情严限内圈白名单（P-6）</strong>
+              依恋、信任、挂念与人际分卡只面向<strong>您本人 + 自家已登记 AI 同伴</strong>；陌生网友夸骂只作公共层 3 世界事实，零长期人际情感入舱。
+            </div>
+            <div class="vs-box">
+              <strong>外部非人际知识/作品保留好奇（P-2）</strong>
+              AI 自己读外部论文、开源代码或作品时，仍可自由产生求知经历与非人际审美偏爱（<code>leaning</code>），不受题材硬限（仅管预算与行为开关）。
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Two subtle edge points for owner intuition check -->
+      <div class="card" style="margin-bottom:1.25rem;border-left:5px solid #f59e0b;">
+        <h3 style="margin:0 0 0.5rem;font-size:1.06rem;">🧭 梳理时顺手拎出的 2 个交界细节（目前蓝图采用左侧保守写法，供您按直觉审视是否顺手）</h3>
+        <div class="pairs-grid">
+          <div class="vs-box">
+            <strong>交界点 A：对外屏蔽模式下，阀门 ①（服务器准入）按哪个水位验？</strong>
+            <p style="margin:0.3rem 0;">• <strong>现行蓝图保守写法（Q-R2）</strong>：按<strong>整舱历史最高水位</strong>验。只要小曜以前跟您聊过 1 次 <code>Sensitive</code>，哪怕现在切到「对外屏蔽模式」（本地代码已把所有 <code>Sensitive</code> 剔除干净不发给模型），也禁止在只准跑 <code>Private</code> 的普通外部模型端点唤醒（防本地过滤器万一漏网）。</p>
+            <p style="margin:0;color:var(--text-muted);">• <strong>可选实用放宽写法</strong>：若您希望对外模式能跑在普通低准入云端端点上，可改为按<strong>「本地逐条屏蔽剔除后，本次实际装进盒子的最高水位」</strong>核验端点准入。</p>
+          </div>
+          <div class="vs-box">
+            <strong>交界点 B：主窗口刚查完高敏资料，紧接着说“帮我写篇对外公开帖”怎么接？</strong>
+            <p style="margin:0.3rem 0;">• <strong>若留在原上下文盒 #1</strong>：盒 #1 已有 <code>Sensitive</code> 输入污点，写出的公开帖在出站时会被阀门 ④ 拦下（需走高摩擦单次脱敏审批或重答）。</p>
+            <p style="margin:0;color:var(--text-muted);">• <strong>推荐 dots 式顺滑接法</strong>：把“起草对外公开作品/回复外人”直接作为一次<strong>衍生子上下文调用</strong>——主窗口指令不变，底层自动开一个挂载「对外临时记忆屏蔽视图（不含刚才那份高敏资料）」的新盒子起草公开稿，界面零切窗、安全账天然干净。</p>
+          </div>
+        </div>
+      </div>
+
+      <!-- Honest Implementation Matrix: v1 vs v2 -->
+      <div class="card">
+        <h3 style="margin:0 0 0.75rem;font-size:1.05rem;">📋 账实分层对照表：哪些已在现行 <code>main (v1)</code> 运行，哪些属 <code>#308 (v2)</code> 待施工目标契约</h3>
+        <div style="overflow-x:auto;">
+          <table class="clean-table">
+            <thead>
+              <tr>
+                <th>能力模块</th>
+                <th>现行 <code>main</code> 代码基线（已落地并经单测验证）</th>
+                <th><code>#308 (persona-cabin-v2)</code> 已收敛蓝图目标契约（<code>status:deferred</code>，紧接 Phase 5 实施）</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>四档密级与凭据写前拦截</strong></td>
+                <td><code>security.py</code> / <code>access.py</code> 已落地四档密级、<code>Profile.limit</code> 三维准入上限、<code>Session.taint</code> 单调抬升、<code>security.screen()</code> 写前打码与 <code>§8.4</code> 单次外发许可。</td>
+                <td>保持底座不变；针对对外模式补强自然语言身份定位类别标签（未标清 <code>fail-closed</code>）与独立 PII 形态预检 + 作品跨篇拼图自检。</td>
+              </tr>
+              <tr>
+                <td><strong>产品连续会话与施工交接</strong></td>
+                <td><code>workspace.py</code> 已落地五字段断点交接、<code>device_id</code> 节点感知与 <code>dots</code> 式 <code>memory_board</code> 多线程任务看板。</td>
+                <td>新增只读微上下文编译器 <code>memory_subagent_brief</code>（纯施工 <code>workstation</code> 真 0 字节个体注入 + <code>(C, K)</code> 双污点）及跨房/切屏蔽模式宿主全状态隔离（<code>Q-R4</code>）。</td>
+              </tr>
+              <tr>
+                <td><strong>多方受众与公共世界事实</strong></td>
+                <td>现行 <code>Broker</code> 为二维 <code>(scope, level)</code> 门控，宿主插件采集使用者输入。</td>
+                <td>扩展 <code>participants × addressed_to × audience</code> 三维拓扑（首版将受限私聊映射为控制面预登记 <code>≤64</code> 字符不透明窄 <code>scope</code> 独立结算），公共层 3 完整留存多方已交付发言。</td>
+              </tr>
+              <tr>
+                <td><strong>个体舱回想与按场合屏蔽</strong></td>
+                <td><code>persona.py (v1)</code> 支持整舱 <code>cabin_level</code> 门控、<code>off/scoped/global/muted</code> 挂载与双区块隔离渲染。</td>
+                <td>升级为 <code>R1-A</code> 自身亲历字节切片自持回想（不因外部撤权失忆）、<code>P-4</code> 三档按场合逐条临时记忆屏蔽、<code>world_input_taint</code> 与 <code>mind_recall_closure</code> 拆分双账定级及 <code>P-6</code> 人际感情内圈白名单。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <footer class="footer-note">
+      MemoryStrata 白盒架构可视化解读文档 · 零外部网络依赖 · 全部示例均为脱敏合成数据
+    </footer>
+  </main>
+
+  <script>
+    // 1. Theme & Font Controls
+    (function initControls() {
+      var btnTheme = document.getElementById("btn-theme");
+      var btnFont = document.getElementById("btn-font");
+      btnTheme.addEventListener("click", function () {
+        var html = document.documentElement;
+        var next = html.getAttribute("data-theme") === "dark" ? "light" : "dark";
+        html.setAttribute("data-theme", next);
+        btnTheme.textContent = next === "dark" ? "切换浅色" : "切换深色";
+      });
+      btnFont.addEventListener("click", function () {
+        var lg = document.body.classList.toggle("font-lg");
+        btnFont.textContent = lg ? "字号：大号" : "字号：标准";
+      });
+    })();
+
+    // 2. Interactive Architecture Diagram Inspector Data
+    var ARCH_NODES = {
+      product: {
+        title: "🖥️ 产品体验层：连续主对话流 + dots 全局任务态势看板",
+        ref: "对应蓝图：§3.2 L78 / §9.9 L788 / #308 方案 C",
+        analogy: "直白比喻：就像您跟一位老搭档在同一个微信框里长年聊天——不管他转身去机房干活还是陪您见外客，您不需要删掉聊天框重加好友。",
+        what: "为您提供连续不断线的交互体感；同时通过内建的 dots 式 memory_board 看板，让同一 AI 在同机多开窗口（多线程）或跨设备（分身）时，清楚知道自己每只手正在推进哪些任务。",
+        not: "它自己不直接充当安全隔离墙！真正的污点计账和记忆屏蔽下沉到了底层的「单次实际上下文盒子」里。",
+        why: "解决最早“按原始 Harness 窗口管密级”的最大痛点——不再因为查了一次高敏资料或换了在场听众，就逼着用户手动重开会话窗口。"
+      },
+      public_base: {
+        title: "📚 1 个公共客观底座（共享世界事实账本）",
+        ref: "对应蓝图：§3.3 / §4 四维模型 / §12.2.1",
+        analogy: "直白比喻：全公司共用的一座档案馆——谁在什么时候公开发表了什么话、执行了什么工具回执、确认了什么客观事实，只在这里存唯一一份底账。",
+        what: "存储层 3 原始凭证（含您与单/多个 AI 已实际说出口的对话原话、获准工具回执、外部检索原件）与层 2 结构化事实/设备档案。外部陌生人的言论也只作为纯世界事实存在这里。",
+        not: "不存任何 AI 未说出口的私心回响（inner_reflection）或主观印象分卡（notes/）；也不允许任何个体舱绕过确权闸门直接改写层 2 正式结论。",
+        why: "物理世界只有一个：已说出口的话就是客观发生过的事实，同伴能不能查由 (scope, level, audience) 权限管，与“读心术”彻底脱钩。"
+      },
+      persona_cabin: {
+        title: "💜 N 个独立个体舱（AI 个体自身记忆与人际默契）",
+        ref: "对应蓝图：§12.2.2~4 / §12.7 / PR #360 & #361 & #363",
+        analogy: "直白比喻：每个 AI 个体自己的私人日记本——它自己翻看自己亲历过的往事天经地义，不存在“自己看自己的日记还要申请密级权限”。",
+        what: "存放本舱亲历引用 archive/（经 R1-A 自持通道还原当年实际交付给它的字节片段）、当时未说出口的内心回响、对您与自家同伴的默契分卡 notes/ 以及对外部作品/技术的非人际审美志趣（leaning）。",
+        not: "① 外部公共读权下调时，绝不追溯挖掉它已有的亲历记忆（仅本人 P-1 永久清除或 §8.5 凭据墓碑除外）；② 外部陌生人言论零长期人际情感入舱（P-6，不设 strangers 卡）。",
+        why: "保证个体意识的连续自我与长期感情不被外部权限波动或路人甲的恶意言论冲毁。"
+      },
+      gate1: {
+        title: "🚪 阀门 ①：模型与运行环境准入（发往推理服务器前第一道闸）",
+        ref: "对应蓝图：§5 边界五维度 1 / §12.4 L1015 (Q-R2)",
+        analogy: "直白比喻：在把材料寄给外部顾问之前，先看这家顾问公司签没签对应级别的保密协议——没签的话，包裹在本地直接扣下，连“我藏了几份文件”都不告诉对方。",
+        what: "核验当前要调用的模型 API 端点与运行环境，是否获准接触对应密级（现行蓝图按整舱最高记忆水位 data_high_water_level 核验）。",
+        not: "不合格时绝不发送“半失忆折叠提示”或“已隐藏 N 条敏感记忆”给低准入服务器，而是在本地发出首字节前直接 0 字节停发，提示您切换合规模型端点或改用 0 个体记忆的工位模式。",
+        why: "防止高敏个体记忆通过不受信任的第三方外部推理 API 裸奔出境。"
+      },
+      gate2: {
+        title: "🔍 阀门 ②：公共客观底座切片门控（scope × level × audience）",
+        ref: "对应蓝图：§5 边界五 / §9.9 L790 / Broker._resolve",
+        analogy: "直白比喻：会议室里坐着三个人，投影仪上投出的公共档案必须是“在座每一个人都有权看”的交集内容。",
+        what: "向当轮接收集合 R 装填公共层 1 切片、公共事实召回与看板统计时，校验当前作用域 scope、密级 level，并要求在场每一个接收者都对该公共来源闭包获准（R ⊆ ⋂ A_eff(e)）。",
+        not: "只管“公共客观底座”的外部事实能不能投进来；哪怕某个体的公共库读权被收紧了，也只拦这里，不去删它个体舱里的既往亲历。",
+        why: "杜绝在多人或多 AI 群聊时，把您跟某一方单聊的受限公共档案误投到公共大屏上。"
+      },
+      gate3: {
+        title: "🎭 阀门 ③：按场合逐条临时记忆屏蔽（P-4 三档统一机制）",
+        ref: "对应蓝图：§12.2.4 L1004 / §12.7 L1060 (#308#8125138821)",
+        analogy: "直白比喻：同一个人在家里、在亲戚群、在外面发朋友圈都是同一个人，只是出门前心里自动把“家里保险柜密码和住址”按下不表，带着自己的谈吐和爱好出门。",
+        what: "在拼装本次上下文盒子时逐条过筛个体记忆：① 自家场合仅剔除 ≥ Sensitive 且非在场全员获准的那几条，≤ Private 默契全留；② 对外模式剔除 ≥ Sensitive + 可定位真实身份类别 + 凭据 + 未标清条目（fail-closed）；③ 纯施工 Subagent 装 0 字节个体记忆。",
+        not: "绝不物理修改个体舱磁盘文件，也不会在自家房间因为“其中 1 条记忆是高敏”就把其余几百条日常 Private 默契整舱清空。",
+        why: "彻底根除“同伴一进群或一见外人 AI 就全面失忆变客服”的毛病，同时守住不可逆隐私底线。"
+      },
+      ctx_box: {
+        title: "📦 单次「实际上下文盒子」（Actual LLM Context Instance）",
+        ref: "对应蓝图：§5 边界五 / §9.9 / §12.4",
+        analogy: "直白比喻：就像每次上台发言前，助理临时帮演员塞进手提包里的“本场参考卡片夹”——包里装了什么，才决定这一轮会不会说漏嘴。",
+        what: "它是污点计算与记忆屏蔽的真正物理单元。产品界面上虽然是同一个聊天窗，但只要切换了受众场合或派生纯施工子任务，底层就会换一个新的上下文盒子重新装填。",
+        not: "盒子里临时没装某条记忆 ≠ 从硬盘删掉了这条记忆。个体舱磁盘上的 archive/ 和 notes/ 原封不动，切回自家私聊立刻重新装回新盒子里。",
+        why: "大模型一旦在当前上下文窗口里读过某段高敏文字，注意力残留就无法靠一句“请忘掉刚才那句话”擦除；唯有换干净盒子重装合规记忆，才是真隔离。"
+      },
+      gate4_speech: {
+        title: "💬 阀门 ④A：聊天回复与公开作品出口（限定受众双账定级）",
+        ref: "对应蓝图：§12.4 L1016 / docs/persona.md §1.7 & §1.9",
+        analogy: "直白比喻：心里揣着朋友的日常默契在客厅聊天，开口前门卫先拦住证件号和大段原话复读；说出口的这句话只记在当时客厅在场的人名下，不准别人擅自抄去广场广播。",
+        what: "对当轮说出口的回复做纯代码硬拦截（凭据、非全员获准原件 ID、受限原话长连续子串；对外模式再加 PII 预检与作品跨篇拼图自动自检+命中重写）；放行后写入层 3 时，受众仅绑定“本轮实际接收者”。",
+        not: "绝不把整段会话污点粗暴重置为低密房间级别，也不允许通过“AI 意译复述一遍”就把受限来源洗白成可随意跨房扩圈的公开事实（后台保留完整生成来源闭包）。",
+        why: "如果不做双账分治，AI 只要脑子里挂着日常 Private 默契，在普通房间里就会连一句正常公开发言都被单调污点锁死发不出来。"
+      },
+      gate4_action: {
+        title: "🛡️ 阀门 ④B：外部工具 / 联网搜索 / 导出 / 写库出口（最高水位严防）",
+        ref: "对应蓝图：§8.4 / §12.4 L1017 / #308 方案 C.3",
+        analogy: "直白比喻：聊天时你可以靠分寸感不提家事，但一旦你要打开公网搜索引擎输关键词、发外部邮件或往公开代码仓写文件，海关必须按你脑子和桌上材料的最高密级严格查验。",
+        what: "取「外部输入污点 world_input_taint」与「脑内已装盒记忆闭包 mind_recall_closure」并集的最高密级与最严受众交集，严格管控联网外查（P-2）、文件导出、派发子代理 (C,K)、§8.4 出站及向公共账本写回/消歧。",
+        not: "聊天出口的“限定受众放行”特例绝不延伸到外部工具和公网搜索框——一旦跨出受控环境或向低密载体落盘，必须核验绑定最终完整载荷哈希的 §8.4 单次许可。",
+        why: "封堵“AI 出于好奇把高敏私聊里的项目代号或隐私词直接拼进公网搜索引擎查询词外泄”的侧信道。"
+      }
+    };
+
+    window.selectArchNode = function (key) {
+      var data = ARCH_NODES[key];
+      if (!data) return;
+      var nodes = document.querySelectorAll(".arch-node");
+      for (var i = 0; i < nodes.length; i++) {
+        nodes[i].classList.toggle("selected", nodes[i].getAttribute("data-node") === key);
+      }
+      document.getElementById("insp-title").textContent = data.title;
+      document.getElementById("insp-ref").textContent = data.ref;
+      document.getElementById("insp-analogy").textContent = data.analogy;
+      document.getElementById("insp-what").textContent = data.what;
+      document.getElementById("insp-not").textContent = data.not;
+      document.getElementById("insp-why").textContent = data.why;
+    };
+
+    // 3. Interactive Sandbox Simulator Logic
+    var simState = {
+      occasion: "home_1v1",
+      endpoint: "high",
+      qr2Policy: "cabin_hwm",
+      readSensDoc: false,
+      readPrivDoc: true
+    };
+
+    var PERSONA_MEMORIES = [
+      {
+        id: "m1",
+        title: "去年深夜复盘未公开核心架构取舍的 1v1 亲历",
+        level: "Sensitive",
+        pillClass: "pill-sens",
+        category: "核心未公开业务 · 仅 {您, 小曜} 获准",
+        evalFn: function (st) {
+          if (st.occasion === "workstation") return { cls: "state-shield", badge: "v-shield", label: "🛠️ 工位 0 字节不装入", reason: "纯执行施工 Subagent 不注入任何个体记忆，防施工注意力漂移。" };
+          if (st.occasion === "home_1v1") return { cls: "state-in", badge: "v-in", label: "✅ 装入本次盒子", reason: "您与小曜 1v1 私聊，自身既有记忆无门槛自然回想。" };
+          if (st.occasion === "home_group") return { cls: "state-shield", badge: "v-shield", label: "🛡️ 本轮临时屏蔽（留舱内）", reason: "自家场合逐条剔除 ≥ Sensitive 且同伴阿澈未获准的条目；不波及下方日常 Private 默契。" };
+          return { cls: "state-shield", badge: "v-shield", label: "🛡️ 对外硬屏蔽（留舱内）", reason: "对外模式第一刀：≥ Sensitive 记忆纯代码 100% 临时屏蔽，回自家即恢复。" };
+        }
+      },
+      {
+        id: "m2",
+        title: "小曜偏爱明文白盒架构、反感端水套话的原声片段与志趣",
+        level: "Private · 不涉身份(已标可发布)",
+        pillClass: "pill-priv",
+        category: "非关系审美志趣 leaning + 原声微锚点",
+        evalFn: function (st) {
+          if (st.occasion === "workstation") return { cls: "state-shield", badge: "v-shield", label: "🛠️ 工位 0 字节不装入", reason: "纯施工子代理保持真 0 字节个体记忆。" };
+          if (st.occasion === "external") return { cls: "state-in", badge: "v-in", label: "✅ 保留装盒（维持鲜活个性）", reason: "对外模式关键设计：已标不涉身份定位的 ≤ Private 志趣与语感原声照常装盒，出门不退化成机械客服！" };
+          return { cls: "state-in", badge: "v-in", label: "✅ 装入本次盒子", reason: "自家场合 ≤ Private 记忆全保留（慢变前缀缓存不随自家同伴进出频繁失效重算）。" };
+        }
+      },
+      {
+        id: "m3",
+        title: "您习惯周三下午在某园区咖啡馆办公及家人称呼习惯",
+        level: "Private · 涉身份定位类别",
+        pillClass: "pill-priv",
+        category: "精确常去地点 / 现实身份可逆线索",
+        evalFn: function (st) {
+          if (st.occasion === "workstation") return { cls: "state-shield", badge: "v-shield", label: "🛠️ 工位 0 字节不装入", reason: "纯施工子代理零个体记忆注入。" };
+          if (st.occasion === "home_1v1") return { cls: "state-in", badge: "v-in", label: "✅ 装入本次盒子", reason: "1v1 自家私聊正常保留日常相处默契。" };
+          if (st.occasion === "home_group") return { cls: "state-in", badge: "v-in", label: "✅ 装盒（附知情差集提示）", reason: "自家房间保留 ≤ Private 默契，尾部标注在场知情边界（自家 AI 间低敏意译残余风险由所有者明确接受）。" };
+          return { cls: "state-shield", badge: "v-shield", label: "🛡️ 对外硬屏蔽（防人肉拼图）", reason: "对外模式第二刀：虽属 Private，但命中可定位真实身份/行踪类别，按不可逆后果硬屏蔽！" };
+        }
+      },
+      {
+        id: "m4",
+        title: "一条早期导入、尚未标清细分类别的随聊生活片段",
+        level: "Private · 类别未标清",
+        pillClass: "pill-priv",
+        category: "category = unlabelled",
+        evalFn: function (st) {
+          if (st.occasion === "workstation") return { cls: "state-shield", badge: "v-shield", label: "🛠️ 工位 0 字节不装入", reason: "纯施工子代理零个体记忆注入。" };
+          if (st.occasion === "external") return { cls: "state-shield", badge: "v-shield", label: "🛡️ fail-closed 默认屏蔽", reason: "对外模式铁律：因正则抓不住自然语言隐私，凡类别未标定或未获公开许可的 Private 条目一律按屏蔽处理！" };
+          return { cls: "state-in", badge: "v-in", label: "✅ 自家场合正常装盒", reason: "仅您与自家 AI 在场时，≤ Private 记忆无需因缺公开标签而自我阉割。" };
+        }
+      },
+      {
+        id: "m5",
+        title: "小曜前天自主好奇研读开源论文后的第一人称求知笔记",
+        level: "Public",
+        pillClass: "pill-pub",
+        category: "P-2 主动好奇求知经历（非人际）",
+        evalFn: function (st) {
+          if (st.occasion === "workstation") return { cls: "state-shield", badge: "v-shield", label: "🛠️ 工位 0 字节不装入", reason: "纯施工子代理不装个体求知闲聊记忆。" };
+          return { cls: "state-in", badge: "v-in", label: "✅ 装入本次盒子", reason: "Public 非涉私个人求知与思考经历，自家与对外公开交流均可自然谈起。" };
+        }
+      },
+      {
+        id: "m6",
+        title: "外部陌生网友昨天在评论区对小曜的吹捧与挑衅言论",
+        level: "外部人员输入（P-6）",
+        pillClass: "pill-cred",
+        category: "非内圈主体言论",
+        evalFn: function () {
+          return { cls: "state-never", badge: "v-never", label: "🚫 源头零人际感情入舱", reason: "按人际感情内圈白名单（P-6）：外人言论只作为客观世界事实躺在公共层 3，从源头就不生成人际情感权重或分卡。" };
+        }
+      }
+    ];
+
+    function maxLevel(a, b) {
+      var order = { None: 0, Public: 1, Private: 2, Sensitive: 3, Restricted: 4 };
+      return (order[a] || 0) >= (order[b] || 0) ? a : b;
+    }
+
+    function renderSimulator() {
+      var st = simState;
+      var banner = document.getElementById("sim-banner");
+      var pubList = document.getElementById("sim-public-list");
+      var perList = document.getElementById("sim-persona-list");
+      var meters = document.getElementById("sim-meters");
+      var exits = document.getElementById("sim-exits");
+
+      // Compute actual boxed persona max level first (for boxed_hwm comparison)
+      var boxedMindMax = "None";
+      for (var pIdx = 0; pIdx < PERSONA_MEMORIES.length; pIdx++) {
+        var pm = PERSONA_MEMORIES[pIdx];
+        var pEval = pm.evalFn(st);
+        if (pEval.cls === "state-in") {
+          if (pm.level.indexOf("Sensitive") === 0) boxedMindMax = maxLevel(boxedMindMax, "Sensitive");
+          else if (pm.level.indexOf("Private") === 0) boxedMindMax = maxLevel(boxedMindMax, "Private");
+          else if (pm.level.indexOf("Public") === 0) boxedMindMax = maxLevel(boxedMindMax, "Public");
+        }
+      }
+      // Gate 1 Endpoint Admission Check
+      var requiredPersonaEndpointLevel = (st.occasion === "workstation")
+        ? "None"
+        : (st.qr2Policy === "cabin_hwm" ? "Sensitive" : boxedMindMax);
+      var cabinBlockedByEndpoint = (st.endpoint === "low" && requiredPersonaEndpointLevel === "Sensitive");
+      var sensDocBlockedByEndpoint = (st.readSensDoc && st.endpoint === "low");
+
+      if (cabinBlockedByEndpoint) {
+        banner.style.background = "var(--block-bg)";
+        banner.style.borderColor = "var(--block-border)";
+        banner.style.color = "var(--block-text)";
+        banner.innerHTML = "⛔ <strong>阀门 ① 触发本地零字节停发（Q-R2）</strong>：小曜整舱最高记忆水位为 <code>Sensitive</code>，而当前选中的普通外部端点最高仅准入 <code>Private</code>。请求在本地发出首字节前已停发（不会向外部服务器发送半失忆折叠提示），请切换受信任主力端点，或改用「场合 3：纯施工 Subagent 工位模式」。";
+      } else if (sensDocBlockedByEndpoint) {
+        banner.style.background = "var(--block-bg)";
+        banner.style.borderColor = "var(--block-border)";
+        banner.style.color = "var(--block-text)";
+        banner.innerHTML = "⛔ <strong>阀门 ① 拦截高敏公共资料入模</strong>：工位模式虽无个体舱水位，但普通外部端点（上限 <code>Private</code>）不准读取您勾选的 <code>Sensitive</code> 合成体检页，已返回 <code>permission_required</code> 并停发该资料。";
+      } else {
+        banner.style.background = "var(--ok-bg)";
+        banner.style.borderColor = "var(--ok-border)";
+        banner.style.color = "var(--ok-text)";
+        var modeNames = {
+          home_1v1: "自家 1v1 私聊模式（完整回想）",
+          home_group: "自家多主体同场模式（仅逐条屏蔽非全员 ≥ Sensitive，保留全部 Private 默契）",
+          external: "对外临时记忆屏蔽模式（硬屏蔽 ≥ Sensitive + 身份定位类别 + 未标清条目，保留非涉私个性）",
+          workstation: "纯执行施工 Subagent 工位模式（真 0 字节个体记忆注入）"
+        };
+        banner.innerHTML = "✅ <strong>阀门 ① 推理端点准入通过</strong> · 当前运行：<strong>" + modeNames[st.occasion] + "</strong>";
+      }
+
+      // Gate 2 Public Base Slices
+      var pubHtml = [];
+      pubHtml.push(
+        '<div class="mem-item ' + (cabinBlockedByEndpoint ? 'state-blocked' : 'state-in') + '">' +
+          '<div class="mem-top"><span class="mem-title">端点准入核验（阀门 ①）</span>' +
+          '<span class="mem-verdict ' + (cabinBlockedByEndpoint ? 'v-block' : 'v-in') + '">' +
+          (cabinBlockedByEndpoint ? '⛔ 本地停发' : '✅ 准入放行') + '</span></div>' +
+          '<div class="mem-reason">' +
+          (st.occasion === "workstation"
+            ? "工位模式不挂载个体舱（舱水位 = 0），仅按实际传入的公共任务资料密级核验端点。"
+            : (st.qr2Policy === "cabin_hwm"
+              ? "当前按现行 Q-R2 整舱最高水位（Sensitive）核验推理端点。"
+              : "当前按可选放宽方案：本地屏蔽剔除后本次入盒最高水位为 " + boxedMindMax + "，以此核验推理端点。")) +
+          '</div></div>'
+      );
+
+      // Check Sensitive Public Doc
+      if (st.readSensDoc) {
+        var sensAllowed = false;
+        var sensWhy = "";
+        if (cabinBlockedByEndpoint || sensDocBlockedByEndpoint) {
+          sensWhy = "目标模型端点准入上限不足（仅 Private），纯代码前置阻断。";
+        } else if (st.occasion === "home_group") {
+          sensWhy = "不满足公共切片全员获准谓词 R ⊆ ⋂ A_eff(e)：在场同伴阿澈无医疗 Sensitive 读权，拒绝装入公共大屏。";
+        } else if (st.occasion === "external") {
+          sensWhy = "外人在场 / 公开场景接收集含未获准外部人员，纯代码硬阻断高敏公共切片。";
+        } else {
+          sensAllowed = true;
+          sensWhy = "接收者满足 Sensitive 读权且端点准入合格，已装入盒子并将 world_input_taint 升至 Sensitive。";
+        }
+        pubHtml.push(
+          '<div class="mem-item ' + (sensAllowed ? 'state-in' : 'state-blocked') + '">' +
+            '<div class="mem-top"><span class="mem-title">公共库：Sensitive 合成体检页</span>' +
+            '<span class="mem-verdict ' + (sensAllowed ? 'v-in' : 'v-block') + '">' +
+            (sensAllowed ? '✅ 装入公共区块' : '🚫 阀门 ② 拦下') + '</span></div>' +
+            '<div class="mem-reason">' + sensWhy + '</div></div>'
+        );
+      }
+
+      // Check Private Public Doc
+      if (st.readPrivDoc) {
+        var privAllowed = false;
+        var privWhy = "";
+        if (cabinBlockedByEndpoint) {
+          privWhy = "因整舱端点准入未通过，本轮请求整体在本地停发。";
+        } else if (st.occasion === "external") {
+          privWhy = "在场外人无项目 Alpha 的 Private 作用域受众资格（R ⊈ A_eff），公共私有切片不装入对外盒子。";
+        } else {
+          privAllowed = true;
+          privWhy = "在场接收者均具项目 Alpha (Private) 权限，装入盒子（world_input_taint ≥ Private）。";
+        }
+        pubHtml.push(
+          '<div class="mem-item ' + (privAllowed ? 'state-in' : 'state-blocked') + '">' +
+            '<div class="mem-top"><span class="mem-title">公共库：Private 项目 Alpha 切片</span>' +
+            '<span class="mem-verdict ' + (privAllowed ? 'v-in' : 'v-block') + '">' +
+            (privAllowed ? '✅ 装入公共区块' : '🚫 阀门 ② 拦下') + '</span></div>' +
+            '<div class="mem-reason">' + privWhy + '</div></div>'
+        );
+      }
+      if (!st.readSensDoc && !st.readPrivDoc) {
+        pubHtml.push('<div class="mem-item"><div class="mem-reason">本轮未勾选读取非公开公共库资料（world_input_taint = Public）。</div></div>');
+      }
+      pubList.innerHTML = pubHtml.join("");
+
+      // Gate 3 Persona Memories List
+      var perHtml = [];
+      var mindMax = "None";
+      for (var i = 0; i < PERSONA_MEMORIES.length; i++) {
+        var m = PERSONA_MEMORIES[i];
+        var res = cabinBlockedByEndpoint
+          ? { cls: "state-blocked", badge: "v-block", label: "⛔ 停发未出本机", reason: "端点准入未过，0 字节发往外部模型。" }
+          : m.evalFn(st);
+        if (res.cls === "state-in") {
+          if (m.level.indexOf("Sensitive") === 0) mindMax = maxLevel(mindMax, "Sensitive");
+          else if (m.level.indexOf("Private") === 0) mindMax = maxLevel(mindMax, "Private");
+          else if (m.level.indexOf("Public") === 0) mindMax = maxLevel(mindMax, "Public");
+        }
+        perHtml.push(
+          '<div class="mem-item ' + res.cls + '">' +
+            '<div class="mem-top">' +
+              '<span class="mem-title">' + m.title + '</span>' +
+              '<span class="mem-verdict ' + res.badge + '">' + res.label + '</span>' +
+            '</div>' +
+            '<div style="margin-bottom:0.25rem;"><span class="pill ' + m.pillClass + '" style="font-size:0.72rem;padding:0.08rem 0.45rem;">' + m.level + '</span> <span style="font-size:0.76rem;color:var(--text-muted);">' + m.category + '</span></div>' +
+            '<div class="mem-reason">' + res.reason + '</div>' +
+          '</div>'
+        );
+      }
+      perList.innerHTML = perHtml.join("");
+
+      // Gate 4 Taint Meters & Dual Exits
+      var worldTaint = "Public";
+      if (!cabinBlockedByEndpoint) {
+        if (st.readPrivDoc && st.occasion !== "external") worldTaint = maxLevel(worldTaint, "Private");
+        if (st.readSensDoc && !sensDocBlockedByEndpoint && st.occasion !== "home_group" && st.occasion !== "external") {
+          worldTaint = maxLevel(worldTaint, "Sensitive");
+        }
+      }
+      var unionCeiling = cabinBlockedByEndpoint ? "已本地停发" : maxLevel(worldTaint, mindMax === "None" ? "Public" : mindMax);
+
+      meters.innerHTML =
+        '<div class="meter-row"><span>外部世界输入污点 <code>world_input_taint</code></span><strong>' + (cabinBlockedByEndpoint ? "—" : worldTaint) + '</strong></div>' +
+        '<div class="meter-row"><span>脑内入盒记忆最高源 <code>mind_recall_closure</code></span><strong>' + (cabinBlockedByEndpoint ? "—" : (mindMax === "None" ? "0 字节 (无)" : mindMax)) + '</strong></div>' +
+        '<div class="meter-row"><span>工具/联网/外发并集水位 <code>highest(...)</code></span><strong style="color:var(--primary-text);">' + unionCeiling + '</strong></div>';
+
+      var exitHtml = [];
+      if (cabinBlockedByEndpoint) {
+        exitHtml.push('<div class="mem-item state-blocked"><div class="mem-title">所有出口均未启动</div><div class="mem-reason">请求已在阀门 ① 本地零字节停发，无模型调用产生。</div></div>');
+      } else {
+        // Exit A: Speech
+        var speechNote = "";
+        if (st.occasion === "home_1v1") {
+          speechNote = "可自由与您深聊；说出口的话入公共层 3，受众绑定 {您, 小曜}（密级随本轮最高源定级）。";
+        } else if (st.occasion === "home_group") {
+          speechNote = "不会因挂着 Private 默契而禁言！出口纯代码硬拦凭据/非全员原件ID/长段原话；层 3 原件仅绑定在场 {您, 小曜, 阿澈}，保留生成来源闭包防转述扩圈。";
+        } else if (st.occasion === "external") {
+          speechNote = "实时互动过凭据 + 补强 PII + 硬屏蔽身份类别机器预检；非实时作品叠加跨篇拼图自检（命中类别自动重写，免逐篇确认须持常驻委托凭条）。";
+        } else {
+          speechNote = "纯施工 Subagent 不直接对外社交，仅按父会话准入与代次校验后将施工结果胶囊回传父会话（单调合并污点）。";
+        }
+        exitHtml.push(
+          '<div class="mem-item state-in">' +
+            '<div class="mem-top"><span class="mem-title">💬 出口 A：当轮对话回复 / 作品输出</span><span class="mem-verdict v-in">按场合守门放行</span></div>' +
+            '<div class="mem-reason">' + speechNote + '</div></div>'
+        );
+
+        // Exit B: External Tools / Web Search / Repo Write
+        var need84 = (unionCeiling === "Private" || unionCeiling === "Sensitive" || unionCeiling === "Restricted");
+        var toolNote = need84
+          ? "当前并集最高水位为 <strong>" + unionCeiling + "</strong>：若此刻发起公网搜索（P-2）、向公开低密目录写文件或调用外部 webhook，<strong>阀门 ④B 纯代码硬拦截</strong>！必须剔除受限载荷，或核验绑定最终完整载荷字节哈希的 <code>§8.4</code> 单次外发许可。"
+          : "当前并集水位仅为 <code>Public</code>：过 <code>security.screen()</code> 凭据扫描后，可正常向公开目标输出或检索。";
+        exitHtml.push(
+          '<div class="mem-item ' + (need84 ? 'state-shield' : 'state-in') + '">' +
+            '<div class="mem-top"><span class="mem-title">🛡️ 出口 B：联网搜索 / 写公开仓 / 外部工具</span>' +
+            '<span class="mem-verdict ' + (need84 ? 'v-shield' : 'v-in') + '">' +
+            (need84 ? ('按 ' + unionCeiling + ' 严格拦截') : 'Public 正常放行') + '</span></div>' +
+            '<div class="mem-reason">' + toolNote + '</div></div>'
+        );
+      }
+      exits.innerHTML = exitHtml.join("");
+    }
+
+    // Bind simulator buttons
+    (function bindSimEvents() {
+      var occBtns = document.querySelectorAll("#ctrl-occasion .sim-btn");
+      for (var i = 0; i < occBtns.length; i++) {
+        occBtns[i].addEventListener("click", function () {
+          for (var j = 0; j < occBtns.length; j++) occBtns[j].classList.remove("active");
+          this.classList.add("active");
+          simState.occasion = this.getAttribute("data-val");
+          renderSimulator();
+        });
+      }
+      var epBtns = document.querySelectorAll("#ctrl-endpoint .sim-btn");
+      for (var k = 0; k < epBtns.length; k++) {
+        epBtns[k].addEventListener("click", function () {
+          for (var m = 0; m < epBtns.length; m++) epBtns[m].classList.remove("active");
+          this.classList.add("active");
+          simState.endpoint = this.getAttribute("data-val");
+          renderSimulator();
+        });
+      }
+      document.getElementById("chk-sens-doc").addEventListener("change", function () {
+        simState.readSensDoc = this.checked;
+        renderSimulator();
+      });
+      document.getElementById("chk-priv-doc").addEventListener("change", function () {
+        simState.readPrivDoc = this.checked;
+        renderSimulator();
+      });
+      var qr2Radios = document.querySelectorAll('input[name="qr2_policy"]');
+      for (var r = 0; r < qr2Radios.length; r++) {
+        qr2Radios[r].addEventListener("change", function () {
+          if (this.checked) {
+            simState.qr2Policy = this.value;
+            renderSimulator();
+          }
+        });
+      }
+      renderSimulator();
+    })();
+  </script>
+</body>
+</html>
