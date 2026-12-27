@@ -1,14 +1,53 @@
 """只用全新普通合成目录，不触真实宿主/数据或未获准探针。"""
+from contextlib import nullcontext
 from pathlib import Path
+import subprocess
+import sys
+from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 from memorystrata.harness_plugins import encode_startup
+from tools import accept_engine_e2e as e2e
 from tools.accept_engine_e2e import (HOSTS, NATIVE_TEXT, NOT_RUN, SCOPE, Trial, accept, capture_fixture,
                                      check_A_boundary_reply, check_native_capture_reply,
                                      check_navigation_reply, check_stop_reply, startup_fixture)
 
 
 class EngineE2E(unittest.TestCase):
+    def test_short_lived_child_arguments_by_platform(self):
+        # 只观察三处调用的实参，不执行构建、引擎、宿主或嵌入的驱动脚本。
+        for name, flags in (("posix", {}), ("nt", {"creationflags": mock.sentinel.no_window})):
+            with (self.subTest(platform=name),
+                  mock.patch.object(e2e, "os", SimpleNamespace(name=name)),
+                  mock.patch.object(subprocess, "CREATE_NO_WINDOW", mock.sentinel.no_window, create=True),
+                  mock.patch.object(subprocess, "run", autospec=True) as run):
+                base = Path("synthetic-fixture").resolve()
+                program = base / "memorystrata.pyz"
+                run.return_value = subprocess.CompletedProcess([], 0)
+                with (mock.patch.object(e2e, "TemporaryDirectory", return_value=nullcontext(str(base))),
+                      mock.patch.object(Path, "is_file", return_value=True), mock.patch.object(Path, "mkdir"),
+                      e2e.trial() as fixture):
+                    run.assert_called_once_with(
+                        [sys.executable, "-I", str(e2e.ROOT / "tools" / "build_zipapp.py"), str(program)],
+                        cwd=base, capture_output=True, timeout=e2e.COMMAND_TIMEOUT, check=False, **flags)
+
+                run.reset_mock()
+                run.return_value = subprocess.CompletedProcess([], 7, b'{"sample": 1}\n', b"")
+                self.assertEqual(fixture.reply("fixture", "sample", 2, payload=b"input"), (7, {"sample": 1}))
+                run.assert_called_once_with([sys.executable, "-I", str(program), "sample", "2"],
+                                            input=b"input", capture_output=True, cwd=base,
+                                            timeout=e2e.COMMAND_TIMEOUT, check=False, **flags)
+
+                run.reset_mock()
+                fixture.exports = 3
+                evidence = {"scope": "ordinary_in_process_package"}
+                run.return_value = subprocess.CompletedProcess([], 0, b'{"scope":"ordinary_in_process_package"}', b"")
+                self.assertEqual(e2e._run_packaged_scenario(fixture), evidence)
+                run.assert_called_once_with(
+                    [sys.executable, "-I", "-c", mock.ANY, str(program), str(Path(e2e.__file__).resolve()),
+                     str(base), "3"], cwd=base, capture_output=True, timeout=150, **flags)
+
     def test_actual_portable_preparation(self):
         result = accept(preparation_only=True)
         self.assertEqual(result["result"], "prepared")
