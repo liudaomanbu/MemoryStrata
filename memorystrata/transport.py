@@ -132,6 +132,8 @@ class RPC:
                                  "memory_mount_check": "ready"}
             result = {"content": [{"type": "text", "text": stable(reply).decode()}],
                       "isError": (reply.get("status") in ("denied", "budget_exceeded") or
+                                  (name in ("memory_capture", "memory_suggest") and
+                                   reply.get("status") == "unavailable") or
                                   (name in extension_success and reply.get("status") != extension_success[name]) or
                                   (name in ("memory_health", "memory_triage") and
                                    reply.get("status") not in ("verified", "review_only")))}

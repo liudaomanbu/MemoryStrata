@@ -169,6 +169,8 @@ def intake(w, scope, *, path, external, edition="v1", level=None, inspection=Non
                         "source or workspace changed after preview")
                 answer = c.gate.collect(c.session, scope, external, original, edition=edition,
                                         context=context, targets=plan.get("targets"))
+                if answer["status"] == "unavailable":
+                    raise Invalid("storage unavailable; outcome unknown")
                 require(answer["status"] == "received", "source identity reused or intake refused")
                 return answer
         finally:
