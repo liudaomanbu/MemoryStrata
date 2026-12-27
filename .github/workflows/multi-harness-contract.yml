@@ -1,56 +1,118 @@
 {
   "name": "多宿主配置与 stdio MCP 交接契约（合成，不含外部宿主）",
   "on": {
-    "pull_request": {
-      "paths": [
-        ".github/workflows/multi-harness-contract.yml",
-        "memorystrata/**",
-        "tools/build_zipapp.py",
-        "tools/accept_project.py",
-        "tools/accept_cross_harness.py",
-        "tests/test_multi_harness.py",
-        "tests/test_multi_harness_ci.py",
-        "docs/harness-ci.md",
-        "docs/harness-adapters.md",
-        "LICENSE"
-      ]
-    },
+    "pull_request": {},
     "push": {
-      "branches": ["main"],
-      "paths": [
-        ".github/workflows/multi-harness-contract.yml",
-        "memorystrata/**",
-        "tools/build_zipapp.py",
-        "tools/accept_project.py",
-        "tools/accept_cross_harness.py",
-        "tests/test_multi_harness.py",
-        "tests/test_multi_harness_ci.py",
-        "docs/harness-ci.md",
-        "docs/harness-adapters.md",
-        "LICENSE"
+      "branches": [
+        "main"
       ]
     },
     "workflow_dispatch": {}
   },
-  "permissions": {"contents": "read"},
+  "permissions": {
+    "contents": "read"
+  },
   "jobs": {
+    "scope": {
+      "name": "scope / multi-harness",
+      "runs-on": "ubuntu-latest",
+      "timeout-minutes": 5,
+      "outputs": {
+        "run_required": "${{ steps.scope.outputs.run_required }}"
+      },
+      "steps": [
+        {
+          "uses": "actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803",
+          "with": {
+            "persist-credentials": false,
+            "fetch-depth": 0
+          }
+        },
+        {
+          "uses": "actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1",
+          "with": {
+            "python-version": "3.11"
+          }
+        },
+        {
+          "name": "Determine applicable checks",
+          "id": "scope",
+          "env": {
+            "EVENT_NAME": "${{ github.event_name }}",
+            "PR_BASE": "${{ github.event.pull_request.base.sha }}",
+            "PUSH_BEFORE": "${{ github.event.before }}",
+            "PR_HEAD": "${{ github.event.pull_request.head.sha }}"
+          },
+          "run": "python - <<'SCOPE'\nimport os\nimport subprocess\n\n# These are the exact positive path patterns from this workflow's former\n# paths filters: literal paths and recursive directory prefixes.\nEXACT_PATHS = ('.github/workflows/multi-harness-contract.yml', 'tools/build_zipapp.py', 'tools/accept_project.py', 'tools/accept_cross_harness.py', 'tests/test_multi_harness.py', 'tests/test_multi_harness_ci.py', 'docs/harness-ci.md', 'docs/harness-adapters.md', 'LICENSE')\nPREFIX_PATHS = ('memorystrata/',)\nHEX = frozenset(\"0123456789abcdef\")\nMODES = {\"000000\", \"100644\", \"100755\", \"120000\", \"160000\"}\n\ndef oid(value):\n    return (isinstance(value, str) and len(value) in (40, 64)\n            and set(value.lower()) <= HEX and set(value) != {\"0\"})\n\ndef diff_paths(raw):\n    \"\"\"Decode the entire original NUL-separated raw diff or return unknown.\"\"\"\n    if not isinstance(raw, bytes):\n        return None\n    if not raw:\n        return ()\n    if not raw.endswith(b\"\\0\"):\n        return None\n    parts = raw.split(b\"\\0\")[:-1]\n    if len(parts) % 2:\n        return None\n    paths = []\n    for index in range(0, len(parts), 2):\n        try:\n            header = parts[index].decode(\"ascii\", errors=\"strict\")\n            path = parts[index + 1].decode(\"utf-8\", errors=\"strict\")\n        except UnicodeDecodeError:\n            return None\n        if not header.startswith(\":\"):\n            return None\n        fields = header[1:].split(\" \")\n        if len(fields) != 5:\n            return None\n        old_mode, new_mode, old_oid, new_oid, status = fields\n        if (old_mode not in MODES or new_mode not in MODES\n                or status not in {\"A\", \"D\", \"M\", \"T\"}):\n            return None\n        if len(old_oid) not in (40, 64) or len(old_oid) != len(new_oid):\n            return None\n        if not (set(old_oid) <= HEX and set(new_oid) <= HEX):\n            return None\n        old_absent, new_absent = old_mode == \"000000\", new_mode == \"000000\"\n        if ((old_absent, new_absent) != {\n                \"A\": (True, False), \"D\": (False, True),\n                \"M\": (False, False), \"T\": (False, False)}[status]\n                or old_absent != (set(old_oid) == {\"0\"})\n                or new_absent != (set(new_oid) == {\"0\"})):\n            return None\n        if (not path or any(part in {\"\", \".\", \"..\"} for part in path.split(\"/\"))\n                or \"\\\\\" in path or any(ord(ch) < 32 for ch in path)):\n            return None\n        paths.append(path)\n    if len(set(paths)) != len(paths):\n        return None\n    return tuple(paths)\n\ndef applies(paths):\n    # Unknown evidence never exempts a heavy job.\n    if paths is None:\n        return True\n    return any(path in EXACT_PATHS or path.startswith(PREFIX_PATHS) for path in paths)\n\ndef read_diff(base, head):\n    try:\n        proc = subprocess.run(\n            [\"git\", \"diff\", \"--raw\", \"--no-abbrev\", \"--no-renames\", \"-z\", base, head, \"--\"],\n            capture_output=True,\n        )\n    except OSError:\n        return None\n    return diff_paths(proc.stdout) if proc.returncode == 0 else None\n\ndef read_merge_base(base, head):\n    try:\n        proc = subprocess.run([\"git\", \"merge-base\", \"--all\", \"--\", base, head],\n                              capture_output=True)\n        if proc.returncode != 0 or not isinstance(proc.stdout, bytes):\n            return None\n        bases = proc.stdout.decode(\"ascii\", errors=\"strict\").splitlines()\n    except (OSError, UnicodeDecodeError):\n        return None\n    # A missing or ambiguous merge base is not evidence for skipping.\n    if len(bases) != 1 or not oid(bases[0]):\n        return None\n    return bases[0]\n\ndef pr_applies(base, head):\n    if not oid(base) or not oid(head):\n        return True\n    # Preserve the exact preview delta AND the original GitHub paths filter's\n    # three-dot topic delta. A path changed independently on the base may be\n    # absent from the preview even though it was in the original topic delta.\n    preview = read_diff(base, \"HEAD\")\n    if preview is None:\n        return True\n    common = read_merge_base(base, head)\n    if common is None:\n        return True\n    topic = read_diff(common, head)\n    return applies(preview) or applies(topic)\n\ndef main():\n    event = os.environ.get(\"EVENT_NAME\", \"\")\n    run_required = True\n    if event == \"pull_request\":\n        run_required = pr_applies(os.environ.get(\"PR_BASE\", \"\"),\n                                  os.environ.get(\"PR_HEAD\", \"\"))\n    elif event == \"push\":\n        base = os.environ.get(\"PUSH_BEFORE\", \"\")\n        if oid(base):\n            run_required = applies(read_diff(base, \"HEAD\"))\n    with open(os.environ[\"GITHUB_OUTPUT\"], \"a\", encoding=\"utf-8\") as out:\n        out.write(f\"run_required={'true' if run_required else 'false'}\\n\")\n    print(f\"run_required={'true' if run_required else 'false'}\")\n\nif __name__ == \"__main__\":\n    main()\nSCOPE"
+        }
+      ]
+    },
     "handoff": {
       "name": "Claude Code / Antigravity 配置契约（合成） / ${{ matrix.os }}",
       "strategy": {
         "fail-fast": false,
-        "matrix": {"os": ["ubuntu-latest", "macos-15-intel", "windows-latest"]}
+        "matrix": {
+          "os": [
+            "ubuntu-latest",
+            "macos-15-intel",
+            "windows-latest"
+          ]
+        }
       },
       "runs-on": "${{ matrix.os }}",
       "timeout-minutes": 15,
       "steps": [
-        {"uses": "actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803",
-         "with": {"persist-credentials": false}},
-        {"uses": "actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1",
-         "with": {"python-version": "3.11"}},
-        {"name": "构建当前检出的标准便携包",
-         "run": "python -I tools/build_zipapp.py dist/memorystrata.pyz"},
-        {"name": "用同一个便携包执行双配置、独立 stdio 进程交接",
-         "run": "python -I tools/accept_cross_harness.py --program dist/memorystrata.pyz"}
+        {
+          "uses": "actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803",
+          "with": {
+            "persist-credentials": false
+          }
+        },
+        {
+          "uses": "actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1",
+          "with": {
+            "python-version": "3.11"
+          }
+        },
+        {
+          "name": "构建当前检出的标准便携包",
+          "run": "python -I tools/build_zipapp.py dist/memorystrata.pyz"
+        },
+        {
+          "name": "用同一个便携包执行双配置、独立 stdio 进程交接",
+          "run": "python -I tools/accept_cross_harness.py --program dist/memorystrata.pyz"
+        }
+      ],
+      "needs": [
+        "scope"
+      ],
+      "if": "needs.scope.outputs.run_required == 'true'"
+    },
+    "required": {
+      "name": "required / multi-harness",
+      "needs": [
+        "scope",
+        "handoff"
+      ],
+      "if": "always()",
+      "runs-on": "ubuntu-latest",
+      "timeout-minutes": 5,
+      "steps": [
+        {
+          "uses": "actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1",
+          "with": {
+            "python-version": "3.11"
+          }
+        },
+        {
+          "name": "Verify applicable checks",
+          "env": {
+            "SCOPE_RESULT": "${{ needs.scope.result }}",
+            "RUN_REQUIRED": "${{ needs.scope.outputs.run_required }}",
+            "TEST_RESULT": "${{ needs.handoff.result }}"
+          },
+          "run": "python - <<'GATE'\nimport os\n\ndef gate_result(prerequisite, required, result):\n    if prerequisite != \"success\":\n        return 1, \"required gate failed: preflight/scope did not succeed\"\n    if required == \"true\" and result == \"success\":\n        return 0, \"applicable checks passed\"\n    if required == \"false\" and result == \"skipped\":\n        return 0, \"not-applicable: scope proved no work required\"\n    return 1, \"required gate failed: missing, failed, or inconsistent result\"\n\ndef main():\n    code, message = gate_result(\n        os.environ.get(\"SCOPE_RESULT\", \"\"),\n        os.environ.get(\"RUN_REQUIRED\", \"\"),\n        os.environ.get(\"TEST_RESULT\", \"\"),\n    )\n    print(message)\n    return code\n\nif __name__ == \"__main__\":\n    raise SystemExit(main())\nGATE"
+        }
       ]
     }
   }
