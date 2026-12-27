@@ -409,7 +409,11 @@ def _hook(args, stream):
     try:
         registered = engine_service.binding_registered(
             args.home, args.binding_id, host=args.host, scope=args.scope)
-    except engine_service.EngineUnavailable:
+    except engine_service.EngineUnavailable as exc:
+        # This is the preflight only: no business RPC has been sent.
+        # Use fixed public states, not a false "not registered" or raw error.
+        if exc.code in ("busy", "timeout"):
+            return {"status": "busy"}
         raise Unavailable("engine_unavailable") from None
     if registered is not True:
         raise Unavailable("trusted_native_binding_required")
