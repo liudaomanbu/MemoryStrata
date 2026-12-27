@@ -31,188 +31,242 @@ def workflow_classifier():
     return scope
 
 
-def change(status, path, modes=None):
-    if modes is None:
-        modes = {"A": ("000000", "100644"), "M": ("100644", "100644"),
-                 "D": ("100644", "000000")}.get(status, ("100644", "100644"))
-    old, new = modes
-    old_oid = "0" * 40 if old == "000000" else "a" * 40
-    new_oid = "0" * 40 if new == "000000" else "b" * 40
-    return f":{old} {new} {old_oid} {new_oid} {status}\x00{path}\x00".encode("utf-8")
+def change(status, path, modes=None, *, old_oid=None, new_oid=None):
+    old, new = modes or {"A": ("000000", "100644"), "D": ("100644", "000000")}.get(
+        status, ("100644", "100644"))
+    oo = old_oid if old_oid is not None else ("0" if old == "000000" else "a") * 40
+    no = new_oid if new_oid is not None else ("0" if new == "000000" else "b") * 40
+    return f":{old} {new} {oo} {no} {status}\0{path}\0".encode()
 
 
-def tree(*files):
-    # Produce the same shape as ls-tree -r -t --name-only -z: original
-    # entries include parents as well as leaves. This is fixture data,
-    # not a second implementation of the decision rule.
-    entries = set()
+def tree(*files, side="b"):
+    entries = {}
     for path in files:
-        pieces = path.split("/")
-        entries.update("/".join(pieces[:end]) for end in range(1, len(pieces) + 1))
-    return b"".join(item.encode("utf-8") + b"\0" for item in sorted(entries))
+        parts = path.split("/")
+        for end in range(1, len(parts)):
+            entries["/".join(parts[:end])] = ("040000", "tree", "c" * 40)
+        entries[path] = ("100644", "blob", side * 40)
+    return b"".join(f"{m} {t} {oid}\t{p}\0".encode()
+                    for p, (m, t, oid) in sorted(entries.items()))
+
+
+def old(*files):
+    return tree(*files, side="a")
+
+
+def skill(key):
+    return f"---\nname: {key}\ndescription: synthetic example\n---\nPractice.\n".encode()
 
 
 class DocGate(TestCase):
     @classmethod
     def setUpClass(cls):
         cls.scope = workflow_classifier()
-        cls.classify = staticmethod(cls.scope["is_pure_ordinary_docs_diff"])
+
+    def classify(self, raw, before, after):
+        records, complete = self.scope["changes"](raw)
+        return self.scope["docs_only"](records, complete, before, after)
+
+    def _run_preflight(self, diff, before, after, *, event="pull_request", base="a" * 40,
+                       fail_tree=None, fail_diff=False, blobs=None, sizes=None, error=False):
+        calls = []
+        blobs = {} if blobs is None else blobs
+        def git(args, *, capture_output):
+            self.assertTrue(capture_output)
+            calls.append(args)
+            if args[1] == "diff":
+                self.assertEqual(args, ["git", "diff", "--raw", "--no-abbrev",
+                                        "--no-renames", "-z", base, "HEAD"])
+                rc, data = int(fail_diff), diff
+            elif args[1] == "ls-tree":
+                self.assertEqual(args[:-1], ["git", "ls-tree", "--full-tree", "-r", "-t", "-z"])
+                self.assertIn(args[-1], (base, "HEAD"))
+                rc, data = int(args[-1] == fail_tree), before if args[-1] == base else after
+            else:
+                kind, oid = args[2:]
+                self.assertEqual(args[:2], ["git", "cat-file"])
+                self.assertIn(kind, ("-s", "blob"))
+                rc, data = int(oid not in blobs), blobs.get(oid, b"")
+                if kind == "-s":
+                    data = (sizes or {}).get(oid, f"{len(data)}\n".encode())
+            return SimpleNamespace(returncode=rc, stdout=data)
+        output, printed = mock.mock_open(), StringIO()
+        env = {"EVENT_NAME": event, "PR_BASE": base, "PUSH_BEFORE": base,
+               "GITHUB_OUTPUT": "synthetic-output"}
+        with mock.patch.dict(self.scope, {"subprocess": SimpleNamespace(run=git), "open": output}), \
+                mock.patch.dict(os.environ, env, clear=True), redirect_stdout(printed):
+            if error:
+                with self.assertRaisesRegex(SystemExit, r"^preflight: (incomplete guidance object evidence|invalid guidance blob or format)$"):
+                    self.scope["main"]()
+                output.assert_not_called()
+                self.assertEqual(printed.getvalue(), "")
+            else:
+                self.scope["main"]()
+        sink = output.return_value.__enter__.return_value
+        return "".join(call.args[0] for call in sink.write.call_args_list), calls
 
     def test_original_ordinary_new_modified_deleted_and_chinese_paths(self):
-        raw = (change("M", "README.md") + change("A", "docs/指南 中文.md")
-               + change("D", "docs/sub/old.md"))
         self.assertTrue(self.classify(
-            raw, tree("README.md", "docs/sub/old.md", "docs/ref.md"),
+            change("M", "README.md") + change("A", "docs/指南 中文.md") + change("D", "docs/sub/old.md"),
+            old("README.md", "docs/sub/old.md", "docs/ref.md"),
             tree("README.md", "docs/指南 中文.md", "docs/ref.md")))
-        self.assertTrue(self.classify(
-            change("A", "README.md"), b"", tree("README.md")))
-        self.assertTrue(self.classify(
-            change("D", "README.md"), tree("README.md"), b""))
+        self.assertTrue(self.classify(change("A", "README.md"), b"", tree("README.md")))
+        self.assertTrue(self.classify(change("D", "README.md"), old("README.md"), b""))
 
-    def test_a1_both_original_sides_of_moves_must_be_ordinary(self):
-        def move(old, new):
-            return self.classify(change("D", old) + change("A", new),
-                                 tree(old), tree(new))
-        self.assertTrue(move("docs/a/intro.md", "docs/b/intro.md"))
-        self.assertTrue(move("README.md", "docs/intro.md"))
-        for old, new in (
-            ("handbook/ref.md", "docs/ref.md"),
-            ("docs/ref.md", "handbook/ref.md"),
-            ("docs/AGENTS.md", "docs/ref.md"),
-            ("docs/ref.md", "docs/sub/SkIlL.md"),
-            ("docs/ref.md", "docs/Collaboration.md"),
-            ("docs/ref.md", "docs/ref.txt"),
+    def test_a1_both_original_sides_of_moves_must_be_allowed(self):
+        for src, dst, expected in (
+            ("docs/a/intro.md", "docs/b/intro.md", True), ("README.md", "docs/intro.md", True),
+            ("AGENTS.md", "docs/intro.md", True), ("skills/topic/SKILL.md", "docs/intro.md", True),
+            ("handbook/ref.md", "docs/ref.md", False), ("docs/ref.md", "handbook/ref.md", False),
+            ("docs/AGENTS.md", "docs/ref.md", False), ("docs/ref.md", "docs/sub/SkIlL.md", False),
+            ("docs/ref.md", "docs/Collaboration.md", False), ("docs/ref.md", "docs/ref.txt", False),
         ):
-            with self.subTest(old=old, new=new):
-                self.assertFalse(move(old, new))
+            with self.subTest(src=src, dst=dst):
+                result, calls = self._run_preflight(change("D", src) + change("A", dst),
+                                                    old(src), tree(dst))
+                self.assertEqual(result, "run_matrix=false\n" if expected else "run_matrix=true\n")
+                self.assertNotIn("cat-file", [c[1] for c in calls])
 
-    def test_governance_and_instruction_basenames_at_any_depth_and_case(self):
+    def test_root_governance_only_recognized_paths(self):
+        accepted = {"AGENTS.md", "CLAUDE.md", "GEMINI.md", "CONTRIBUTING.md", "docs/collaboration.md"}
         for name in ("AGENTS", "CLAUDE", "GEMINI", "CONTRIBUTING", "SKILL", "collaboration"):
             for base in (name + ".md", name.swapcase() + ".md"):
                 for folder in ("", "docs/", "docs/nested/deeper/"):
                     path = folder + base
                     with self.subTest(path=path):
-                        self.assertFalse(self.classify(change("M", path), tree(path), tree(path)))
-        self.assertTrue(self.classify(
-            change("M", "docs/nested/ordinary.md"),
-            tree("docs/nested/ordinary.md"), tree("docs/nested/ordinary.md")))
+                        result, _ = self._run_preflight(change("M", path), old(path), tree(path),
+                                                       blobs={"b" * 40: b"ordinary rule"})
+                        self.assertEqual(result, "run_matrix=false\n" if path in accepted else "run_matrix=true\n")
+        paths = ("AGENTS.md", "docs/persona.md")  # actual #358 shape
+        result, calls = self._run_preflight(b"".join(change("M", p) for p in paths),
+                                            old(*paths), tree(*paths), blobs={"b"*40: b"rule\n"})
+        self.assertEqual(result, "run_matrix=false\n")
+        self.assertEqual([c[2] for c in calls if c[1] == "cat-file"], ["-s", "blob"])
 
-    def test_allowlist_original_spelling_and_suffix_never_expand(self):
-        for path in ("readme.md", "README.MD", "Docs/intro.md",
-                     "docs/intro.MD", "handbook/intro.md", "docs/.notes/intro.md"):
+    def test_exact_original_spelling_and_consumer_skill_ids(self):
+        bad = ["readme.md", "README.MD", "Docs/intro.md", "docs/intro.MD", "handbook/intro.md",
+               "docs/.notes/intro.md", ".github/x.md", "desktop/windows/README.md",
+               "docs/../file.md", "docs//a.md", "docs/a\\b.md", "docs/\tfilename.md",
+               "skills/a/references/x.md", ".agents/other/x/SKILL.md", "skills/a/skill.md",
+               ".agents/skills/deep/a/SKILL.md", "skills/./SKILL.md"]
+        for layout in ("skills", ".agents/skills"):
+            for key in ("a", "text-42", "a"*64):
+                path = f"{layout}/{key}/SKILL.md"
+                result, _ = self._run_preflight(change("A", path), b"", tree(path),
+                                                blobs={"b"*40: b"\xef\xbb\xbf" + skill(key)})
+                self.assertEqual(result, "run_matrix=false\n")
+            bad.extend(f"{layout}/{key}/SKILL.md" for key in
+                       ("A", "two--parts", "-tag", "tag-", "a"*65, "con", "aux", "com0", "lpt9", "x.y"))
+        for path in bad:
             with self.subTest(path=path):
                 self.assertFalse(self.classify(change("A", path), b"", tree(path)))
 
-    def test_case_only_moves_compare_across_both_trees(self):
-        for old, new in (("docs/Title.md", "docs/title.md"),
-                         ("docs/title.md", "docs/Title.md"),
+    def test_aliases_check_changed_path_and_parents_across_both_trees(self):
+        for src, dst in (("docs/Title.md", "docs/title.md"), ("docs/title.md", "docs/Title.md"),
                          ("docs/Guide/one.md", "docs/guide/two.md")):
-            with self.subTest(old=old, new=new):
-                self.assertFalse(self.classify(change("D", old) + change("A", new),
-                                               tree(old), tree(new)))
+            self.assertFalse(self.classify(change("D", src) + change("A", dst), old(src), tree(dst)))
+        for path, alias in (("docs/topic.md", "docs/Topic.md"), ("README.md", "readme.md"),
+                            ("docs/Straße.md", "docs/STRASSE.md"), ("docs/guide/new.md", "docs/Guide/old.md")):
+            self.assertFalse(self.classify(change("A", path), old(alias), tree(path, alias)))
+            self.assertFalse(self.classify(change("M", path), old(alias, path), tree(path, alias)))
+            self.assertFalse(self.classify(change("D", path), old(alias, path), tree(alias)))
 
-    def test_changed_path_conflicts_with_even_unchanged_tree_entry(self):
-        ordinary, alias = "docs/topic.md", "docs/Topic.md"
-        self.assertFalse(self.classify(change("A", ordinary), tree(alias),
-                                       tree(alias, ordinary)))
-        self.assertFalse(self.classify(change("M", ordinary), tree(alias, ordinary),
-                                       tree(alias, ordinary)))
-        self.assertFalse(self.classify(change("D", ordinary), tree(alias, ordinary),
-                                       tree(alias)))
-        self.assertFalse(self.classify(change("M", "README.md"),
-                                       tree("README.md", "readme.md"),
-                                       tree("README.md", "readme.md")))
-        self.assertFalse(self.classify(change("A", "docs/Straße.md"),
-                                       tree("docs/STRASSE.md"),
-                                       tree("docs/STRASSE.md", "docs/Straße.md")))
-        # Distinct leaves do not make two differently cased *directory*
-        # entries unambiguous on case-insensitive filesystems.
-        self.assertFalse(self.classify(change("A", "docs/guide/new.md"),
-                                       tree("docs/Guide/old.md"),
-                                       tree("docs/Guide/old.md", "docs/guide/new.md")))
-
-    def test_nonordinary_modes_mixed_and_unknown_diff_fail_closed(self):
+    def test_nonordinary_raw_mode_status_oid_and_tree_evidence_need_matrix(self):
         path = "docs/a.md"
-        actual = tree(path)
-        for raw in (
-            b"", b"not a diff\x00", change("M", path)[:-1],
-            change("M", path, ("100644", "100755")),
-            change("M", path, ("100644", "120000")),
-            change("A", path, ("000000", "160000")),
-            change("R100", path), change("T", path),
-            change("M", path) + change("M", "memorystrata/example.py"),
-            change("M", path) + change("M", path),
-        ):
-            with self.subTest(raw=raw):
-                self.assertFalse(self.classify(raw, actual, actual))
+        raw, before, after = change("M", path), old(path), tree(path)
+        for raw_bad in (b"", b"not a diff\0", raw[:-1], raw + raw,
+                        change("M", path) + change("M", "memorystrata/example.py"),
+                        change("M", path, ("100644", "100755")), change("M", path, ("100644", "120000")),
+                        change("A", path, ("000000", "160000")), change("R100", path), change("T", path),
+                        change("M", path, old_oid="0"*40), change("M", path, new_oid="0"*40),
+                        change("A", path, old_oid="a"*40), change("D", path, new_oid="b"*40),
+                        change("M", path, new_oid="b"*64), change("M", path, old_oid="z"*40)):
+            self.assertFalse(self.classify(raw_bad, before, after))
+        for bt, ht in ((None, after), (before, None), (b"", after), (before, b""),
+                       (before[:-1], after), (before, b"docs\0"), (before, after + b"\0"),
+                       (before, after.replace(b"b"*40, b"f"*40)), (old(path, path.upper()), after),
+                       (before.replace(b"a"*40, b"f"*40), after),
+                       (before, after.replace(b"100644 blob", b"160000 commit")),
+                       (before, after.replace(b"040000 tree", b"100644 blob")),
+                       (before, after.split(b"\0", 1)[1]),
+                       (before, after + b"100644 blob "+b"b"*40+b"\tbad\xff\0")):
+            self.assertFalse(self.classify(raw, bt, ht))
+        self.assertFalse(self.classify(change("A", path), before, after))
+        self.assertFalse(self.classify(change("D", path), before, after))
 
-    def test_missing_or_inconsistent_tree_evidence_fails_closed(self):
-        path = "docs/a.md"
-        actual, raw = tree(path), change("M", path)
-        for before, after in ((None, actual), (actual, None),
-                              (b"", actual), (actual, b""),
-                              (actual[:-1], actual), (actual, b"docs\0"),
-                              (b"docs/a.md\0", b"docs/a.md\0"),
-                              (actual, actual + b"\0")):
-            with self.subTest(before=before, after=after):
-                self.assertFalse(self.classify(raw, before, after))
-        self.assertFalse(self.classify(change("A", path), actual, actual))
-        self.assertFalse(self.classify(change("D", path), actual, actual))
-
-    def _run_preflight(self, diff, before, after, *, event="pull_request",
-                       base="a" * 40, fail_tree=None, fail_diff=False):
-        replies = []
-        def git(args, *, capture_output):
-            self.assertTrue(capture_output)
-            replies.append(args)
-            if args[1] == "diff":
-                self.assertEqual(args, ["git", "diff", "--raw", "--no-abbrev",
-                                        "--no-renames", "-z", base, "HEAD"])
-                return SimpleNamespace(returncode=int(fail_diff), stdout=diff)
-            self.assertEqual(args[:-1], ["git", "ls-tree", "--full-tree",
-                                         "-r", "-t", "--name-only", "-z"])
-            self.assertIn(args[-1], (base, "HEAD"))
-            data = before if args[-1] == base else after
-            return SimpleNamespace(returncode=int(args[-1] == fail_tree), stdout=data)
-        output = mock.mock_open()
-        environment = {"EVENT_NAME": event, "PR_BASE": base, "PUSH_BEFORE": base,
-                       "GITHUB_OUTPUT": "synthetic-output"}
-        # Exercise the actual workflow main, with ordinary synthetic command
-        # results and an in-memory output. No subprocess or disk action.
-        with mock.patch.dict(self.scope, {"subprocess": SimpleNamespace(run=git), "open": output}), \
-                mock.patch.dict(os.environ, environment, clear=True), redirect_stdout(StringIO()):
-            self.scope["main"]()
-        sink = output.return_value.__enter__.return_value
-        return "".join(call.args[0] for call in sink.write.call_args_list), replies
-
-    def test_actual_workflow_both_tree_queries_and_fail_closed_gate(self):
+    def test_workflow_matrix_fallback_and_tree_queries(self):
         path = "docs/ordinary.md"
-        raw, paths = change("M", path), tree(path)
-        result, commands = self._run_preflight(raw, paths, paths)
-        self.assertEqual(result, "run_matrix=false\n")
-        self.assertEqual([cmd[1] for cmd in commands], ["diff", "ls-tree", "ls-tree"])
-        for revision in ("a" * 40, "HEAD"):
-            result, commands = self._run_preflight(raw, paths, paths, fail_tree=revision)
+        raw, before, after = change("M", path), old(path), tree(path)
+        for event in ("pull_request", "push"):
+            result, calls = self._run_preflight(raw, before, after, event=event)
+            self.assertEqual(result, "run_matrix=false\n")
+            self.assertEqual([c[1] for c in calls], ["diff", "ls-tree", "ls-tree"])
+        for revision in ("a"*40, "HEAD"):
+            result, _ = self._run_preflight(raw, before, after, fail_tree=revision)
             self.assertEqual(result, "run_matrix=true\n")
-        result, commands = self._run_preflight(
-            raw, paths, tree(path, "docs/Ordinary.md"))
-        self.assertEqual(result, "run_matrix=true\n")
-        result, commands = self._run_preflight(
-            change("M", "memorystrata/example.py"), b"", b"")
-        self.assertEqual(result, "run_matrix=true\n")
-        self.assertEqual([cmd[1] for cmd in commands], ["diff"])
-        result, commands = self._run_preflight(raw, paths, paths, fail_diff=True)
-        self.assertEqual(result, "run_matrix=true\n")
-        self.assertEqual([cmd[1] for cmd in commands], ["diff"])
-        result, commands = self._run_preflight(raw, paths, paths, event="push")
-        self.assertEqual(result, "run_matrix=false\n")
-        result, commands = self._run_preflight(raw, paths, paths, event="push", base="0" * 40)
-        self.assertEqual(result, "run_matrix=true\n")
-        self.assertEqual(commands, [])
-        result, commands = self._run_preflight(raw, paths, paths, event="workflow_dispatch")
-        self.assertEqual(result, "run_matrix=true\n")
-        self.assertEqual(commands, [])
+        for vals, opts, n in (((change("M", "code.py"), b"", b""), {}, 1),
+                              ((raw, before, after), {"fail_diff": True}, 1),
+                              ((raw, before, after), {"event": "push", "base": "0"*40}, 0),
+                              ((raw, before, after), {"event": "workflow_dispatch"}, 0)):
+            result, calls = self._run_preflight(*vals, **opts)
+            self.assertEqual((result, len(calls)), ("run_matrix=true\n", n))
 
+    def test_mixed_skill_static_validation_independent_of_order_and_matrix(self):
+        path, code = ".agents/skills/format/SKILL.md", ".github/workflows/ci.yml"
+        a, m = change("A", path), change("M", code)
+        for raw, before, after, expected in (
+            (a, b"", tree(path), "false"), (m + a, old(code), tree(code, path), "true"),
+            (a + m, old(code), tree(code, path), "true"),
+        ):
+            result, _ = self._run_preflight(raw, before, after, blobs={"b"*40: skill("format")})
+            self.assertEqual(result, f"run_matrix={expected}\n")
+            self._run_preflight(raw, before, after, blobs={"b"*40: b"missing header"}, error=True)
+
+    def test_guidance_actual_bytes_and_format_fail_without_disclosure(self):
+        key, oid = "format", "b"*40
+        path = f"skills/{key}/SKILL.md"
+        good = skill(key)
+        for data in (good.replace(b"name: format", b"name: other"), good.replace(b"description:", b"other:"),
+                     good.replace(b"Practice.", b" "), good + b"\xff", good + b"\0",
+                     good + b"patient_id: SYNTHETIC", good + b"x"*(65537-len(good))):
+            self._run_preflight(change("M", path), old(path), tree(path), blobs={oid: data}, error=True)
+        for size in (b"65537\n", b"-1\n", b"garbage\n", b"7\n"):
+            _, calls = self._run_preflight(change("M", path), old(path), tree(path), blobs={oid: good},
+                                           sizes={oid: size}, error=True)
+            if size != b"7\n":
+                self.assertNotIn(["git", "cat-file", "blob", oid], calls)
+        result, _ = self._run_preflight(change("A", path), b"", tree(path),
+                                        blobs={oid: good+b"x"*(65536-len(good))})
+        self.assertEqual(result, "run_matrix=false\n")
+        for data in (b"\0", b"\xff", b"patient_id: SYNTHETIC"):
+            self._run_preflight(change("A", "AGENTS.md"), b"", tree("AGENTS.md"), blobs={oid: data}, error=True)
+
+    def test_identified_skill_missing_evidence_fails_before_writing_output(self):
+        path, other = "skills/alpha/SKILL.md", ".agents/skills/alpha/SKILL.md"
+        oid, body = "b"*40, skill("alpha")
+        for bt, ht in ((old(path), b""), (b"", tree(path)),
+                       (old(path), tree(other)), (old(path), tree(path).replace(b"b"*40, b"f"*40)),
+                       (old(path), tree(path).replace(b"100644 blob", b"100755 blob")),
+                       (old(path, other), tree(path, other).replace(b"b"*40+b"\t"+path.encode(),
+                                                                    b"f"*40+b"\t"+path.encode())),
+                       (old(path), tree(path).split(b"\0", 1)[1])):
+            self._run_preflight(change("M", path), bt, ht, blobs={oid: body}, error=True)
+        for raw in (change("M", path, new_oid="0"*40), change("M", path, old_oid="a"*64),
+                    change("M", path) * 2, change("M", path)[:-1],
+                    b":broken M\0" + path.encode() + b"\0"):
+            self._run_preflight(raw, old(path), tree(path), blobs={oid: body}, error=True)
+        self._run_preflight(change("M", path), old(path), tree(path), blobs={}, error=True)
+        self._run_preflight(change("M", path), old(path), tree(path), fail_tree="HEAD", error=True)
+
+    def test_skill_moves_check_new_id_and_does_not_read_deleted_blob(self):
+        src, dst = "skills/old/SKILL.md", ".agents/skills/new/SKILL.md"
+        raw = change("D", src) + change("A", dst, new_oid="a"*40)
+        _, calls = self._run_preflight(raw, old(src), old(dst), blobs={"a"*40: skill("old")}, error=True)
+        self.assertEqual([c for c in calls if c[1] == "cat-file"],
+                         [["git", "cat-file", "-s", "a"*40], ["git", "cat-file", "blob", "a"*40]])
+        output, calls = self._run_preflight(change("D", src), old(src), b"")
+        self.assertEqual(output, "run_matrix=false\n")
+        self.assertFalse(any(c[1] == "cat-file" for c in calls))
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github/workflows"
 

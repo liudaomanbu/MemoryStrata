@@ -39,150 +39,158 @@ jobs:
           PUSH_BEFORE: ${{ github.event.before }}
         run: |
           python - <<'PY'
-          import os, subprocess
+          import os, re, subprocess
+          from collections import Counter, namedtuple
 
-          # Reject these known instruction/governance basenames at any depth.
-          # Only the rejection is case-insensitive; the ordinary allowlist below
-          # retains its original exact path, suffix and regular-file mode checks.
-          GOVERNANCE_BASENAMES = frozenset(name.casefold() for name in (
-              "AGENTS.md", "CONTRIBUTING.md", "CLAUDE.md", "GEMINI.md",
-              "SKILL.md", "collaboration.md",
-          ))
-          ALLOWED_MODES = {
-              ("A", "000000", "100644"),
-              ("M", "100644", "100644"),
-              ("D", "100644", "000000"),
-          }
-          HEX_CHARS = frozenset("0123456789abcdef")
+          ROOT_DOCS = {"README.md", "AGENTS.md", "CONTRIBUTING.md", "CLAUDE.md", "GEMINI.md"}
+          GOVERNANCE = {s.casefold() for s in ROOT_DOCS - {"README.md"} | {"SKILL.md", "collaboration.md"}}
+          MODES = {"A": ("000000", "100644"), "M": ("100644", "100644"), "D": ("100644", "000000")}
+          OBJECTS = {"040000": "tree", "100644": "blob", "100755": "blob",
+                     "120000": "blob", "160000": "commit"}
+          OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+          Change = namedtuple("Change", "path status old_mode new_mode old_oid new_oid")
 
-          def is_allowed_doc_path(path: str) -> bool:
-              if not path:
-                  return False
-              if "\\" in path or path.startswith("/") or path.endswith("/"):
-                  return False
-              if any(ord(ch) < 32 for ch in path):
-                  return False
-              segments = path.split("/")
-              if any(seg in ("", ".", "..") or seg.startswith(".") for seg in segments):
-                  return False
-              leaf = segments[-1]
-              if (leaf.casefold() in GOVERNANCE_BASENAMES
-                      or not leaf.endswith(".md") or len(leaf) <= 3):
-                  return False
-              if len(segments) == 1:
-                  return path == "README.md"
-              return segments[0] == "docs"
+          def skill_id(path):
+              parts = path.split("/")
+              if parts[:-2] in (["skills"], [".agents", "skills"]) and parts[-1] == "SKILL.md":
+                  from memorystrata.skills_open import _skill
+                  if _skill(parts[-2]):
+                      return parts[-2]
+              return None
 
-          def ordinary_doc_changes(raw: bytes):
-              """Return original (status, path) records, or None if not provably ordinary."""
-              if not isinstance(raw, bytes) or not raw or not raw.endswith(b"\x00"):
+          def is_allowed_doc_path(path):
+              if path in ROOT_DOCS or path == "docs/collaboration.md" or skill_id(path) is not None:
+                  return True
+              parts = path.split("/")
+              return (parts[0] == "docs" and len(parts) > 1 and "\\" not in path
+                      and not any(ord(c) < 32 or 0xd800 <= ord(c) <= 0xdfff for c in path)
+                      and all(s and not s.startswith(".") for s in parts)
+                      and parts[-1].endswith(".md") and len(parts[-1]) > 3
+                      and parts[-1].casefold() not in GOVERNANCE)
+
+          def changes(raw):
+              # --no-renames: one metadata field and one untouched path per record.
+              # Retain all identifiable records, even if another one is not an ordinary doc.
+              tokens = raw.split(b"\0")
+              terminated = raw.endswith(b"\0")
+              if terminated:
+                  tokens.pop()
+              complete = terminated
+              result = []
+              for meta, path in zip(tokens[::2], tokens[1::2]):
+                  fields = meta[1:].decode("ascii", "replace").split(" ")
+                  name = path.decode("utf-8", "surrogateescape")
+                  if not meta.startswith(b":") or len(fields) != 5 or not path:
+                      if name == "AGENTS.md" or skill_id(name) is not None:
+                          raise SystemExit("preflight: incomplete guidance object evidence")
+                      complete = False
+                      continue
+                  om, nm, oo, no, status = fields
+                  result.append(Change(name, status, om, nm, oo, no))
+              return result, bool(result) and complete and len(tokens) == 2 * len(result)
+
+          def tree_entries(raw):
+              if raw is None or raw and not raw.endswith(b"\0"):
                   return None
-              tokens = raw.split(b"\x00")[:-1]
-              if len(tokens) < 2 or len(tokens) % 2 != 0:
-                  return None
-              changes = []
-              for idx in range(0, len(tokens), 2):
+              entries = {}
+              for item in raw.split(b"\0")[:-1]:
+                  meta, sep, name = item.partition(b"\t")
+                  fields = meta.decode("ascii", "replace").split(" ")
                   try:
-                      meta = tokens[idx].decode("utf-8", errors="strict")
-                      path = tokens[idx + 1].decode("utf-8", errors="strict")
+                      path = name.decode("utf-8")
                   except UnicodeDecodeError:
                       return None
-                  if not meta.startswith(":"):
+                  if not sep or not path or path in entries or len(fields) != 3:
                       return None
-                  fields = meta[1:].split(" ")
-                  if len(fields) != 5:
+                  mode, kind, oid = fields
+                  if OBJECTS.get(mode) != kind or not OID.fullmatch(oid) or not oid.strip("0"):
                       return None
-                  old_mode, new_mode, old_oid, new_oid, status = fields
-                  if (status, old_mode, new_mode) not in ALLOWED_MODES:
-                      return None
-                  if len(old_oid) not in (40, 64) or len(new_oid) not in (40, 64):
-                      return None
-                  if not (set(old_oid) <= HEX_CHARS and set(new_oid) <= HEX_CHARS):
-                      return None
-                  if not is_allowed_doc_path(path):
-                      return None
-                  changes.append((status, path))
-              if len({path for _, path in changes}) != len(changes):
-                  return None
-              return changes
+                  entries[path] = (mode, kind, oid)
+              return entries
 
-          def tree_paths(raw: bytes | None):
-              """Read the NUL-terminated, original recursive tree path list."""
-              if not isinstance(raw, bytes):
-                  return None
-              if not raw:  # a real empty tree is distinct from a failed command
-                  return set()
-              if not raw.endswith(b"\x00"):
-                  return None
-              try:
-                  paths = [item.decode("utf-8", errors="strict")
-                           for item in raw.split(b"\x00")[:-1]]
-              except UnicodeDecodeError:
-                  return None
-              if not all(paths) or len(set(paths)) != len(paths):
-                  return None
-              return set(paths)
-
-          def is_pure_ordinary_docs_diff(raw: bytes, base_tree: bytes | None, head_tree: bytes | None) -> bool:
-              changes = ordinary_doc_changes(raw)
-              before, after = tree_paths(base_tree), tree_paths(head_tree)
-              if changes is None or before is None or after is None:
+          def matches(tree, path, mode, oid):
+              if tree is None:
                   return False
-
-              # Compare both trees, including paths that did not change and directory
-              # entries. This catches case-only renames across snapshots as well as
-              # aliases already present beside a changed file or its parent. Never
-              # casefold a path in order to *accept* it, or assume every filesystem
-              # has the same alias/normalization semantics.
-              folded = {}
-              for path in before | after:
-                  folded.setdefault(path.casefold(), set()).add(path)
-              for status, path in changes:
-                  # Require the original change to agree with both complete trees.
-                  # An unproven tree/diff relationship cannot exempt the matrix.
-                  if (path in before, path in after) != {
-                          "A": (False, True), "M": (True, True), "D": (True, False)}[status]:
+              if mode == "000000":
+                  return not oid.strip("0") and path not in tree
+              if tree.get(path) != (mode, OBJECTS.get(mode), oid) or not oid.strip("0"):
+                  return False
+              # ls-tree -r -t must include each original directory on this side.
+              parent = path
+              while "/" in parent:
+                  parent = parent.rsplit("/", 1)[0]
+                  if tree.get(parent, ())[:2] != ("040000", "tree"):
                       return False
-                  segments = path.split("/")
-                  for end in range(1, len(segments) + 1):
-                      prefix = "/".join(segments[:end])
-                      if folded.get(prefix.casefold()) != {prefix}:
-                          return False
               return True
 
-          def list_tree(revision: str):
-              # -t includes the actual directory entries; --full-tree prevents a
-              # subdirectory/pathspec from accidentally hiding an unchanged alias.
-              proc = subprocess.run(
-                  ["git", "ls-tree", "--full-tree", "-r", "-t", "--name-only", "-z", revision],
-                  capture_output=True,
-              )
-              return proc.stdout if proc.returncode == 0 else None
+          def git(*args):
+              p = subprocess.run(["git", *args], capture_output=True)
+              return p.stdout if p.returncode == 0 else None
+
+          def validate_guidance(oid, key):
+              # Same byte+format contract as the open reader, but consume the proven Git
+              # blob, never checkout paths, instructions, resource links or host mappings.
+              from memorystrata.skills_open import MAX_BYTES, _parse, screen
+              try:
+                  size = git("cat-file", "-s", oid)
+                  if size is None or not re.fullmatch(rb"[0-9]{1,8}\n", size) or int(size) > MAX_BYTES:
+                      raise ValueError
+                  data = git("cat-file", "blob", oid)
+                  if data is None or len(data) != int(size):
+                      raise ValueError
+                  text = data.decode("utf-8-sig")
+                  if "\0" in text or screen(text) != "public":
+                      raise ValueError
+                  if key is not None:
+                      _parse(text, key, body=False)
+              except (ValueError, OSError):
+                  raise SystemExit("preflight: invalid guidance blob or format") from None
+
+          def docs_only(records, complete, base_tree, head_tree):
+              before, after = tree_entries(base_tree), tree_entries(head_tree)
+              counts = Counter(r.path for r in records)
+              folded = {}
+              for path in (before or {}).keys() | (after or {}).keys():
+                  folded.setdefault(path.casefold(), set()).add(path)
+              pure = complete and before is not None and after is not None
+              for r in records:
+                  path, status, om, nm, oo, no = r
+                  proven = (counts[path] == 1 and len(oo) == len(no) and OID.fullmatch(oo)
+                            and OID.fullmatch(no) and matches(before, path, om, oo)
+                            and matches(after, path, nm, no)
+                            and (om == "000000", nm == "000000") == {
+                                "A": (True, False), "M": (False, False), "D": (False, True)
+                            }.get(status))
+                  key = skill_id(path)
+                  if status in ("A", "M") and nm == "100644" and (key is not None or path == "AGENTS.md"):
+                      if not proven or not complete:
+                          raise SystemExit("preflight: incomplete guidance object evidence")
+                      validate_guidance(no, key)
+                  if not proven or (om, nm) != MODES.get(status) or not is_allowed_doc_path(path):
+                      pure = False
+                      continue
+                  parts = path.split("/")
+                  for end in range(1, len(parts) + 1):
+                      prefix = "/".join(parts[:end])
+                      if folded.get(prefix.casefold()) != {prefix}:
+                          pure = False
+              return bool(pure)
 
           def main():
               event = os.environ.get("EVENT_NAME", "")
+              base = os.environ.get({"pull_request": "PR_BASE", "push": "PUSH_BEFORE"}.get(event, ""), "")
               run_matrix = True
-              base = ""
-              if event == "pull_request":
-                  base = os.environ.get("PR_BASE", "")
-              elif event == "push":
-                  before = os.environ.get("PUSH_BEFORE", "")
-                  if before and set(before) != {"0"}:
-                      base = before
-              if base:
-                  proc = subprocess.run(
-                      ["git", "diff", "--raw", "--no-abbrev", "--no-renames", "-z", base, "HEAD"],
-                      capture_output=True,
-                  )
-                  # Nonordinary changes need no tree enumeration. Missing or invalid
-                  # diff/tree evidence deliberately leaves the whole matrix enabled.
-                  if proc.returncode == 0 and ordinary_doc_changes(proc.stdout) is not None:
-                      before, after = list_tree(base), list_tree("HEAD")
-                      if is_pure_ordinary_docs_diff(proc.stdout, before, after):
-                          run_matrix = False
+              if OID.fullmatch(base) and base.strip("0"):
+                  raw = git("diff", "--raw", "--no-abbrev", "--no-renames", "-z", base, "HEAD")
+                  if raw is not None:
+                      records, complete = changes(raw)
+                      if any(is_allowed_doc_path(r.path) for r in records):
+                          def tree(ref):
+                              return git("ls-tree", "--full-tree", "-r", "-t", "-z", ref)
+                          run_matrix = not docs_only(records, complete, tree(base), tree("HEAD"))
               with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
                   out.write(f"run_matrix={'true' if run_matrix else 'false'}\n")
-              print(f"event={event} base={base} run_matrix={run_matrix}")
+              print(f"event={event} run_matrix={run_matrix}")
 
           if __name__ == "__main__":
               main()
