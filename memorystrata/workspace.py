@@ -37,11 +37,34 @@ def atomic(path, obj):
         stage.unlink(missing_ok=True)
 
 
+def _lock_identity(info):
+    require(S_ISREG(info.st_mode) and info.st_size > 0, "invalid workspace lock file")
+    require(info.st_ino != 0, "workspace lock identity unavailable")
+    return info.st_dev, info.st_ino
+
+
+def _lock_path_identity(path):
+    try:
+        return _lock_identity(path.lstat())
+    except OSError:
+        raise Invalid("workspace lock unavailable") from None
+
+
 @contextmanager
 def locked(path):
-    # OS advisory file locks release on process exit. Keep a nonempty lock
-    # file on Windows, and never replace that inode while it may be locked.
-    with path.open("r+b") as lock:
+    # Keep the nonempty OS lock object for the lifetime of this workspace
+    # or recovery kit. Check its identity before opening and while holding
+    # the lock, before yielding to any operation. This guards against
+    # accidental damage in a trusted directory, not arbitrary edits by
+    # code with the same OS user's file permissions.
+    identity = _lock_path_identity(path)
+    try:
+        lock = path.open("r+b")
+    except OSError:
+        raise Invalid("workspace lock unavailable") from None
+    with lock:
+        require(_lock_identity(os.fstat(lock.fileno())) == identity,
+                "workspace lock identity changed")
         if os.name == "nt":
             import msvcrt
             lock.seek(0)
@@ -49,6 +72,8 @@ def locked(path):
         else:
             import fcntl
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        require(_lock_identity(os.fstat(lock.fileno())) == identity
+                and _lock_path_identity(path) == identity, "workspace lock identity changed")
         yield
 
 
