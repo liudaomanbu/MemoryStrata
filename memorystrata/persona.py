@@ -842,10 +842,13 @@ def _prepare_cabin_event(cdir: Path, cabin: dict, event_record: dict, *,
         head = cabin.get("head_commit")
         require(head is not None and _read_git_head(cdir) == head,
                 "persona HEAD changed before event write")
+        require(not _git_cabin(cdir, "diff", "--cached", "--no-renames", "--name-only", "-z", head),
+                "ordinary persona event write requires a clean Git index")
         events = _committed_persona_events(cdir, head, cabin["persona_id"])
         _, tips = _persona_event_order(events)
         ev_obj["after"] = tips
-        _screen_for_level({"after": tips}, cabin["level"])
+    # Use the same complete-event classification screen as reconciliation.
+    _screen_for_level(ev_obj, cabin["level"])
     canonical = stable(ev_obj)
     event_bytes = canonical + b"\n"
     _check_event_size(event_bytes)
@@ -1066,26 +1069,27 @@ def create_cabin(
             owner_wishes=owner_wishes,
             note=note,
         )
+        initial_event = _prepare_cabin_event(cdir, cabin, {
+            "kind": "init",
+            "at": stamp,
+            "data": {
+                "level": level,
+                "origin_mode": origin_mode,
+                "predecessor_dormant_id": predecessor_dormant_id,
+                "lineage": lineage,
+                "carrier_model": carrier_model or lineage,
+                "budgets": dict(budget_cfg),
+                "owner_wishes": owner_wishes.strip(),
+                "note": note,
+            },
+        }, init_git=True)
         cdir.mkdir(mode=0o700)
         try:
             saved = _persist_cabin_unlocked(
                 cdir,
                 cabin,
                 commit_message=f"Initialize persona cabin {persona_id} ({origin_mode})",
-                event_record={
-                    "kind": "init",
-                    "at": stamp,
-                    "data": {
-                        "level": level,
-                        "origin_mode": origin_mode,
-                        "predecessor_dormant_id": predecessor_dormant_id,
-                        "lineage": lineage,
-                        "carrier_model": carrier_model or lineage,
-                        "budgets": dict(budget_cfg),
-                        "owner_wishes": owner_wishes.strip(),
-                        "note": note,
-                    },
-                },
+                prepared_event=initial_event,
                 init_git=True,
             )
         except Exception:
@@ -2255,6 +2259,22 @@ def resolve_handover(
                 "note": newborn_note,
             },
         }, init_git=True)
+        # Validate and prepare the exact replacement policy before either
+        # cabin is materialized. An explicit no-rebind does not read policy.
+        rebound_policy = None
+        if rebind_policy and (personas_dir / "policy.json").exists():
+            cfg = _read_policy_unlocked(personas_dir)
+            changed = False
+            if cfg["global_persona"] == persona_id:
+                cfg["global_persona"] = new_persona_id
+                changed = True
+            for sc, bound_id in list(cfg["scope_bindings"].items()):
+                if bound_id == persona_id:
+                    cfg["scope_bindings"][sc] = new_persona_id
+                    changed = True
+            if changed:
+                require(screen(cfg) == "public", "do not store secrets or restricted identifiers in persona policy")
+                rebound_policy = cfg
         new_cdir.mkdir(mode=0o700)
         try:
             born = _persist_cabin_unlocked(
@@ -2283,20 +2303,9 @@ def resolve_handover(
             _cleanup_dir(new_cdir)
             raise
 
-        policy_rebound = False
-        if rebind_policy and (personas_dir / "policy.json").exists():
-            cfg = _read_policy_unlocked(personas_dir)
-            changed = False
-            if cfg["global_persona"] == persona_id:
-                cfg["global_persona"] = new_persona_id
-                changed = True
-            for sc, bound_id in list(cfg["scope_bindings"].items()):
-                if bound_id == persona_id:
-                    cfg["scope_bindings"][sc] = new_persona_id
-                    changed = True
-            if changed:
-                _atomic_json(personas_dir / "policy.json", cfg)
-                policy_rebound = True
+        policy_rebound = rebound_policy is not None
+        if policy_rebound:
+            _atomic_json(personas_dir / "policy.json", rebound_policy)
 
         return {
             "status": "newborn_created",

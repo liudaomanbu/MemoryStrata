@@ -1608,6 +1608,225 @@ class PersonaCabinTests(unittest.TestCase):
         self.assertEqual(self._cabin_snapshot(cdir)[0], view)
         self.assertEqual(persona.reconcile_cabin(self.home, "mind")["head_commit"], changed["head_commit"])
 
+    def _assert_cabin_pre_reject_without_creation(self, existing, new_dir, error, operation):
+        before = self._cabin_snapshot(existing)
+        ordinary_mkdir = Path.mkdir
+        with patch.object(Path, "mkdir", autospec=True, side_effect=ordinary_mkdir) as mkdir_spy:
+            with patch.object(persona, "_persist_cabin_unlocked",
+                              wraps=persona._persist_cabin_unlocked) as persist_spy:
+                with self.assertRaisesRegex(Invalid, error):
+                    operation()
+                persist_spy.assert_not_called()
+            self.assertFalse(any(call.args and call.args[0] == new_dir for call in mkdir_spy.call_args_list))
+        self.assertFalse(new_dir.exists())
+        self.assertEqual(self._cabin_snapshot(existing), before)
+
+    def test_v2_ordinary_event_and_newborn_refuse_existing_staged_input(self):
+        import shutil
+
+        stamp = "2031-06-03T12:00:00Z"
+        for kind in ("offline-event", "unrelated"):
+            with self.subTest(kind=kind):
+                home = self.home.parent / kind
+                persona.create_cabin(home, "mind", lineage="fixture-old", at="2031-06-01")
+                cdir = home / "personas" / "mind"
+                if kind == "offline-event":
+                    replica = home.parent / "replica"
+                    shutil.copytree(home / "personas", replica / "personas")
+                    persona.set_owner_wishes(replica, "mind", "remote wish", at=stamp)
+                    other = replica / "personas" / "mind"
+                    digest, = self._event_objects(other, kind="wishes")
+                    event = self._event_objects(other)[digest]
+                    rel = persona._event_rel(event, digest)
+                    shutil.copy2(other / rel, cdir / rel)
+                else:
+                    rel = "ordinary-note.txt"
+                    (cdir / rel).write_text("Synthetic unrelated note", encoding="utf-8")
+                persona._git_cabin(cdir, "add", "--", rel)
+                before = self._cabin_snapshot(cdir)
+                with patch.object(persona, "_atomic_bytes", wraps=persona._atomic_bytes) as writer:
+                    with self.assertRaisesRegex(Invalid, "requires a clean Git index"):
+                        persona.set_owner_wishes(home, "mind", "local wish", at=stamp)
+                    writer.assert_not_called()
+                self.assertEqual(self._cabin_snapshot(cdir), before)
+
+                aud = persona.prepare_handover_audition(
+                    home, "mind", candidate_lineage="fixture-new", day=stamp)
+                new_dir = home / "personas" / "born"
+                self._assert_cabin_pre_reject_without_creation(
+                    cdir, new_dir, "requires a clean Git index",
+                    lambda: persona.resolve_handover(
+                        home, "mind", ticket=aud["ticket"], decision="newborn",
+                        candidate_lineage="fixture-new", new_persona_id="born", day=stamp))
+
+    def test_v2_newborn_screens_complete_final_seal_and_root_before_creation(self):
+        stamp = "2031-06-03T12:00:00Z"
+        persona.create_cabin(self.home, "mind", lineage="fixture-old", at="2031-06-01")
+        cdir = self.home / "personas" / "mind"
+        root, = self._event_objects(cdir)
+        aud = persona.prepare_handover_audition(
+            self.home, "mind", candidate_lineage="fixture-new", day=stamp)
+        actual_screen = persona._screen_for_level
+        for refused_kind in ("seal_dormant", "newborn_init"):
+            with self.subTest(refused_kind=refused_kind):
+                observed = []
+                def check(payload, level):
+                    # Every call still executes the real screen; the spy only
+                    # adds a deterministic ordinary synthetic denial.
+                    result = actual_screen(payload, level)
+                    if type(payload) is dict and payload.get("kind") in ("seal_dormant", "newborn_init"):
+                        self.assertEqual(set(payload), {"format", "persona_id", "kind", "at", "after", "data"})
+                        self.assertEqual(payload["format"], "persona-event-v2")
+                        self.assertEqual(payload["after"], [root] if payload["kind"] == "seal_dormant" else [])
+                        observed.append(payload["kind"])
+                        if payload["kind"] == refused_kind:
+                            raise Invalid("synthetic complete event refusal")
+                    return result
+                with patch.object(persona, "_screen_for_level", side_effect=check):
+                    self._assert_cabin_pre_reject_without_creation(
+                        cdir, self.home / "personas" / "born", "synthetic complete event refusal",
+                        lambda: persona.resolve_handover(
+                            self.home, "mind", ticket=aud["ticket"], decision="newborn",
+                            candidate_lineage="fixture-new", new_persona_id="born", day=stamp))
+                self.assertEqual(observed, ["seal_dormant"] if refused_kind == "seal_dormant"
+                                 else ["seal_dormant", "newborn_init"])
+
+    def test_v2_create_prepares_full_root_before_mkdir_and_allows_unstaged_wishes(self):
+        stamp = "2031-06-03T12:00:00Z"
+        actual_screen = persona._screen_for_level
+        with patch.object(persona, "_screen_for_level", wraps=actual_screen) as screened:
+            result = persona.create_cabin(self.home, "mind", lineage="fixture", at=stamp)
+        cdir = self.home / "personas" / "mind"
+        root, = self._event_objects(cdir).values()
+        self.assertEqual(root["after"], [])
+        self.assertIn(root, [call.args[0] for call in screened.call_args_list])
+        self.assertEqual(persona.reconcile_cabin(self.home, "mind")["head_commit"], result["head_commit"])
+        def check(payload, level):
+            result = actual_screen(payload, level)
+            if type(payload) is dict and payload.get("kind") == "init":
+                self.assertEqual(payload["after"], [])
+                self.assertEqual(set(payload), {"format", "persona_id", "kind", "at", "after", "data"})
+                raise Invalid("synthetic init refusal")
+            return result
+        with patch.object(persona, "_screen_for_level", side_effect=check):
+            self._assert_cabin_pre_reject_without_creation(
+                cdir, self.home / "personas" / "new-mind", "synthetic init refusal",
+                lambda: persona.create_cabin(self.home, "new-mind", lineage="fixture", at=stamp))
+        # An unstaged explicit wishes draft remains a normal adoption, not
+        # an excuse to accept unrelated staged Git changes.
+        wishes = "Ordinary owner draft."
+        (cdir / "owner_wishes.md").write_bytes(persona._format_wishes_md(wishes))
+        result = persona.set_owner_wishes(self.home, "mind", wishes, at=stamp)
+        self.assertEqual(persona.reconcile_cabin(self.home, "mind")["head_commit"], result["head_commit"])
+
+    def test_v2_invalid_policy_refuses_before_newborn_but_no_rebind_does_not_read_it(self):
+        stamp = "2031-06-03T12:00:00Z"
+        persona.create_cabin(self.home, "mind", lineage="fixture-old", at="2031-06-01")
+        cdir = self.home / "personas" / "mind"
+        policy_path = cdir.parent / "policy.json"
+        persona.configure_policy(self.home, mode="global", global_persona="mind")
+        invalid_policy = b'{"format":"ordinary-invalid"}'
+        policy_path.write_bytes(invalid_policy)
+        aud = persona.prepare_handover_audition(
+            self.home, "mind", candidate_lineage="fixture-new", day=stamp)
+        kwargs = dict(ticket=aud["ticket"], decision="newborn",
+                      candidate_lineage="fixture-new", new_persona_id="born", day=stamp)
+        self._assert_cabin_pre_reject_without_creation(
+            cdir, cdir.parent / "born", "unexpected or missing fields",
+            lambda: persona.resolve_handover(self.home, "mind", **kwargs))
+        self.assertEqual(policy_path.read_bytes(), invalid_policy)
+        with patch.object(persona, "_read_policy_unlocked",
+                          side_effect=AssertionError("no-rebind must not read policy")):
+            result = persona.resolve_handover(self.home, "mind", rebind_policy=False, **kwargs)
+        self.assertFalse(result["policy_rebound"])
+        self.assertEqual(policy_path.read_bytes(), invalid_policy)
+        for pid, head in (("mind", result["dormant_head_commit"]), ("born", result["newborn_head_commit"])):
+            self.assertEqual(persona.reconcile_cabin(self.home, pid)["head_commit"], head)
+            self.assertEqual(persona.reconcile_cabin(self.home, pid)["head_commit"], head)
+
+    def test_v2_prepared_rebound_policy_screen_refuses_before_dual_commit(self):
+        stamp = "2031-06-03T12:00:00Z"
+        persona.create_cabin(self.home, "mind", lineage="fixture-old", at="2031-06-01")
+        cdir = self.home / "personas" / "mind"
+        persona.configure_policy(self.home, mode="global", global_persona="mind",
+                                 bind_scopes={"fixture": "mind"})
+        policy_path = cdir.parent / "policy.json"
+        before_policy = policy_path.read_bytes()
+        aud = persona.prepare_handover_audition(
+            self.home, "mind", candidate_lineage="fixture-new", day=stamp)
+        actual_screen, observed = persona.screen, []
+        def check(payload):
+            level = actual_screen(payload)
+            if (type(payload) is dict and payload.get("format") == persona.POLICY_FORMAT
+                    and payload.get("global_persona") == "born"):
+                self.assertEqual(payload["scope_bindings"], {"fixture": "born"})
+                observed.append("prepared-policy")
+                # Synthetic stricter classification only; never weaken the real screen.
+                return "sensitive"
+            return level
+        with patch.object(persona, "screen", side_effect=check):
+            self._assert_cabin_pre_reject_without_creation(
+                cdir, cdir.parent / "born", "restricted identifiers in persona policy",
+                lambda: persona.resolve_handover(
+                    self.home, "mind", ticket=aud["ticket"], decision="newborn",
+                    candidate_lineage="fixture-new", new_persona_id="born", day=stamp))
+        self.assertEqual(observed, ["prepared-policy"])
+        self.assertEqual(policy_path.read_bytes(), before_policy)
+
+    def test_v2_normal_rebind_writes_exact_prepared_policy_only_after_dual_commit(self):
+        stamp = "2031-06-03T12:00:00Z"
+        for mode in ("global", "scoped", "no-match", "no-policy"):
+            with self.subTest(mode=mode):
+                home = self.home.parent / mode
+                persona.create_cabin(home, "mind", lineage="fixture-old", at="2031-06-01")
+                persona.create_cabin(home, "other", lineage="fixture-other", at="2031-06-01")
+                cdir = home / "personas" / "mind"
+                policy_path = cdir.parent / "policy.json"
+                rebound = mode in ("global", "scoped")
+                before_policy = None
+                if mode != "no-policy":
+                    bindings = {"spare": "other"}
+                    if rebound:
+                        bindings["fixture"] = "mind"
+                    persona.configure_policy(home, mode="scoped" if mode == "no-match" else mode,
+                                             global_persona="mind" if mode == "global" else None,
+                                             bind_scopes=bindings, mute_scopes=["quiet"])
+                    before_policy = persona.get_policy(home)
+                aud = persona.prepare_handover_audition(
+                    home, "mind", candidate_lineage="fixture-new", day=stamp)
+                actual_persist, actual_write = persona._persist_cabin_unlocked, persona._atomic_json
+                timeline = []
+                def record_persist(path, *args, **kwargs):
+                    result = actual_persist(path, *args, **kwargs)
+                    timeline.append(path.name)
+                    return result
+                def record_write(path, value):
+                    if path == policy_path:
+                        self.assertEqual(timeline, ["born", "mind"])
+                        timeline.append("policy")
+                    return actual_write(path, value)
+                with (patch.object(persona, "_persist_cabin_unlocked", side_effect=record_persist),
+                      patch.object(persona, "_atomic_json", side_effect=record_write)):
+                    result = persona.resolve_handover(
+                        home, "mind", ticket=aud["ticket"], decision="newborn",
+                        candidate_lineage="fixture-new", new_persona_id="born", day=stamp)
+                self.assertEqual(result["policy_rebound"], rebound)
+                self.assertEqual(timeline, ["born", "mind"] + (["policy"] if rebound else []))
+                if mode == "no-policy":
+                    self.assertFalse(policy_path.exists())
+                else:
+                    expected = before_policy
+                    if rebound:
+                        expected["scope_bindings"]["fixture"] = "born"
+                        if mode == "global":
+                            expected["global_persona"] = "born"
+                    self.assertEqual(persona.get_policy(home), expected)
+                for pid, head in (("mind", result["dormant_head_commit"]), ("born", result["newborn_head_commit"])):
+                    snapshot = self._cabin_snapshot(cdir.parent / pid)[0]
+                    self.assertEqual(persona.reconcile_cabin(home, pid)["head_commit"], head)
+                    self.assertEqual(self._cabin_snapshot(cdir.parent / pid)[0], snapshot)
+                    self.assertEqual(persona.reconcile_cabin(home, pid)["head_commit"], head)
+
     def test_largest_cli_json_event_round_trips_without_truncation(self):
         # A valid JSON input exactly at the existing CLI 1 MiB limit can
         # produce a larger serialized event because of its envelope.
