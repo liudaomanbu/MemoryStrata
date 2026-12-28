@@ -46,6 +46,7 @@ POLICY_FORMAT = "persona-policy-v1"
 CLASSIFICATION_FORMAT = "persona-classification-v1"
 CLASSIFICATION_FILE = "classification.json"
 MAX_CLASSIFICATION_BYTES = 512
+MAX_EVENT_BYTES = 8 * 1024 * 1024  # Serialized UTF-8 event, including the trailing LF.
 MODES = ("off", "scoped", "global")
 LIFECYCLES = ("active", "dormant")
 ORIGIN_MODES = ("seeded", "newborn")
@@ -596,6 +597,78 @@ def _load_cabin_unlocked(
     return cdir, cabin, detail
 
 
+_CABIN_VIEW_FILES = (
+    CLASSIFICATION_FILE,
+    "cabin.json",
+    "owner_wishes.md",
+    "self_core.md",
+    "anchors.md",
+    "fluid.md",
+    "carrier_log.md",
+)
+
+
+def _event_rel(event: dict, digest: str) -> str:
+    """Same existing canonical event filename for writes and offline replay."""
+    return f"events/{_compact_stamp(event['at'])}-{event['kind']}-{digest[:16]}.json"
+
+
+def _check_event_size(raw: bytes):
+    require(0 < len(raw) <= MAX_EVENT_BYTES, "invalid persona event size")
+
+
+def _read_event_bytes(path: Path) -> bytes:
+    """Read only a bounded ordinary event file; no inferred limit from stat."""
+    try:
+        listed = path.lstat()
+        require(stat.S_ISREG(listed.st_mode), "invalid persona event file type")
+        require(0 < listed.st_size <= MAX_EVENT_BYTES, "invalid persona event size")
+        with path.open("rb") as source:
+            before = os.fstat(source.fileno())
+            require(stat.S_ISREG(before.st_mode), "invalid persona event file type")
+            require(0 < before.st_size <= MAX_EVENT_BYTES, "invalid persona event size")
+            raw = source.read(MAX_EVENT_BYTES + 1)
+            _check_event_size(raw)
+            after = os.fstat(source.fileno())
+            require(stat.S_ISREG(after.st_mode), "invalid persona event file type")
+            require(listed.st_size == before.st_size == after.st_size == len(raw),
+                    "invalid persona event size")
+        return raw
+    except OSError:
+        raise Invalid("cannot read persona event file") from None
+
+
+def _tracked_cabin_files(cdir: Path, head: str, folder: str, suffix: str) -> dict[str, bytes]:
+    """Names and object IDs of the managed file kind, from the committed tree."""
+    out = {}
+    raw = _git_cabin(cdir, "ls-tree", "-r", "-z", head, "--", folder)
+    for entry in raw.split(b"\x00"):
+        if not entry:
+            continue
+        meta, sep, path = entry.partition(b"\t")
+        require(bool(sep) and path.startswith(folder.encode("ascii") + b"/"),
+                "invalid committed persona file entry")
+        if not path.endswith(suffix.encode("ascii")):
+            continue
+        match = re.fullmatch(rb"100(?:644|755) blob ([0-9a-f]{40}|[0-9a-f]{64})", meta)
+        require(match is not None, "invalid committed persona file type")
+        try:
+            rel = path.decode("ascii")
+        except UnicodeError:
+            raise Invalid("invalid committed persona filename") from None
+        require(rel not in out, "duplicate committed persona file")
+        out[rel] = match[1]
+    return out
+
+
+def _matches_git_blob(raw: bytes, oid: bytes) -> bool:
+    algo = "sha1" if len(oid) == 40 else "sha256"
+    hasher = hashlib.new(algo)
+    hasher.update(b"blob " + str(len(raw)).encode("ascii") + b"\x00")
+    hasher.update(raw)
+    return hasher.hexdigest().encode("ascii") == oid
+
+
 def _persist_cabin_unlocked(
     cdir: Path,
     cabin: dict,
@@ -605,9 +678,22 @@ def _persist_cabin_unlocked(
     event_record: dict | None = None,
     extra_staged: list[str] | None = None,
     init_git: bool = False,
+    skip_empty_commit: bool = False,
 ) -> dict:
     # Strip transient read-time head_commit so tracked cabin.json stays clean in Git worktree.
     persisted = {k: v for k, v in cabin.items() if k != "head_commit"}
+    # Validate the exact bytes (including LF) before touching any managed file.
+    pending_event = None
+    if event_record is not None:
+        ev_obj = {
+            "format": EVENT_FORMAT,
+            "persona_id": persisted["persona_id"],
+            **event_record,
+        }
+        canonical = stable(ev_obj)
+        event_bytes = canonical + b"\n"
+        _check_event_size(event_bytes)
+        pending_event = (_event_rel(ev_obj, sha(canonical)), event_bytes)
     core_bytes = _format_core_md(persisted["self_core"])
     wishes_bytes = _format_wishes_md(persisted["owner_wishes"])
     anchors_bytes = _format_anchors_overview_md(persisted["episodes"])
@@ -619,15 +705,7 @@ def _persist_cabin_unlocked(
 
     _ensure_private_dir(cdir / "archive", "persona archive")
     _ensure_private_dir(cdir / "events", "persona event log")
-    staged_paths = [
-        CLASSIFICATION_FILE,
-        "cabin.json",
-        "owner_wishes.md",
-        "self_core.md",
-        "anchors.md",
-        "fluid.md",
-        "carrier_log.md",
-    ]
+    staged_paths = list(_CABIN_VIEW_FILES)
     # Publish the classification together with the existing commit. Write it
     # before content so a changed classification cannot leave the old one
     # matching HEAD if the normal writer stops partway through.
@@ -645,15 +723,9 @@ def _persist_cabin_unlocked(
         _atomic_bytes(cdir / ep_rel, _format_episode_md(new_episode))
         if ep_rel not in staged_paths:
             staged_paths.append(ep_rel)
-    if event_record is not None:
-        ev_obj = {
-            "format": EVENT_FORMAT,
-            "persona_id": persisted["persona_id"],
-            **event_record,
-        }
-        ev_hash = sha(stable(ev_obj))[:16]
-        ev_rel = f"events/{_compact_stamp(ev_obj['at'])}-{ev_obj['kind']}-{ev_hash}.json"
-        _atomic_json(cdir / ev_rel, ev_obj)
+    if pending_event is not None:
+        ev_rel, event_bytes = pending_event
+        _atomic_bytes(cdir / ev_rel, event_bytes)
         if ev_rel not in staged_paths:
             staged_paths.append(ev_rel)
 
@@ -667,7 +739,8 @@ def _persist_cabin_unlocked(
     if init_git:
         _git_cabin(cdir, "init", "--quiet", "--initial-branch=main", "--template=", str(cdir.resolve()), init=True)
     _git_cabin(cdir, "add", "--", *staged_paths)
-    _git_cabin(cdir, "commit", "--quiet", "--allow-empty", "-m", commit_message)
+    if not skip_empty_commit or _git_cabin(cdir, "diff", "--cached", "--name-only", "-z"):
+        _git_cabin(cdir, "commit", "--quiet", "--allow-empty", "-m", commit_message)
     head = _git_cabin(cdir, "rev-parse", "--verify", "HEAD").strip().decode("ascii")
     return {**persisted, "head_commit": head}
 
@@ -2111,24 +2184,37 @@ def reconcile_cabin(home: Path | str, persona_id: str) -> dict:
     with _locked(personas_dir):
         cdir = _cabin_dir(personas_dir, persona_id)
         require(cdir.exists() and not cdir.is_symlink() and cdir.is_dir(),
-                f"unknown persona cabin: {persona_id}")
-        require(_read_git_head(cdir) is not None, "invalid or tampered persona cabin Git HEAD")
+                "unknown persona cabin")
+        head = _read_git_head(cdir)
+        require(head is not None, "invalid or tampered persona cabin Git HEAD")
         events_dir = cdir / "events"
         require(events_dir.exists() and not events_dir.is_symlink() and events_dir.is_dir(),
                 "persona cabin has no events/ directory to reconcile")
 
+        committed_events = _tracked_cabin_files(cdir, head, "events", ".json")
+        committed_archives = _tracked_cabin_files(cdir, head, "archive", ".md")
         raw_events = []
         seen_hashes = set()
+        remaining_committed = set(committed_events)
+        extra_staged = []
         for entry in sorted(events_dir.glob("*.json")):
-            _no_symlink(entry, "persona event file")
-            ev = parse(entry.read_bytes())
+            raw = _read_event_bytes(entry)
+            ev = parse(raw)
             exact(ev, "format persona_id kind at data")
             require(ev["format"] == EVENT_FORMAT and ev["persona_id"] == persona_id
-                    and ev["kind"] in _EVENT_KIND_ORDER and effective_time(ev["at"])
-                    and type(ev["data"]) is dict, "corrupted persona event record")
+                    and type(ev["kind"]) is str and ev["kind"] in _EVENT_KIND_ORDER
+                    and effective_time(ev["at"]) and type(ev["data"]) is dict,
+                    "corrupted persona event record")
             ev_hash = sha(stable(ev))
-            if ev_hash in seen_hashes:
-                continue
+            rel = "events/" + entry.name
+            require(rel == _event_rel(ev, ev_hash), "persona event filename differs from content")
+            if rel in committed_events:
+                require(_matches_git_blob(raw, committed_events[rel]),
+                        "persona event differs from committed version")
+                remaining_committed.remove(rel)
+            else:
+                extra_staged.append(rel)
+            require(ev_hash not in seen_hashes, "duplicate persona event")
             seen_hashes.add(ev_hash)
             raw_events.append((
                 _parse_cutoff_dt(ev["at"], end_of_day=False),
@@ -2137,6 +2223,7 @@ def reconcile_cabin(home: Path | str, persona_id: str) -> dict:
                 ev,
             ))
 
+        require(not remaining_committed, "committed persona event is missing")
         require(bool(raw_events), "no persona events found to reconcile")
         raw_events.sort(key=lambda r: (r[0], r[1], r[2]))
         init_ev = raw_events[0][3]
@@ -2197,7 +2284,7 @@ def reconcile_cabin(home: Path | str, persona_id: str) -> dict:
                     comparable = {k: v for k, v in ep.items() if k != "seq"}
                     if eid in episodes_by_id:
                         require(episodes_by_id[eid] == comparable,
-                                f"conflicting episode content across devices for episode_id: {eid}")
+                                "conflicting persona episode content across devices")
                     else:
                         episodes_by_id[eid] = comparable
                 if "fluid" in data and data["fluid"] is not None:
@@ -2267,21 +2354,38 @@ def reconcile_cabin(home: Path | str, persona_id: str) -> dict:
             key=lambda ep: (_parse_cutoff_dt(ep["recorded_at"], end_of_day=False), ep["episode_id"]),
         )
         cabin["episodes"] = [{**ep, "seq": idx} for idx, ep in enumerate(sorted_eps, 1)]
-        _ensure_private_dir(cdir / "archive", "persona archive")
-        extra_staged = []
+        archive_writes = []
         for ep in cabin["episodes"]:
             ep_rel = _episode_archive_rel(ep)
             ep_bytes = _format_episode_md(ep)
             ep_path = cdir / ep_rel
-            if not ep_path.is_file() or ep_path.read_bytes() != ep_bytes:
-                _atomic_bytes(ep_path, ep_bytes)
+            changed = not ep_path.is_file() or ep_path.read_bytes() != ep_bytes
+            if changed:
+                archive_writes.append((ep_path, ep_bytes))
+            # A descriptor already copied byte-for-byte in an offline merge
+            # still needs publication if those bytes are absent from HEAD.
+            if (changed or ep_rel not in committed_archives
+                    or not _matches_git_blob(ep_bytes, committed_archives[ep_rel])):
                 extra_staged.append(ep_rel)
+
+        # Do not include a caller's stale staged inputs or unrelated edits in
+        # this publication. Ordinary staged new events/archives are included
+        # only when the verified working bytes will be staged below.
+        staged = _git_cabin(cdir, "diff", "--cached", "--no-renames", "--name-only", "-z", head)
+        allowed = {path.encode("ascii") for path in (*_CABIN_VIEW_FILES, *extra_staged)}
+        require(all(path in allowed for path in staged.split(b"\x00") if path),
+                "unexpected staged persona changes")
+        require(_read_git_head(cdir) == head, "persona HEAD changed during reconcile")
+        _ensure_private_dir(cdir / "archive", "persona archive")
+        for ep_path, ep_bytes in archive_writes:
+            _atomic_bytes(ep_path, ep_bytes)
 
         saved = _persist_cabin_unlocked(
             cdir,
             cabin,
             commit_message=f"Reconcile persona cabin {persona_id} from {len(raw_events)} events",
             extra_staged=extra_staged,
+            skip_empty_commit=True,
         )
         return {
             "status": "reconciled",
