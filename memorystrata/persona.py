@@ -29,7 +29,6 @@ import math
 import os
 from pathlib import Path
 import re
-import shutil
 import stat
 import subprocess
 import sys
@@ -136,22 +135,10 @@ def _no_symlink(path: Path, label: str = "persona path"):
     require(not path.is_symlink(), f"refusing symlinked {label}")
 
 
-def _cleanup_dir(path: Path):
-    """Remove a half-initialized cabin directory, clearing Windows read-only Git object bits."""
-    if not path.exists() and not path.is_symlink():
-        return
-
-    def _fix_readonly(func, target, _exc):
-        try:
-            os.chmod(target, stat.S_IWRITE | stat.S_IREAD)
-            func(target)
-        except OSError:
-            pass
-
-    if sys.version_info >= (3, 12):
-        shutil.rmtree(path, onexc=_fix_readonly)
-    else:
-        shutil.rmtree(path, onerror=_fix_readonly)
+_PUBLICATION_UNKNOWN = (
+    "persona publication incomplete or outcome unknown; original files and Git history preserved; "
+    "inspect existing state read-only before retry"
+)
 
 
 def _ensure_private_dir(path: Path, label: str = "persona directory") -> Path:
@@ -1093,8 +1080,9 @@ def create_cabin(
                 init_git=True,
             )
         except Exception:
-            _cleanup_dir(cdir)
-            raise
+            # Persistence may have committed before its acknowledgement failed.
+            # Never remove the created directory or its originals in that case.
+            raise Invalid(_PUBLICATION_UNKNOWN) from None
         return {
             "status": "created",
             "persona_id": persona_id,
@@ -1754,20 +1742,77 @@ def build_reflect_package(home: Path | str, persona_id: str, *, day: str) -> dic
         }
 
 
-def apply_reflection(home: Path | str, persona_id: str, reflection: dict, *, day: str) -> dict:
-    """Validate and commit an offline Reflect consolidation from the bound lineage model."""
-    require(effective_time(day), "invalid reference day")
-    require(type(reflection) is dict, "reflection must be a JSON object")
-    exact(reflection, "lineage new_self_core promoted_motifs", "new_fluid session_id")
-    lineage = reflection["lineage"]
-    new_core_raw = reflection["new_self_core"]
-    promoted = reflection["promoted_motifs"]
+def _validate_reflection_shape(data: dict) -> tuple[list[str], list[dict] | None]:
+    require(type(data) is dict, "reflection must be a JSON object")
+    exact(data, "lineage new_self_core promoted_motifs", "new_fluid session_id")
+    lineage = data["lineage"]
+    promoted = data["promoted_motifs"]
     require(type(lineage) is str and ids(lineage), "invalid lineage")
     require(
         type(promoted) is list and all(type(m) is str and ids(m) for m in promoted)
         and len(promoted) == len(set(promoted)),
         "promoted_motifs must be a list of unique motif IDs",
     )
+    nf = data.get("new_fluid")
+    if nf is not None:
+        require(type(nf) is list and len(nf) <= 8,
+                "new_fluid must be a list of up to 8 items")
+        require(all(type(item) is dict for item in nf), "new_fluid entries must be JSON objects")
+    return promoted, nf
+
+
+def _validate_reflection(cabin: dict, data: dict, at: str) -> tuple[str, list[str], list[dict] | None]:
+    """Check the same promotion contract at each write or causal replay frontier."""
+    promoted, nf = _validate_reflection_shape(data)
+    require(data["lineage"] == cabin["active_lineage"],
+            "only the cabin's bound active_lineage may consolidate its self_core")
+    cleaned_core = validate_subjective_core(
+        data["new_self_core"], max_chars=int(cabin["budgets"]["max_core_chars"]),
+    )
+    active_fluid = {item["motif"]: item for item in _rank_active_fluid(cabin, at)}
+    if cleaned_core != cabin["self_core"]:
+        require(bool(promoted),
+                "updating self_core requires at least one promotable motif from recent_fluid")
+    for motif in promoted:
+        require(motif in active_fluid and active_fluid[motif]["promotable"],
+                f"motif {motif} has not reached multi-session echo or high-resonance threshold")
+    promoted_set = set(promoted)
+    if nf is not None:
+        for f_item in nf:
+            motif = f_item.get("motif")
+            require(type(motif) is str and ids(motif), "invalid fluid motif ID")
+            require(motif not in promoted_set,
+                    "promoted motif cannot be simultaneously re-staged in new_fluid")
+    return cleaned_core, promoted, nf
+
+
+def _apply_reflection_state(cabin: dict, data: dict, at: str) -> tuple[str, list[str], list[dict] | None]:
+    """Apply only a validated Reflect, preserving every legitimate causal promotion."""
+    cleaned_core, promoted, nf = _validate_reflection(cabin, data, at)
+    if promoted:
+        promoted_set = set(promoted)
+        remaining = []
+        for entry in cabin["recent_fluid"]:
+            if entry["motif"] in promoted_set:
+                # Each distinct causal Reflect records its own legitimate promotion.
+                cabin["consolidated_motifs"].append({**entry, "promoted_at": at})
+            else:
+                remaining.append(entry)
+        cabin["recent_fluid"] = remaining
+    if nf is not None:
+        sid = data.get("session_id")
+        for f_item in nf:
+            _stage_fluid_entry(cabin, f_item, default_session=sid, default_at=at)
+    cabin["self_core"] = cleaned_core
+    cabin["updated_at"] = at
+    return cleaned_core, promoted, nf
+
+
+def apply_reflection(home: Path | str, persona_id: str, reflection: dict, *, day: str) -> dict:
+    """Validate and commit an offline Reflect consolidation from the bound lineage model."""
+    require(effective_time(day), "invalid reference day")
+    _validate_reflection_shape(reflection)
+    lineage = reflection["lineage"]
 
     personas_dir = _personas_root(home, create=False)
     with _locked(personas_dir):
@@ -1776,47 +1821,7 @@ def apply_reflection(home: Path | str, persona_id: str, reflection: dict, *, day
         require(lineage == cabin["active_lineage"],
                 "only the cabin's bound active_lineage may consolidate its self_core")
         _screen_for_level(reflection, cabin["level"])
-        cleaned_core = validate_subjective_core(
-            new_core_raw,
-            max_chars=int(cabin["budgets"]["max_core_chars"]),
-        )
-        active_fluid = {item["motif"]: item for item in _rank_active_fluid(cabin, day)}
-        if cleaned_core != cabin["self_core"]:
-            require(bool(promoted),
-                    "updating self_core requires at least one promotable motif from recent_fluid")
-        for motif in promoted:
-            require(motif in active_fluid and active_fluid[motif]["promotable"],
-                    f"motif {motif} has not reached multi-session echo or high-resonance threshold")
-
-        promoted_set = set(promoted)
-        if "new_fluid" in reflection and reflection["new_fluid"] is not None:
-            nf = reflection["new_fluid"]
-            require(type(nf) is list and len(nf) <= 8, "new_fluid must be a list of up to 8 items")
-            for f_item in nf:
-                require(type(f_item) is dict and f_item.get("motif") not in promoted_set,
-                        "promoted motif cannot be simultaneously re-staged in new_fluid")
-        else:
-            nf = None
-
-        if promoted:
-            remaining = []
-            for entry in cabin["recent_fluid"]:
-                if entry["motif"] in promoted_set:
-                    cabin["consolidated_motifs"].append({
-                        **entry,
-                        "promoted_at": day,
-                    })
-                else:
-                    remaining.append(entry)
-            cabin["recent_fluid"] = remaining
-
-        if nf is not None:
-            sid = reflection.get("session_id")
-            for f_item in nf:
-                _stage_fluid_entry(cabin, f_item, default_session=sid, default_at=day)
-
-        cabin["self_core"] = cleaned_core
-        cabin["updated_at"] = day
+        cleaned_core, promoted, nf = _apply_reflection_state(cabin, reflection, day)
         refl_event = {
             "lineage": lineage,
             "new_self_core": cleaned_core,
@@ -2299,13 +2304,14 @@ def resolve_handover(
                 commit_message=f"Seal persona cabin {persona_id} dormant; spawn zero-history newborn {new_persona_id}",
                 prepared_event=seal_event,
             )
+            policy_rebound = rebound_policy is not None
+            if policy_rebound:
+                _atomic_json(personas_dir / "policy.json", rebound_policy)
         except Exception:
-            _cleanup_dir(new_cdir)
-            raise
-
-        policy_rebound = rebound_policy is not None
-        if policy_rebound:
-            _atomic_json(personas_dir / "policy.json", rebound_policy)
+            # Either commit or the policy publication may already have happened.
+            # Keep both cabins and their originals for read-only reconciliation;
+            # a failed acknowledgement is not a rollback or permission to retry.
+            raise Invalid(_PUBLICATION_UNKNOWN) from None
 
         return {
             "status": "newborn_created",
@@ -2494,26 +2500,7 @@ def reconcile_cabin(home: Path | str, persona_id: str) -> dict:
             elif kind == "reflect":
                 require(data.get("lineage") == cabin["active_lineage"],
                         "reflect event lineage mismatch during reconcile")
-                cleaned_core = validate_subjective_core(
-                    data["new_self_core"],
-                    max_chars=int(cabin["budgets"]["max_core_chars"]),
-                )
-                promoted_set = set(data.get("promoted_motifs", []))
-                if promoted_set:
-                    remaining = []
-                    for entry in cabin["recent_fluid"]:
-                        if entry["motif"] in promoted_set:
-                            # Each distinct causal Reflect records its own
-                            # legitimate promotion; the motif may recur later.
-                            cabin["consolidated_motifs"].append({**entry, "promoted_at": at})
-                        else:
-                            remaining.append(entry)
-                    cabin["recent_fluid"] = remaining
-                if "new_fluid" in data and data["new_fluid"] is not None:
-                    sid = data.get("session_id")
-                    for f_item in data["new_fluid"]:
-                        _stage_fluid_entry(cabin, f_item, default_session=sid, default_at=at)
-                cabin["self_core"] = cleaned_core
+                _apply_reflection_state(cabin, data, at)
             elif kind == "handover_adopt":
                 new_lin = data["lineage"]
                 require(type(new_lin) is str and ids(new_lin), "invalid lineage in handover_adopt")

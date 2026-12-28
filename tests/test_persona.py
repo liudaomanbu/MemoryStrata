@@ -1827,6 +1827,225 @@ class PersonaCabinTests(unittest.TestCase):
                     self.assertEqual(self._cabin_snapshot(cdir.parent / pid)[0], snapshot)
                     self.assertEqual(persona.reconcile_cabin(home, pid)["head_commit"], head)
 
+    def test_v2_reflect_validate_promotion_in_write_and_causal_replay(self):
+        # Ordinary synthetic equivalents of the same invalid Reflect input.
+        # In the future-time case, the evidence exists but is not visible at at.
+        cases = (
+            ("empty", "2031-06-02", 0.95, [], None, "requires at least one promotable"),
+            ("below", "2031-06-02", 0.4, ["taste.rain"], None, "has not reached"),
+            ("future", "2031-06-05", 0.95, ["taste.rain"], None, "has not reached"),
+            ("restage", "2031-06-02", 0.95, ["taste.rain"],
+             [{"motif": "taste.rain", "statement": "我喜欢雨声。"}],
+             "cannot be simultaneously re-staged"),
+        )
+        for name, evidence_day, resonance, promoted, nf, error in cases:
+            with self.subTest(name=name):
+                home = self.home.parent / name
+                persona.create_cabin(home, "mind", lineage="fixture", at="2031-06-01")
+                cdir = home / "personas" / "mind"
+                persona.record_interaction(home, "mind", {
+                    "session_id": "evidence", "recorded_at": evidence_day,
+                    "fluid": [{"motif": "taste.rain", "statement": "我喜欢雨声。",
+                               "resonance": resonance}],
+                })
+                data = {"lineage": "fixture", "new_self_core": "我喜欢雨声。",
+                        "promoted_motifs": promoted}
+                if nf is not None:
+                    data.update(new_fluid=nf, session_id="reflect-one")
+                at = "2031-06-03"
+                before = self._cabin_snapshot(cdir)
+                with self.assertRaisesRegex(Invalid, error):
+                    persona.apply_reflection(home, "mind", data, day=at)
+                self.assertEqual(self._cabin_snapshot(cdir), before)
+                _, tips = persona._persona_event_order(self._event_objects(cdir))
+                reflect_hash, _ = self._write_synthetic_event(cdir, {
+                    "format": "persona-event-v2", "persona_id": "mind",
+                    "kind": "reflect", "at": at, "after": tips, "data": data,
+                })
+                if name == "below":
+                    # A later causal record would supply a second session and
+                    # high resonance, but cannot retrospectively authorize this Reflect.
+                    self._write_synthetic_event(cdir, {
+                        "format": "persona-event-v2", "persona_id": "mind",
+                        "kind": "record", "at": "2031-06-05", "after": [reflect_hash],
+                        "data": {"session_id": "later-evidence",
+                                 "fluid": [{"motif": "taste.rain", "statement": "我喜欢雨声。",
+                                            "resonance": 0.99}]},
+                    })
+                before_replay = self._cabin_snapshot(cdir)
+                with self.assertRaisesRegex(Invalid, error):
+                    persona.reconcile_cabin(home, "mind")
+                self.assertEqual(self._cabin_snapshot(cdir), before_replay)
+
+    def test_v2_reflect_validate_same_input_shape_on_write_and_replay(self):
+        base = {"lineage": "fixture", "new_self_core": "", "promoted_motifs": []}
+        cases = (
+            ("missing", {k: v for k, v in base.items() if k != "promoted_motifs"}),
+            ("duplicates", {**base, "promoted_motifs": ["taste.rain", "taste.rain"]}),
+            ("invalid-id", {**base, "promoted_motifs": ["not an id"]}),
+            ("too-many", {**base, "new_fluid": [{"motif": "taste.rain"}] * 9}),
+            ("not-list", {**base, "new_fluid": {"motif": "taste.rain"}}),
+            ("not-object", {**base, "new_fluid": ["taste.rain"]}),
+            ("invalid-fluid-id", {**base, "new_fluid": [
+                {"motif": ["taste.rain"], "statement": "我喜欢雨声。"}]}),
+        )
+        for name, data in cases:
+            with self.subTest(name=name):
+                home = self.home.parent / name
+                persona.create_cabin(home, "mind", lineage="fixture", at="2031-06-01")
+                cdir = home / "personas" / "mind"
+                before = self._cabin_snapshot(cdir)
+                with self.assertRaises(Invalid):
+                    persona.apply_reflection(home, "mind", data, day="2031-06-03")
+                self.assertEqual(self._cabin_snapshot(cdir), before)
+                root, = self._event_objects(cdir)
+                self._write_synthetic_event(cdir, {
+                    "format": "persona-event-v2", "persona_id": "mind",
+                    "kind": "reflect", "at": "2031-06-03", "after": [root],
+                    "data": data,
+                })
+                before_replay = self._cabin_snapshot(cdir)
+                with self.assertRaises(Invalid):
+                    persona.reconcile_cabin(home, "mind")
+                self.assertEqual(self._cabin_snapshot(cdir), before_replay)
+
+    def test_v2_reflect_unrelated_concurrent_record_cannot_change_promotion(self):
+        for resonance in (0.4, 0.95):
+            with self.subTest(resonance=resonance):
+                home = self.home.parent / ("low" if resonance < 0.9 else "high")
+                persona.create_cabin(home, "mind", lineage="fixture", at="2031-06-01")
+                cdir = home / "personas" / "mind"
+                persona.record_interaction(home, "mind", {
+                    "session_id": "rain-evidence", "recorded_at": "2031-06-02",
+                    "fluid": [{"motif": "taste.rain", "statement": "我喜欢雨声。",
+                               "resonance": resonance}],
+                })
+                _, tips = persona._persona_event_order(self._event_objects(cdir))
+                data = {"lineage": "fixture", "new_self_core": "我喜欢雨声。",
+                        "promoted_motifs": ["taste.rain"]}
+                if resonance < 0.9:
+                    before = self._cabin_snapshot(cdir)
+                    with self.assertRaisesRegex(Invalid, "has not reached"):
+                        persona.apply_reflection(home, "mind", data, day="2031-06-04")
+                    self.assertEqual(self._cabin_snapshot(cdir), before)
+                    reflect, _ = self._write_synthetic_event(cdir, {
+                        "format": "persona-event-v2", "persona_id": "mind",
+                        "kind": "reflect", "at": "2031-06-04", "after": tips, "data": data,
+                    })
+                else:
+                    persona.apply_reflection(home, "mind", data, day="2031-06-04")
+                    reflect, = self._event_objects(cdir, kind="reflect")
+                separate, _ = self._write_synthetic_event(cdir, {
+                    "format": "persona-event-v2", "persona_id": "mind",
+                    "kind": "record", "at": "2031-06-03", "after": tips,
+                    "data": {"session_id": "sun-evidence",
+                             "fluid": [{"motif": "taste.sun", "statement": "我喜欢阳光。",
+                                        "resonance": 0.99}]},
+                })
+                ordered, frontier = persona._persona_event_order(self._event_objects(cdir))
+                self.assertLess(ordered.index(separate), ordered.index(reflect))
+                self.assertEqual(set(frontier), {reflect, separate})
+                if resonance < 0.9:
+                    before = self._cabin_snapshot(cdir)
+                    with self.assertRaisesRegex(Invalid, "has not reached"):
+                        persona.reconcile_cabin(home, "mind")
+                    self.assertEqual(self._cabin_snapshot(cdir), before)
+                else:
+                    rebuilt = persona.reconcile_cabin(home, "mind")
+                    cabin = persona.parse((cdir / "cabin.json").read_bytes())
+                    self.assertEqual(cabin["self_core"], "我喜欢雨声。")
+                    self.assertEqual([(x["motif"], x["sessions"]) for x in cabin["consolidated_motifs"]],
+                                     [("taste.rain", ["rain-evidence"])])
+                    self.assertEqual([x["motif"] for x in cabin["recent_fluid"]], ["taste.sun"])
+                    before = self._cabin_snapshot(cdir)
+                    self.assertEqual(persona.reconcile_cabin(home, "mind")["head_commit"],
+                                     rebuilt["head_commit"])
+                    after = self._cabin_snapshot(cdir)
+                    # A successful Git add may refresh index stat-cache bytes.
+                    self.assertEqual((after[0], after[2]), (before[0], before[2]))
+
+    def test_v2_create_preserve_simulated_publication_result_unknown(self):
+        # A plain persistence mock models a side effect and a lost reply.
+        # No actual Git commit failure, HEAD manipulation or cleanup is executed.
+        for reason in ("synthetic commit outcome unknown", "synthetic HEAD reply missing"):
+            with self.subTest(reason=reason):
+                home = self.home.parent / reason.replace(" ", "-")
+                cdir = home / "personas" / "mind"
+                def simulated_publish(target, *args, **kwargs):
+                    self.assertEqual(target, cdir)
+                    self.assertTrue(target.is_dir())
+                    (target / "synthetic-original").write_bytes(b"retained fixture")
+                    (target / ".git").mkdir()
+                    (target / ".git" / "synthetic-object").write_bytes(b"simulated history")
+                    raise Invalid(reason)
+                with (patch.object(persona, "_persist_cabin_unlocked", side_effect=simulated_publish) as persist,
+                      patch.object(persona, "_cleanup_dir", create=True) as cleanup):
+                    with self.assertRaises(Invalid) as caught:
+                        persona.create_cabin(home, "mind", lineage="fixture", at="2031-06-01")
+                persist.assert_called_once()
+                cleanup.assert_not_called()
+                self.assertEqual(str(caught.exception), persona._PUBLICATION_UNKNOWN)
+                self.assertIn("outcome unknown", str(caught.exception))
+                self.assertIn("read-only before retry", str(caught.exception))
+                self.assertNotIn(reason, str(caught.exception))
+                self.assertEqual((cdir / "synthetic-original").read_bytes(), b"retained fixture")
+                self.assertEqual((cdir / ".git" / "synthetic-object").read_bytes(), b"simulated history")
+
+    def test_v2_newborn_preserve_simulated_publication_result_unknown(self):
+        for stage in ("newborn-commit", "newborn-reply", "old-reply", "policy"):
+            with self.subTest(stage=stage):
+                home = self.home.parent / stage
+                persona.create_cabin(home, "mind", lineage="fixture-old", at="2031-06-01")
+                persona.configure_policy(home, mode="global", global_persona="mind")
+                cdir = home / "personas" / "mind"
+                born_dir = cdir.parent / "born"
+                policy_path = cdir.parent / "policy.json"
+                old_before = self._cabin_snapshot(cdir)
+                policy_before = policy_path.read_bytes()
+                aud = persona.prepare_handover_audition(home, "mind",
+                                                         candidate_lineage="fixture-new", day="2031-06-03")
+                calls = []
+                def simulated_publish(target, cabin, **kw):
+                    calls.append(target)
+                    self.assertTrue(target.is_dir())
+                    # Simulated durable bytes only; no actual Git failure or deletion.
+                    (target / "synthetic-original").write_bytes(b"retained fixture")
+                    if target == born_dir:
+                        (target / ".git").mkdir()
+                    (target / ".git" / "synthetic-object").write_bytes(b"simulated history")
+                    if ((target == born_dir and stage.startswith("newborn"))
+                            or (target == cdir and stage == "old-reply")):
+                        raise Invalid("synthetic publication reply not available")
+                    return {**cabin, "head_commit": "a" * 40}
+                def simulated_policy(path, data):
+                    self.assertEqual(path, policy_path)
+                    raise Invalid("synthetic policy publication reply not available")
+                with (patch.object(persona, "_persist_cabin_unlocked", side_effect=simulated_publish),
+                      patch.object(persona, "_atomic_json", side_effect=simulated_policy) as policy_write,
+                      patch.object(persona, "_cleanup_dir", create=True) as cleanup):
+                    with self.assertRaises(Invalid) as caught:
+                        persona.resolve_handover(home, "mind", ticket=aud["ticket"], decision="newborn",
+                                                 new_persona_id="born", candidate_lineage="fixture-new",
+                                                 day="2031-06-03")
+                cleanup.assert_not_called()
+                self.assertEqual(str(caught.exception), persona._PUBLICATION_UNKNOWN)
+                self.assertNotIn("synthetic", str(caught.exception))
+                self.assertEqual(policy_path.read_bytes(), policy_before)
+                old_called = not stage.startswith("newborn")
+                self.assertEqual(calls, [born_dir, cdir] if old_called else [born_dir])
+                if stage == "policy":
+                    policy_write.assert_called_once()
+                else:
+                    policy_write.assert_not_called()
+                for target in calls:
+                    self.assertEqual((target / "synthetic-original").read_bytes(), b"retained fixture")
+                    self.assertEqual((target / ".git" / "synthetic-object").read_bytes(), b"simulated history")
+                after = self._cabin_snapshot(cdir)
+                expected_files = dict(old_before[0])
+                if old_called:
+                    expected_files["synthetic-original"] = b"retained fixture"
+                self.assertEqual(after, (expected_files, old_before[1], old_before[2]))
+
     def test_largest_cli_json_event_round_trips_without_truncation(self):
         # A valid JSON input exactly at the existing CLI 1 MiB limit can
         # produce a larger serialized event because of its envelope.
