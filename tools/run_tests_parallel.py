@@ -225,6 +225,7 @@ def run_one_file(
                 stderr=subprocess.STDOUT,
                 timeout=timeout,
                 env=env,
+                **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}),
             )
         except subprocess.TimeoutExpired as exc:
             output, readable = _diagnostics(stream)
