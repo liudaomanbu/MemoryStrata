@@ -11,13 +11,19 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 import time
 import unittest
+
+
+DEFAULT_TIMEOUT = 900.0  # Seconds per worker, not time waiting in the queue.
+MAX_OUTPUT_BYTES = 256 * 1024
+_TRUNCATED = b"\n[worker output truncated]\n"
 
 
 # Measured relative cost hints for heavy Git-backed test modules so long files
@@ -117,14 +123,74 @@ def _read_worker_result(result_file: Path) -> tuple[dict, str]:
     return meta, ""
 
 
+def _positive_timeout(value) -> float:
+    try:
+        if isinstance(value, bool):
+            raise ValueError
+        seconds = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("worker timeout must be a finite positive number of seconds") from None
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError("worker timeout must be a finite positive number of seconds")
+    return seconds
+
+
+def _timeout_arg(value: str) -> float:
+    try:
+        return _positive_timeout(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
+def _limited_bytes(data: bytes) -> bytes:
+    if len(data) <= MAX_OUTPUT_BYTES:
+        return data
+    side = (MAX_OUTPUT_BYTES - len(_TRUNCATED)) // 2
+    return data[:side] + _TRUNCATED + data[-side:]
+
+
+def _read_output(stream) -> str:
+    """Read a bounded snapshot, retaining both start and end of long diagnostics."""
+    size = stream.seek(0, os.SEEK_END)
+    stream.seek(0)
+    if size <= MAX_OUTPUT_BYTES:
+        data = stream.read(MAX_OUTPUT_BYTES)
+    else:
+        side = (MAX_OUTPUT_BYTES - len(_TRUNCATED)) // 2
+        first = stream.read(side)
+        stream.seek(size - side)
+        data = first + _TRUNCATED + stream.read(side)
+    return data.decode("utf-8", errors="replace")
+
+
+def _diagnostics(stream) -> tuple[str, bool]:
+    try:
+        return _read_output(stream), True
+    except OSError as exc:
+        return f"worker diagnostic read failed ({type(exc).__name__})", False
+
+
+def _failure(test_file: Path, elapsed: float | None, reason: str, output: str) -> dict:
+    # Keep the legacy counters numeric for aggregation, but these are *zero
+    # contributions*, not observed zero tests/skips. No final counts are known.
+    return {
+        "file": test_file.as_posix(), "returncode": None, "ok": False,
+        "ran": 0, "skipped": 0, "elapsed": elapsed, "output": output,
+        "reason": reason, "complete": False,
+    }
+
+
 def run_one_file(
     test_file: Path,
     start_dir: Path,
     result_dir: Path,
     index: int,
     python_exe: str = sys.executable,
+    *,
+    timeout: float = DEFAULT_TIMEOUT,
 ) -> dict:
     """Execute a single test file in an isolated child process."""
+    timeout = _positive_timeout(timeout)
     result_file = result_dir / f"result_{index}.json"
     cmd = [
         python_exe,
@@ -143,27 +209,50 @@ def run_one_file(
     t0 = time.monotonic()
     env = dict(os.environ)
     env["PYTHONIOENCODING"] = "utf-8"
-    try:
-        proc = subprocess.run(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=env,
-        )
-    except OSError as exc:
-        returncode, output, meta = None, f"worker launch failed ({type(exc).__name__})", {}
-    else:
-        returncode, output = proc.returncode, proc.stdout or ""
-        meta, problem = _read_worker_result(result_file)
-        if problem:
-            output = f"{output.rstrip()}\n{problem}".lstrip("\n")
+    # A private ordinary temporary file avoids waiting for EOF on a PIPE that a
+    # worker's descendants may still hold. subprocess.run(timeout=...) kills
+    # and waits for its direct child on timeout; it does not prove that the
+    # entire descendant tree has exited. Process creation itself is not always
+    # interruptible by subprocess timeouts. Diagnostic reads are bounded, not a
+    # live cap on bytes written to disk by the tests themselves.
+    # Keep this file independent of result_dir: a remaining Windows descendant
+    # holding the inherited output handle must not prevent result-dir cleanup.
+    with TemporaryFile(mode="w+b") as stream:
+        try:
+            proc = subprocess.run(
+                cmd,
+                stdout=stream,
+                stderr=subprocess.STDOUT,
+                timeout=timeout,
+                env=env,
+            )
+        except subprocess.TimeoutExpired as exc:
+            output, readable = _diagnostics(stream)
+            # With file redirection the exception normally has no output.
+            # Accept its optional partial bytes/text without duplicating the file.
+            if (not output or not readable) and exc.output:
+                partial = exc.output
+                if isinstance(partial, str):
+                    partial = partial.encode("utf-8", errors="replace")
+                fallback = _limited_bytes(partial).decode("utf-8", errors="replace")
+                output = f"{fallback}\n{output}".rstrip()
+            message = (f"worker timed out after {timeout:g}s; no verified final counts. "
+                       "Direct child cleanup does not establish descendant-tree exit.")
+            return _failure(test_file, time.monotonic() - t0, "timeout",
+                            f"{output.rstrip()}\n{message}".lstrip("\n"))
+        except OSError as exc:
+            return _failure(test_file, time.monotonic() - t0, "launch_error",
+                            f"worker launch failed ({type(exc).__name__})")
+        output, readable = _diagnostics(stream)
+    returncode = proc.returncode
+    meta, problem = _read_worker_result(result_file)
+    if problem:
+        output = f"{output.rstrip()}\n{problem}".lstrip("\n")
     elapsed = time.monotonic() - t0
     ran = meta.get("ran", 0)
     skipped = meta.get("skipped", 0)
-    ok = returncode == 0 and meta.get("ok") is True and ran > 0
+    complete = not problem
+    ok = returncode == 0 and readable and complete and meta.get("ok") is True and ran > 0
     return {
         "file": test_file.as_posix(),
         "returncode": returncode,
@@ -172,6 +261,9 @@ def run_one_file(
         "skipped": skipped,
         "elapsed": elapsed,
         "output": output,
+        "reason": (None if ok else "invalid_result" if problem else
+                   "diagnostic_error" if not readable else "test_failed"),
+        "complete": complete,
     }
 
 
@@ -182,8 +274,10 @@ def run_all(
     workers: int | None = None,
     python_exe: str = sys.executable,
     verbose: bool = False,
+    timeout: float = DEFAULT_TIMEOUT,
 ) -> tuple[int, list[dict]]:
     """Run all discovered test files in parallel and return (exit_code, results)."""
+    timeout = _positive_timeout(timeout)
     files = discover_test_files(start_dir, pattern=pattern)
     if not files:
         print(f"No test files matching {pattern!r} found under {start_dir}", file=sys.stderr)
@@ -202,43 +296,66 @@ def run_all(
 
     with TemporaryDirectory(prefix="ms_parallel_tests_") as tmp:
         result_dir = Path(tmp)
+
+        def execute(path: Path, index: int) -> dict:
+            # Start the clock inside the executing thread, not at pool submission.
+            started = time.monotonic()
+            try:
+                return run_one_file(path, start_dir, result_dir, index, python_exe,
+                                    timeout=timeout)
+            except Exception as exc:
+                return _failure(path, time.monotonic() - started, "worker_error",
+                                f"worker execution failed ({type(exc).__name__})")
+
         with ThreadPoolExecutor(max_workers=worker_count) as pool:
             future_map = {
-                pool.submit(run_one_file, path, start_dir, result_dir, idx, python_exe): path
+                pool.submit(execute, path, idx): path
                 for idx, path in enumerate(files)
             }
             for future in as_completed(future_map):
-                res = future.result()
+                try:
+                    res = future.result()
+                except Exception as exc:
+                    # Executor-level failure: no trustworthy start time or counts.
+                    res = _failure(future_map[future], None, "worker_error",
+                                   f"worker future failed ({type(exc).__name__})")
                 results.append(res)
                 status = "PASS" if res["ok"] else "FAIL"
-                skip_note = f", skipped={res['skipped']}" if res["skipped"] else ""
-                print(
-                    f"[{status}] {res['file']} ({res['ran']} tests{skip_note}, {res['elapsed']:.1f}s)",
-                    flush=True,
-                )
+                if res["complete"]:
+                    skip_note = f", skipped={res['skipped']}" if res["skipped"] else ""
+                    counts = f"{res['ran']} tests{skip_note}"
+                else:
+                    counts = f"counts unavailable, {res['reason']}"
+                elapsed = (f"{res['elapsed']:.1f}s" if res["elapsed"] is not None
+                           else "elapsed unavailable")
+                print(f"[{status}] {res['file']} ({counts}, {elapsed})", flush=True)
                 if verbose and res["ok"]:
                     print(res["output"], flush=True)
                 if not res["ok"]:
                     failures.append(res)
 
     wall = time.monotonic() - t0
-    total_ran = sum(r["ran"] for r in results)
-    total_skipped = sum(r["skipped"] for r in results)
-    total_cpu = sum(r["elapsed"] for r in results)
+    total_ran = sum(r["ran"] for r in results if r["complete"])
+    total_skipped = sum(r["skipped"] for r in results if r["complete"])
+    total_cpu = sum(r["elapsed"] for r in results if r["elapsed"] is not None)
+    incomplete = sum(not r["complete"] for r in results)
+    count_note = " (verified final counts only)" if incomplete else ""
 
     if failures:
         print("\n=== FAILED TEST FILES ===", file=sys.stderr)
         for res in sorted(failures, key=lambda r: r["file"]):
+            ran = res["ran"] if res["complete"] else "unknown"
             print(
-                f"\n--- {res['file']} (exit={res['returncode']}, ran={res['ran']}) ---",
+                f"\n--- {res['file']} (exit={res['returncode']}, ran={ran}, reason={res['reason']}) ---",
                 file=sys.stderr,
             )
             print(res["output"], file=sys.stderr)
 
     print(
         f"\nSummary: {len(results) - len(failures)}/{len(results)} files passed, "
-        f"{total_ran} tests ran, {total_skipped} skipped "
-        f"in {wall:.1f}s wall ({total_cpu:.1f}s cumulative).",
+        f"{total_ran} tests ran, {total_skipped} skipped{count_note} "
+        f"in {wall:.1f}s wall ({total_cpu:.1f}s cumulative)."
+        + (f" Incomplete files (unknown counts): {incomplete}." if incomplete else ""),
         flush=True,
     )
     return (0 if not failures and total_ran > 0 else 1), results
@@ -272,6 +389,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Number of parallel worker processes (default: min(cpu_count, 4) on Linux, min(cpu_count, 2) on macOS/Windows)",
     )
     parser.add_argument(
+        "--timeout",
+        type=_timeout_arg,
+        default=DEFAULT_TIMEOUT,
+        help="Per-file worker timeout in seconds (default: 900; excludes queue time)",
+    )
+    parser.add_argument(
         "-v",
         "--verbose",
         action="store_true",
@@ -299,6 +422,7 @@ def main(argv: list[str] | None = None) -> int:
         pattern=args.pattern,
         workers=args.workers,
         verbose=args.verbose,
+        timeout=args.timeout,
     )
     return code
 
