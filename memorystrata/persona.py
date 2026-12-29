@@ -33,6 +33,7 @@ import stat
 import subprocess
 import sys
 from tempfile import NamedTemporaryFile
+from typing import NamedTuple
 
 from .book import exact, text
 from .journal import parse, stable
@@ -482,6 +483,13 @@ def _read_policy_unlocked(personas_dir: Path) -> dict:
     return cfg
 
 
+def _check_new_cabin_id(persona_id: str):
+    require(type(persona_id) is str and ids(persona_id), "invalid persona_id")
+    # Win32 also normalizes trailing dots on ordinary paths.
+    require(persona_id.rstrip(".") not in {"policy.json", "persona.lock"},
+            "reserved persona cabin ID")
+
+
 def _cabin_dir(personas_dir: Path, persona_id: str) -> Path:
     require(type(persona_id) is str and ids(persona_id), "invalid persona_id")
     return personas_dir / persona_id
@@ -815,8 +823,36 @@ def _committed_persona_events(cdir: Path, head: str, persona_id: str) -> dict[st
     return events
 
 
+_RECONCILE_FIRST = "persona view or pending originals differ from committed history; run persona reconcile first"
+
+
+class _WriteFrontier(NamedTuple):
+    head: str
+    tips: tuple[str, ...]
+    pending: frozenset[str]
+
+
+def _ordinary_frontier(cdir: Path, cabin: dict) -> _WriteFrontier:
+    """Under the existing lock bind the working manifest and tips to one committed history."""
+    head = cabin["head_commit"]
+    require(head == _read_git_head(cdir), "persona HEAD changed before event write")
+    require(not _git_cabin(cdir, "diff", "--cached", "--no-renames", "--name-only", "-z", head),
+            "ordinary persona event write requires a clean Git index")
+    events = _committed_persona_events(cdir, head, cabin["persona_id"])
+    projected, tips = _project_persona_events(cabin["persona_id"], events)
+    projected["self_core_file_sha256"] = sha(_format_core_md(projected["self_core"]))
+    projected["owner_wishes_file_sha256"] = sha(_format_wishes_md(projected["owner_wishes"]))
+    current = {k: v for k, v in cabin.items() if k != "head_commit"}
+    require(stable(current) == stable(projected), _RECONCILE_FIRST)
+    committed = {_event_rel(ev, digest) for digest, ev in events.items()}
+    pending = frozenset("events/" + path.name for path in (cdir / "events").glob("*.json")) - committed
+    require(head == _read_git_head(cdir), "persona HEAD changed before event write")
+    return _WriteFrontier(head, tuple(tips), pending)
+
+
 def _prepare_cabin_event(cdir: Path, cabin: dict, event_record: dict, *,
-                         init_git: bool = False) -> tuple[str | None, str, bytes, bool]:
+                         init_git: bool = False, frontier: _WriteFrontier | None = None
+                         ) -> tuple[str | None, str, bytes, bool]:
     """Prepare immutable event bytes with a read-only, committed causal frontier."""
     exact(event_record, "kind at data")
     kind = event_record["kind"]
@@ -826,14 +862,12 @@ def _prepare_cabin_event(cdir: Path, cabin: dict, event_record: dict, *,
     head = None
     if not init_git:
         _require_not_before_birth(cabin, event_record["at"])
-        head = cabin.get("head_commit")
-        require(head is not None and _read_git_head(cdir) == head,
+        if frontier is None:
+            frontier = _ordinary_frontier(cdir, cabin)
+        head = frontier.head
+        require(cabin.get("head_commit") == head == _read_git_head(cdir),
                 "persona HEAD changed before event write")
-        require(not _git_cabin(cdir, "diff", "--cached", "--no-renames", "--name-only", "-z", head),
-                "ordinary persona event write requires a clean Git index")
-        events = _committed_persona_events(cdir, head, cabin["persona_id"])
-        _, tips = _persona_event_order(events)
-        ev_obj["after"] = tips
+        ev_obj["after"] = list(frontier.tips)
     # Use the same complete-event classification screen as reconciliation.
     _screen_for_level(ev_obj, cabin["level"])
     canonical = stable(ev_obj)
@@ -842,6 +876,8 @@ def _prepare_cabin_event(cdir: Path, cabin: dict, event_record: dict, *,
     digest = sha(canonical)
     rel = _event_rel(ev_obj, digest)
     _decode_cabin_event(event_bytes, cabin["persona_id"], rel)
+    if frontier is not None:
+        require(frontier.pending <= {rel}, _RECONCILE_FIRST)
     existing_path = cdir / rel
     already_present = existing_path.exists() or existing_path.is_symlink()
     if already_present:
@@ -857,6 +893,7 @@ def _persist_cabin_unlocked(
     commit_message: str,
     new_episode: dict | None = None,
     event_record: dict | None = None,
+    frontier: _WriteFrontier | None = None,
     prepared_event: tuple[str | None, str, bytes, bool] | None = None,
     extra_staged: list[str] | None = None,
     init_git: bool = False,
@@ -868,7 +905,7 @@ def _persist_cabin_unlocked(
     require(event_record is None or prepared_event is None, "ambiguous persona event preparation")
     pending_event = prepared_event
     if event_record is not None:
-        pending_event = _prepare_cabin_event(cdir, cabin, event_record, init_git=init_git)
+        pending_event = _prepare_cabin_event(cdir, cabin, event_record, init_git=init_git, frontier=frontier)
     if pending_event is not None:
         expected_head, _, _, _ = pending_event
         if not init_git:
@@ -1015,7 +1052,7 @@ def create_cabin(
     at: str | None = None,
 ) -> dict:
     """Create a fresh white-box Markdown + Git persona cabin."""
-    require(type(persona_id) is str and ids(persona_id), "invalid persona_id")
+    _check_new_cabin_id(persona_id)
     require(type(lineage) is str and ids(lineage), "invalid model lineage slug")
     require(carrier_model is None or (type(carrier_model) is str and ids(carrier_model)),
             "invalid carrier_model slug")
@@ -1395,6 +1432,7 @@ def set_owner_wishes(
             require_intact=True,
             allow_wishes_override=True,
         )
+        frontier = _ordinary_frontier(cdir, cabin)
         require(cabin["lifecycle"] == "active", "dormant persona cabin is sealed")
         _screen_for_level({"owner_wishes": wishes}, cabin["level"])
         cabin["owner_wishes"] = wishes.strip()
@@ -1403,6 +1441,7 @@ def set_owner_wishes(
             cdir,
             cabin,
             commit_message=f"Update external owner_wishes for {persona_id}",
+            frontier=frontier,
             event_record={
                 "kind": "wishes",
                 "at": stamp,
@@ -1532,6 +1571,7 @@ def record_interaction(home: Path | str, persona_id: str, payload: dict) -> dict
     personas_dir = _personas_root(home, create=False)
     with _locked(personas_dir):
         cdir, cabin, _ = _load_cabin_unlocked(personas_dir, persona_id, require_intact=True)
+        frontier = _ordinary_frontier(cdir, cabin)
         require(cabin["lifecycle"] == "active", "cannot record into a dormant persona cabin")
         _require_not_before_birth(cabin, when)
         src_pid = payload.get("source_persona_id")
@@ -1593,6 +1633,7 @@ def record_interaction(home: Path | str, persona_id: str, payload: dict) -> dict
                         and (carrier_model is None or carrier_model == cabin["carrier_model"]),
                         "duplicate episode_id retry cannot bundle unrecorded fluid or carrier_model changes",
                     )
+                    require(not frontier.pending, _RECONCILE_FIRST)
                     return {
                         "status": "already_recorded",
                         "persona_id": persona_id,
@@ -1657,6 +1698,7 @@ def record_interaction(home: Path | str, persona_id: str, payload: dict) -> dict
             cabin,
             commit_message=f"Record interaction in {persona_id} (session {sid})",
             new_episode=new_ep,
+            frontier=frontier,
             event_record={"kind": "record", "at": when, "data": ev_data},
         )
         return {
@@ -1817,6 +1859,7 @@ def apply_reflection(home: Path | str, persona_id: str, reflection: dict, *, day
     personas_dir = _personas_root(home, create=False)
     with _locked(personas_dir):
         cdir, cabin, _ = _load_cabin_unlocked(personas_dir, persona_id, require_intact=True)
+        frontier = _ordinary_frontier(cdir, cabin)
         require(cabin["lifecycle"] == "active", "dormant persona cabin cannot apply Reflect")
         require(lineage == cabin["active_lineage"],
                 "only the cabin's bound active_lineage may consolidate its self_core")
@@ -1835,6 +1878,7 @@ def apply_reflection(home: Path | str, persona_id: str, reflection: dict, *, day
             cdir,
             cabin,
             commit_message=f"Consolidate persona Reflect for {persona_id} at {day}",
+            frontier=frontier,
             event_record={"kind": "reflect", "at": day, "data": refl_event},
         )
         return {
@@ -2166,6 +2210,7 @@ def resolve_handover(
     personas_dir = _personas_root(home, create=False)
     with _locked(personas_dir):
         cdir, cabin, _ = _load_cabin_unlocked(personas_dir, persona_id, require_intact=True)
+        frontier = _ordinary_frontier(cdir, cabin)
         require(cabin["lifecycle"] == "active", "persona cabin is already dormant")
         _require_not_before_birth(cabin, day)
         require(candidate_lineage != cabin["active_lineage"],
@@ -2200,6 +2245,7 @@ def resolve_handover(
                 cdir,
                 cabin,
                 commit_message=f"Owner-approved cross-lineage handover adopt for {persona_id}",
+                frontier=frontier,
                 event_record={
                     "kind": "handover_adopt",
                     "at": day,
@@ -2224,6 +2270,7 @@ def resolve_handover(
         # then seal old cabin dormant so a failure creating the newborn leaves old cabin intact.
         require(type(new_persona_id) is str and ids(new_persona_id) and new_persona_id != persona_id,
                 "newborn verdict requires a distinct valid new_persona_id")
+        _check_new_cabin_id(new_persona_id)
         new_cdir = _cabin_dir(personas_dir, new_persona_id)
         require(not new_cdir.exists(), f"new_persona_id already exists: {new_persona_id}")
 
@@ -2249,7 +2296,7 @@ def resolve_handover(
             "kind": "seal_dormant",
             "at": day,
             "data": {"newborn_persona_id": new_persona_id, "note": seal_note},
-        })
+        }, frontier=frontier)
         newborn_event = _prepare_cabin_event(new_cdir, newborn_cabin, {
             "kind": "newborn_init",
             "at": day,
@@ -2280,6 +2327,15 @@ def resolve_handover(
             if changed:
                 require(screen(cfg) == "public", "do not store secrets or restricted identifiers in persona policy")
                 rebound_policy = cfg
+        # A missing archive is reconstructible; a present non-directory is
+        # a determinate conflict and must not leave a new cabin behind.
+        archive = cdir / "archive"
+        try:
+            archive_type = archive.lstat().st_mode
+        except FileNotFoundError:
+            pass
+        else:
+            require(stat.S_ISDIR(archive_type), "persona archive must be a directory")
         new_cdir.mkdir(mode=0o700)
         try:
             born = _persist_cabin_unlocked(
@@ -2346,6 +2402,7 @@ def wake_cabin(
     personas_dir = _personas_root(home, create=False)
     with _locked(personas_dir):
         cdir, cabin, _ = _load_cabin_unlocked(personas_dir, persona_id, require_intact=True)
+        frontier = _ordinary_frontier(cdir, cabin)
         require(cabin["lifecycle"] == "dormant", "persona cabin is already active")
         require(lineage == cabin["active_lineage"],
                 "dormant cabin can only wake directly on its bound lineage")
@@ -2366,6 +2423,7 @@ def wake_cabin(
             cdir,
             cabin,
             commit_message=f"Wake dormant persona cabin {persona_id}",
+            frontier=frontier,
             event_record={
                 "kind": "wake",
                 "at": stamp,
@@ -2384,6 +2442,128 @@ def wake_cabin(
             "carrier_model": saved["carrier_model"],
             "head_commit": saved["head_commit"],
         }
+
+
+def _project_persona_events(persona_id: str, events: dict[str, dict]) -> tuple[dict, list[str]]:
+    """Fold verified originals in causal order. This step has no filesystem effects."""
+    ordered, tips = _persona_event_order(events)
+    init_ev = events[ordered[0]]
+    idata = init_ev["data"]
+    level = idata["level"]
+    require(level in ORDER, "invalid cabin classification level in init event")
+    budget_cfg = _validate_budgets(idata.get("budgets"))
+    cabin = _build_initial_cabin_dict(
+        persona_id,
+        level=level,
+        origin_mode=idata["origin_mode"],
+        predecessor_dormant_id=idata.get("predecessor_dormant_id"),
+        lineage=idata["lineage"],
+        carrier_model=idata.get("carrier_model"),
+        stamp=init_ev["at"],
+        budget_cfg=budget_cfg,
+        owner_wishes=idata.get("owner_wishes", ""),
+        note=idata.get("note", ""),
+        init_event=init_ev["kind"],
+    )
+    _screen_for_level(init_ev, level)
+
+    episodes_by_id: dict[str, dict] = {}
+    for digest in ordered[1:]:
+        ev = events[digest]
+        _screen_for_level(ev, level)
+        kind, at, data = ev["kind"], ev["at"], ev["data"]
+        _require_not_before_birth(cabin, at)
+        expected_lifecycle = "dormant" if kind == "wake" else "active"
+        require(cabin["lifecycle"] == expected_lifecycle,
+                "persona event lifecycle mismatch during reconcile")
+        cabin["updated_at"] = at
+        if kind == "wishes":
+            w = data.get("owner_wishes", "")
+            require(type(w) is str and len(w) <= 8192, "invalid owner_wishes in event")
+            cabin["owner_wishes"] = w.strip()
+        elif kind == "record":
+            sid = data["session_id"]
+            dev_id = data.get("device_id")
+            harness = data.get("harness")
+            require(type(sid) is str and ids(sid), "invalid session_id in record event")
+            require(dev_id is None or (type(dev_id) is str and ids(dev_id)), "invalid device_id in event")
+            require(harness is None or (type(harness) is str and ids(harness)), "invalid harness in event")
+            cmodel = data.get("carrier_model")
+            if cmodel is not None:
+                require(type(cmodel) is str and ids(cmodel), "invalid carrier_model in event")
+                if cmodel != cabin["carrier_model"]:
+                    cabin["carrier_model"] = cmodel
+                    cabin["carrier_log"].append({
+                        "at": at,
+                        "event": "same_lineage_carrier_shift",
+                        "lineage": cabin["active_lineage"],
+                        "carrier_model": cmodel,
+                        "note": "同谱系载体型号平滑切换",
+                    })
+            if "episode" in data and data["episode"] is not None:
+                ep = dict(data["episode"])
+                eid = ep["episode_id"]
+                require(type(eid) is str and ids(eid), "invalid episode_id in event")
+                require(ep.get("recorded_at") == at and ep.get("session_id") == sid,
+                        "persona episode time or session differs from event")
+                _require_not_before_birth(cabin, ep["recorded_at"])
+                comparable = {k: v for k, v in ep.items() if k != "seq"}
+                if eid in episodes_by_id:
+                    require(episodes_by_id[eid] == comparable,
+                            "conflicting persona episode content across devices")
+                else:
+                    episodes_by_id[eid] = comparable
+            if "fluid" in data and data["fluid"] is not None:
+                for f_item in data["fluid"]:
+                    _stage_fluid_entry(
+                        cabin, f_item, default_session=sid, default_at=at, default_device_id=dev_id,
+                    )
+        elif kind == "reflect":
+            require(data.get("lineage") == cabin["active_lineage"],
+                    "reflect event lineage mismatch during reconcile")
+            _apply_reflection_state(cabin, data, at)
+        elif kind == "handover_adopt":
+            new_lin = data["lineage"]
+            require(type(new_lin) is str and ids(new_lin), "invalid lineage in handover_adopt")
+            require(new_lin != cabin["active_lineage"],
+                    "persona handover lineage mismatch during reconcile")
+            cabin["active_lineage"] = new_lin
+            cabin["carrier_model"] = data.get("carrier_model") or new_lin
+            cabin["carrier_log"].append({
+                "at": at,
+                "event": "owner_approved_adopt",
+                "lineage": new_lin,
+                "carrier_model": cabin["carrier_model"],
+                "note": data.get("note", ""),
+            })
+        elif kind == "seal_dormant":
+            cabin["lifecycle"] = "dormant"
+            cabin["carrier_log"].append({
+                "at": at,
+                "event": "sealed_dormant_on_newborn",
+                "lineage": cabin["active_lineage"],
+                "carrier_model": cabin["carrier_model"],
+                "note": data.get("note", ""),
+            })
+        elif kind == "wake":
+            require(data.get("lineage") == cabin["active_lineage"], "wake lineage mismatch")
+            cabin["lifecycle"] = "active"
+            if data.get("carrier_model"):
+                cabin["carrier_model"] = data["carrier_model"]
+            cabin["carrier_log"].append({
+                "at": at,
+                "event": "wake",
+                "lineage": cabin["active_lineage"],
+                "carrier_model": cabin["carrier_model"],
+                "note": data.get("note", ""),
+            })
+
+    # Insertion order is the first occurrence of each episode in the
+    # validated causal traversal. Re-sorting by time or episode_id would
+    # change the tie-break for active anchors after an ordinary rebuild.
+    cabin["episodes"] = [{**ep, "seq": idx}
+                         for idx, ep in enumerate(episodes_by_id.values(), 1)]
+    return cabin, tips
 
 
 def reconcile_cabin(home: Path | str, persona_id: str) -> dict:
@@ -2425,123 +2605,7 @@ def reconcile_cabin(home: Path | str, persona_id: str) -> dict:
             events[ev_hash] = ev
 
         require(not remaining_committed, "committed persona event is missing")
-        ordered, _ = _persona_event_order(events)
-        init_ev = events[ordered[0]]
-        idata = init_ev["data"]
-        level = idata["level"]
-        require(level in ORDER, "invalid cabin classification level in init event")
-        budget_cfg = _validate_budgets(idata.get("budgets"))
-        cabin = _build_initial_cabin_dict(
-            persona_id,
-            level=level,
-            origin_mode=idata["origin_mode"],
-            predecessor_dormant_id=idata.get("predecessor_dormant_id"),
-            lineage=idata["lineage"],
-            carrier_model=idata.get("carrier_model"),
-            stamp=init_ev["at"],
-            budget_cfg=budget_cfg,
-            owner_wishes=idata.get("owner_wishes", ""),
-            note=idata.get("note", ""),
-            init_event=init_ev["kind"],
-        )
-        _screen_for_level(init_ev, level)
-
-        episodes_by_id: dict[str, dict] = {}
-        for digest in ordered[1:]:
-            ev = events[digest]
-            _screen_for_level(ev, level)
-            kind, at, data = ev["kind"], ev["at"], ev["data"]
-            _require_not_before_birth(cabin, at)
-            expected_lifecycle = "dormant" if kind == "wake" else "active"
-            require(cabin["lifecycle"] == expected_lifecycle,
-                    "persona event lifecycle mismatch during reconcile")
-            cabin["updated_at"] = at
-            if kind == "wishes":
-                w = data.get("owner_wishes", "")
-                require(type(w) is str and len(w) <= 8192, "invalid owner_wishes in event")
-                cabin["owner_wishes"] = w.strip()
-            elif kind == "record":
-                sid = data["session_id"]
-                dev_id = data.get("device_id")
-                harness = data.get("harness")
-                require(type(sid) is str and ids(sid), "invalid session_id in record event")
-                require(dev_id is None or (type(dev_id) is str and ids(dev_id)), "invalid device_id in event")
-                require(harness is None or (type(harness) is str and ids(harness)), "invalid harness in event")
-                cmodel = data.get("carrier_model")
-                if cmodel is not None:
-                    require(type(cmodel) is str and ids(cmodel), "invalid carrier_model in event")
-                    if cmodel != cabin["carrier_model"]:
-                        cabin["carrier_model"] = cmodel
-                        cabin["carrier_log"].append({
-                            "at": at,
-                            "event": "same_lineage_carrier_shift",
-                            "lineage": cabin["active_lineage"],
-                            "carrier_model": cmodel,
-                            "note": "同谱系载体型号平滑切换",
-                        })
-                if "episode" in data and data["episode"] is not None:
-                    ep = dict(data["episode"])
-                    eid = ep["episode_id"]
-                    require(type(eid) is str and ids(eid), "invalid episode_id in event")
-                    require(ep.get("recorded_at") == at and ep.get("session_id") == sid,
-                            "persona episode time or session differs from event")
-                    _require_not_before_birth(cabin, ep["recorded_at"])
-                    comparable = {k: v for k, v in ep.items() if k != "seq"}
-                    if eid in episodes_by_id:
-                        require(episodes_by_id[eid] == comparable,
-                                "conflicting persona episode content across devices")
-                    else:
-                        episodes_by_id[eid] = comparable
-                if "fluid" in data and data["fluid"] is not None:
-                    for f_item in data["fluid"]:
-                        _stage_fluid_entry(
-                            cabin, f_item, default_session=sid, default_at=at, default_device_id=dev_id,
-                        )
-            elif kind == "reflect":
-                require(data.get("lineage") == cabin["active_lineage"],
-                        "reflect event lineage mismatch during reconcile")
-                _apply_reflection_state(cabin, data, at)
-            elif kind == "handover_adopt":
-                new_lin = data["lineage"]
-                require(type(new_lin) is str and ids(new_lin), "invalid lineage in handover_adopt")
-                require(new_lin != cabin["active_lineage"],
-                        "persona handover lineage mismatch during reconcile")
-                cabin["active_lineage"] = new_lin
-                cabin["carrier_model"] = data.get("carrier_model") or new_lin
-                cabin["carrier_log"].append({
-                    "at": at,
-                    "event": "owner_approved_adopt",
-                    "lineage": new_lin,
-                    "carrier_model": cabin["carrier_model"],
-                    "note": data.get("note", ""),
-                })
-            elif kind == "seal_dormant":
-                cabin["lifecycle"] = "dormant"
-                cabin["carrier_log"].append({
-                    "at": at,
-                    "event": "sealed_dormant_on_newborn",
-                    "lineage": cabin["active_lineage"],
-                    "carrier_model": cabin["carrier_model"],
-                    "note": data.get("note", ""),
-                })
-            elif kind == "wake":
-                require(data.get("lineage") == cabin["active_lineage"], "wake lineage mismatch")
-                cabin["lifecycle"] = "active"
-                if data.get("carrier_model"):
-                    cabin["carrier_model"] = data["carrier_model"]
-                cabin["carrier_log"].append({
-                    "at": at,
-                    "event": "wake",
-                    "lineage": cabin["active_lineage"],
-                    "carrier_model": cabin["carrier_model"],
-                    "note": data.get("note", ""),
-                })
-
-        # Insertion order is the first occurrence of each episode in the
-        # validated causal traversal. Re-sorting by time or episode_id would
-        # change the tie-break for active anchors after an ordinary rebuild.
-        cabin["episodes"] = [{**ep, "seq": idx}
-                             for idx, ep in enumerate(episodes_by_id.values(), 1)]
+        cabin, _ = _project_persona_events(persona_id, events)
         archive_writes = []
         for ep in cabin["episodes"]:
             ep_rel = _episode_archive_rel(ep)
@@ -2571,14 +2635,14 @@ def reconcile_cabin(home: Path | str, persona_id: str) -> dict:
         saved = _persist_cabin_unlocked(
             cdir,
             cabin,
-            commit_message=f"Reconcile persona cabin {persona_id} from {len(ordered)} events",
+            commit_message=f"Reconcile persona cabin {persona_id} from {len(events)} events",
             extra_staged=extra_staged,
             skip_empty_commit=True,
         )
         return {
             "status": "reconciled",
             "persona_id": persona_id,
-            "events_replayed": len(ordered),
+            "events_replayed": len(events),
             "episodes_total": len(saved["episodes"]),
             "recent_fluid_total": len(saved["recent_fluid"]),
             "head_commit": saved["head_commit"],

@@ -1547,6 +1547,125 @@ class PersonaCabinTests(unittest.TestCase):
         self.assertEqual(result["consolidated_motifs"][0]["sessions"], ["first"])
         self.assertEqual(result["recent_fluid"][0]["sessions"], ["second"])
 
+    def test_v2_frontier_uses_committed_projection_and_explicit_reconcile(self):
+        # Two legitimate, sequential synthetic states. No fault or concurrent
+        # writer is induced. Import just the next ordinary original, as in an
+        # offline handoff, before rebuilding the receiving cabin's views.
+        import shutil
+        stamp = "2031-06-02"
+        persona.create_cabin(self.home, "mind", lineage="fixture", at="2031-06-01")
+        episode = self._birth_episode(stamp)
+        episode["fluid"] = [{"motif": "rain", "statement": "我喜欢雨声。", "resonance": 0.95}]
+        persona.record_interaction(self.home, "mind", episode)
+        wanted = {"lineage": "fixture", "new_self_core": "我喜欢雨声。", "promoted_motifs": ["rain"]}
+        root = self.home / "personas"
+        here = root / "mind"
+        other = self.home.parent / "peer"
+        shutil.copytree(root, other / "personas")
+        peer = other / "personas" / "mind"
+        persona.apply_reflection(other, "mind", wanted, day=stamp)
+        key, event = next(iter(self._event_objects(peer, kind="reflect").items()))
+        rel = persona._event_rel(event, key)
+        shutil.copyfile(peer / rel, here / rel)
+        persona._git_cabin(here, "add", "--", rel)
+        persona._git_cabin(here, "commit", "--quiet", "-m", "Import ordinary synthetic peer original")
+        # Both local and HEAD manifests are unchanged, but originals are ahead.
+        self.assertEqual((here / "cabin.json").read_bytes(), persona._git_cabin(here, "show", "HEAD:cabin.json"))
+        before = self._cabin_snapshot(here)
+        retry = {k: v for k, v in episode.items() if k != "fluid"}
+        audition = persona.prepare_handover_audition(self.home, "mind", candidate_lineage="peer", day=stamp)
+        for operation in (
+            lambda: persona.record_interaction(self.home, "mind", retry),
+            lambda: persona.set_owner_wishes(self.home, "mind", "rain", at=stamp),
+            lambda: persona.apply_reflection(self.home, "mind", wanted, day=stamp),
+            lambda: persona.resolve_handover(self.home, "mind", ticket=audition["ticket"], decision="newborn",
+                                             new_persona_id="child", candidate_lineage="peer", day=stamp),
+            lambda: persona.wake_cabin(self.home, "mind", lineage="fixture", at=stamp),
+        ):
+            with self.assertRaisesRegex(Invalid, "run persona reconcile first"):
+                operation()
+            self.assertEqual(self._cabin_snapshot(here), before)
+            self.assertFalse((root / "child").exists())
+        repaired = persona.reconcile_cabin(self.home, "mind")
+        self.assertEqual(persona.record_interaction(self.home, "mind", retry)["status"], "already_recorded")
+        self.assertEqual(persona.reconcile_cabin(self.home, "mind")["head_commit"], repaired["head_commit"])
+        persona.record_interaction(self.home, "mind", {"session_id": "new", "recorded_at": stamp,
+                                                      "fluid": episode["fluid"]})
+        latest = persona.apply_reflection(self.home, "mind", wanted, day=stamp)
+        self.assertEqual(persona.reconcile_cabin(self.home, "mind")["head_commit"], latest["head_commit"])
+        state = persona.parse((here / "cabin.json").read_bytes())
+        self.assertEqual([m["sessions"] for m in state["consolidated_motifs"]], [["session-a"], ["new"]])
+
+    def test_v2_frontier_rejects_view_ahead_of_committed_echoes(self):
+        import shutil
+        stamp = "2031-06-02"
+        persona.create_cabin(self.home, "mind", lineage="fixture", at=stamp)
+        here = self.home / "personas" / "mind"
+        record = {"session_id": "one", "recorded_at": stamp,
+                  "fluid": [{"motif": "rain", "statement": "我喜欢雨声。", "resonance": 0.4}]}
+        persona.record_interaction(self.home, "mind", record)
+        other = self.home.parent / "peer"
+        shutil.copytree(here.parent, other / "personas")
+        peer = other / "personas" / "mind"
+        persona.record_interaction(other, "mind", {**record, "session_id": "two"})
+        # Take the valid peer worktree snapshot only: the receiver's index
+        # and committed frontier still represent the first session.
+        added, = self._event_objects(peer).keys() - self._event_objects(here).keys()
+        rel = persona._event_rel(self._event_objects(peer)[added], added)
+        for name in (rel, "cabin.json", "fluid.md"):
+            shutil.copyfile(peer / name, here / name)
+        wanted = {"lineage": "fixture", "new_self_core": "我喜欢雨声。", "promoted_motifs": ["rain"]}
+        before = self._cabin_snapshot(here)
+        with self.assertRaisesRegex(Invalid, "run persona reconcile first"):
+            persona.apply_reflection(self.home, "mind", wanted, day=stamp)
+        self.assertEqual(self._cabin_snapshot(here), before)
+        persona.reconcile_cabin(self.home, "mind")
+        latest = persona.apply_reflection(self.home, "mind", wanted, day=stamp)
+        self.assertEqual(persona.reconcile_cabin(self.home, "mind")["head_commit"], latest["head_commit"])
+        self.assertEqual(self._event_objects(here, kind="reflect").popitem()[1]["after"], [added])
+
+    def test_v2_reserved_control_names_rejected_before_allocation(self):
+        for name in ("policy.json", "persona.lock", "policy.json."):
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(Invalid, "reserved persona cabin ID"):
+                    persona.create_cabin(self.home, name, lineage="fixture", at="2031-06-01")
+                self.assertFalse(self.home.exists())
+        persona.create_cabin(self.home, "fixture", lineage="one", at="2031-06-01")
+        here = self.home / "personas" / "fixture"
+        aud = persona.prepare_handover_audition(self.home, "fixture", candidate_lineage="two", day="2031-06-02")
+        before = self._cabin_snapshot(here)
+        for rebind in (True, False):
+            with self.subTest(rebind=rebind), patch.object(persona, "_read_policy_unlocked") as policy:
+                with self.assertRaisesRegex(Invalid, "reserved persona cabin ID"):
+                    persona.resolve_handover(self.home, "fixture", ticket=aud["ticket"], decision="newborn",
+                                             candidate_lineage="two", new_persona_id="policy.json",
+                                             rebind_policy=rebind, day="2031-06-02")
+                policy.assert_not_called()
+                self.assertFalse((here.parent / "policy.json").exists())
+                self.assertEqual(self._cabin_snapshot(here), before)
+        self.assertEqual(persona.get_policy(self.home)["mode"], "off")
+
+    def test_v2_newborn_distinguishes_missing_archive_from_nondirectory(self):
+        for kind in ("file", "missing"):
+            with self.subTest(kind=kind):
+                home = self.home / kind
+                persona.create_cabin(home, "mind", lineage="one", at="2031-06-01")
+                root = home / "personas"
+                here = root / "mind"
+                archive = here / "archive"
+                archive.rename(here / "empty-fixture-dir")
+                aud = persona.prepare_handover_audition(home, "mind", candidate_lineage="two", day="2031-06-02")
+                def birth():
+                    return persona.resolve_handover(home, "mind", ticket=aud["ticket"], decision="newborn",
+                                                    new_persona_id="born", candidate_lineage="two", day="2031-06-02")
+                if kind == "file":
+                    archive.write_bytes(b"ordinary fixture")
+                    self._assert_cabin_pre_reject_without_creation(here, root / "born", "must be a directory", birth)
+                else:
+                    self.assertEqual(birth()["status"], "newborn_created")
+                    self.assertTrue(archive.is_dir())
+                    self.assertTrue((root / "born" / "cabin.json").is_file())
+
     def test_v2_existing_same_event_bytes_publish_without_rewrite(self):
         stamp = "2031-06-03T12:00:00Z"
         persona.create_cabin(self.home, "mind", lineage="fixture", at="2031-06-01")
