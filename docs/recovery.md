@@ -25,9 +25,13 @@ rolling back both the kit and the files, nor revoke uncontrolled copies.
    backup volume independently for metadata privacy. Under the approved target
    Root Confidentiality Model ([confidentiality-model.md](confidentiality-model.md)),
    logical disclosure tiers (`tier_id`) map many-to-one onto physical protection
-   partitions (`protection_profile`), and C-channel replication checks
-   owner-held-key ciphertext, outer filenames/manifest metadata, and actual key
-   holders independently (pending unified `v2` code landing).
+   partitions (`protection_profile`), serialized publication and consistent
+   backup snapshots run per physical partition while preserving per-record
+   `tier_id` and `policy_epoch` metadata, and sharing a physical repo never
+   grants cross-tier C-channel whole-bundle replication or off-device upload
+   clearance—C-channel replication checks every included record/history/attachment/policy
+   route as well as owner-held-key ciphertext, outer filenames/manifest metadata,
+   and actual key holders independently (pending unified `v2` code landing).
 3. Restore accepts only the latest authorized generation, checks it against
    the separate kit before reading any input, and requires independent
    sensitive-host admission. It verifies all required members, rebuilds each

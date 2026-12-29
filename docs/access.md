@@ -79,23 +79,31 @@ boundary. A per-user ACL may not exclude a process running as that user.
 ### Approved target root model (pending unified `v2` code landing)
 
 The owner-approved Root Confidentiality Model ([confidentiality-model.md](confidentiality-model.md),
-[#381](https://github.com/liudaomanbu/MemoryStrata/issues/381)) splits old
-`private` under the same-tier consistency criterion into 5 editable logical
-presets (`public`, `mentionable`, `private`, `sensitive`, `restricted`) backed
-by non-reusable `tier_id`s, decoupling three layers: (1) pure `display` labels
-and UI order (renaming has zero permission, `policy_epoch`, permit, or repo
-side effects), (2) `effective_policy@epoch` over A (context), B (outbound /
-audience + disclosure mode), and C (storage / replication / delayed-egress
-worktree) channels with `Automatic ⊆ CurrentlyReadable ⊆ EndpointEligible`
-and complete paired-route matching (no free projection recombination; preview
-effective-set diffs before publishing tier insertions or reorderings), and
-(3) explicit `protection_profile` attributes mapping multiple logical `tier_id`s
-many-to-one onto underlying physical bare-Git partitions when all reader, key,
-index, cache, and backup floors hold and low-clearance clients cannot read a
-shared bare repo directly bypassing the Broker. Secrets remain outside all
-tiers, and structural PII screening binds to name-independent protection
-capability floors rather than a hardcoded tier label. Do not treat these target
-contracts as active in `v1` code until the unified implementation lands.
+[#381](https://github.com/liudaomanbu/MemoryStrata/issues/381)) splits the two
+conflicting default behaviors inside old four-tier `private` under the
+same-tier consistency criterion, yielding 5 editable logical presets (`public`,
+`mentionable`, `private`, `sensitive`, `restricted`) backed by non-reusable
+`tier_id`s and decoupling three layers aligned 1-to-1 with
+[confidentiality-model.md §4.2](confidentiality-model.md): (1) pure `display`
+labels and UI order (renaming has zero permission, `policy_epoch`, permit, or
+repo side effects), (2) effective policy and protection constraints (`tier_id` +
+`effective_policy@epoch` + explicit `protection_profile` attributes), evaluating
+self/final payload together with all content and control sources `(C, K)` across
+A (context), B (outbound / audience + disclosure mode), and C (storage /
+replication / delayed-egress worktree) channels under
+`Automatic ⊆ CurrentlyReadable ⊆ EndpointEligible` and complete paired-route
+matching (no free projection recombination), while mapping multiple logical
+`tier_id`s many-to-one onto underlying physical bare-Git partitions (serialized
+per physical partition, without cross-granting C-channel whole-bundle
+replication clearance when low-clearance clients cannot read a shared bare repo
+directly bypassing the Broker), and (3) name-independent hard security
+invariants and cross-epoch evolution rules—secrets remain outside all tiers,
+structural PII screening binds to name-independent protection capability floors
+rather than a hardcoded tier label, tier insertions/reorderings/route-pairing
+swaps preview full-route effective-set diffs before atomic publication, and
+retired/unmapped `tier_id`s fail closed without deleting originals. Do not
+treat these target contracts as active in `v1` code until the unified
+implementation lands.
 
 ## 复现实测：冷进程与同会话读取
 
