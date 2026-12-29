@@ -161,12 +161,14 @@ def parse_device_anchor(anchor: str) -> tuple[str, str | None] | None:
     return (dev_id, attr) if (name(dev_id) and name(attr)) else None
 
 
-def _load_device_id(root: Path, vault_id: str) -> str:
-    """Read the node identity; legacy workspaces need no implicit write."""
+def _load_device_id(root: Path, vault_id: str | None = None) -> str:
+    """Read the node identity; only explicit legacy inspection may tolerate absence."""
     node_path = root / "node.json"
     try:
         mode = node_path.lstat().st_mode
     except FileNotFoundError:
+        if vault_id is None:
+            raise Invalid("node identity unavailable") from None
         # Compatibility only: the existing, deterministic logical-vault ID
         # is not a new physical node. An owner may explicitly persist it or
         # select another node ID using set_device_id. No machine data is read.
@@ -312,12 +314,23 @@ class Workspace:
             return Workspace(self.root)
 
     def issue(self, profile="local", *, harness=None):
-        require(self.active(), "workspace paused or policy changed")
-        require(harness is None or (name(harness) and screen(harness) == "public"), "invalid harness")
-        p = profile_for(self.config, profile)
-        bound = replace(p, device_id=p.device_id or self.device_id,
-                        harness=harness if harness is not None else p.harness)
-        return self.broker.issue(bound)
+        with locked(self.lockfile):
+            require(self.active(), "workspace paused or policy changed")
+            require(harness is None or (name(harness) and screen(harness) == "public"), "invalid harness")
+            p = profile_for(self.config, profile)
+            device_id = p.device_id
+            if device_id is None:
+                # The long-lived workspace may predate a trusted owner rename.
+                # Never sign with a cached or derived identity when node.json
+                # is missing/unreadable. Read and issue under the same lock.
+                try:
+                    self.device_id = _load_device_id(self.root)
+                except OSError:
+                    raise Invalid("node identity unavailable") from None
+                device_id = self.device_id
+            bound = replace(p, device_id=device_id,
+                            harness=harness if harness is not None else p.harness)
+            return self.broker.issue(bound)
 
     def owner(self, level, events, *, expected, expected_authority=None):
         """Versioned ordinary control-plane mutation. Never expose to a model."""

@@ -114,15 +114,15 @@ def batch_intake(w, scope, *, manifest, approve=None):
     if approve is None:
         return {"status": "preview", **plan, "approve": ticket}
     require(ticket == approve, "the reviewed files, ordering or destination changed")
-    with locked(w.lockfile):
-        require(w.active() and _selected(manifest, w, 128 * 1024) == raw
-                and all(_selected(path, w, 262144) == content for path, content in originals),
-                "a source or workspace changed after preview")
-        c = Client(w, scope)
-        try:
+    c = Client(w, scope)
+    try:
+        with locked(w.lockfile):
+            require(w.active() and _selected(manifest, w, 128 * 1024) == raw
+                    and all(_selected(path, w, 262144) == content for path, content in originals),
+                    "a source or workspace changed after preview")
             return c.gate.collect_selected(c.session, scope, level, selected)
-        finally:
-            c.close()
+    finally:
+        c.close()
 
 
 def intake(w, scope, *, path, external, edition="v1", level=None, inspection=None, context=None,
@@ -160,19 +160,19 @@ def intake(w, scope, *, path, external, edition="v1", level=None, inspection=Non
         return {"status": "preview", **plan, "approve": ticket}
     require(ticket == approve, "the reviewed original or destination changed")
     if not media:
-        with locked(w.lockfile):
-            # Matching an old preview is not enough if policy or the
-            # owner-only file selection changed before taking the lock.
-            require(w.active() and _selected(path, w, 262144) == contents,
-                    "source or workspace changed after preview")
-            c = Client(w, scope)
-            try:
+        c = Client(w, scope)
+        try:
+            with locked(w.lockfile):
+                # Matching an old preview is not enough if policy or the
+                # owner-only file selection changed before taking the lock.
+                require(w.active() and _selected(path, w, 262144) == contents,
+                        "source or workspace changed after preview")
                 answer = c.gate.collect(c.session, scope, external, original, edition=edition,
                                         context=context, targets=plan.get("targets"))
                 require(answer["status"] == "received", "source identity reused or intake refused")
                 return answer
-            finally:
-                c.close()
+        finally:
+            c.close()
     report = details["report"]
     capture = {"origin": "inspected", "edition": edition, "text": details["text"],
                "media": media[0], "attachment": {"sha256": sha(contents), "bytes": b64encode(contents).decode()},

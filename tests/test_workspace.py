@@ -1,5 +1,7 @@
 """Account for the whole task, not merely a step or a stale working copy."""
+from contextlib import contextmanager
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 from shutil import which
 from stat import S_IFDIR, S_IFLNK
@@ -99,6 +101,218 @@ class WorkspaceTests(unittest.TestCase):
         # Refusals leave a normal, reusable lock object and unchanged ledger.
         self.w.owner("private", [task("start", "active")], expected=0)
         self.assertEqual(self.w.broker.stores["private"].read().version, 1)
+
+    def test_issue_refreshes_device_id_and_preserves_original_capture(self):
+        from memorystrata.client import Client
+
+        w = self.w
+        old = Client(w, "unit", harness="codex")
+        self.addCleanup(old.close)
+        old_profile = old.session.profile
+        self.assertEqual(old_profile.device_id, w.device_id)
+        first = old.call({"action": "capture", "id": "old-original", "text": "Synthetic original one"})
+        self.assertEqual(first["status"], "received")
+        store = w.broker.stores["private"]
+        original = deepcopy(store.read().events[first["receipt"]])
+
+        Workspace(w.root).set_device_id("node-new")
+        self.assertEqual(w.device_id, old_profile.device_id)
+        fresh = Client(w, "unit", harness="codex")
+        self.addCleanup(fresh.close)
+        self.assertEqual(w.device_id, "node-new")
+        self.assertEqual(fresh.session.profile, replace(old_profile, device_id="node-new"))
+        # An already-issued profile is immutable; the engine's existing
+        # natural TTL renewal compares this whole profile against the old one.
+        self.assertEqual(old.session.profile, old_profile)
+        self.assertNotEqual(fresh.session.profile, old.session.profile)
+        second = fresh.call({"action": "capture", "id": "new-original", "text": "Synthetic original two"})
+        self.assertEqual(second["status"], "received")
+        book = store.read()
+        self.assertEqual(book.version, 2)
+        self.assertEqual(book.events[first["receipt"]], original)
+        self.assertEqual(book.raw[first["receipt"]]["device_id"], old_profile.device_id)
+        self.assertEqual(book.raw[second["receipt"]]["device_id"], "node-new")
+        self.assertEqual(book.raw[second["receipt"]]["harness"], "codex")
+
+    def test_issue_keeps_explicit_profile_device_id_after_owner_rename(self):
+        from memorystrata.client import Client
+
+        cfg = deepcopy(self.w.config)
+        cfg["profiles"]["local"]["device_id"] = "node-profile"
+        w = self.w.change(cfg=cfg)
+        Workspace(w.root).set_device_id("node-new")
+        # The strict local node read belongs only to the default branch.
+        with patch("memorystrata.workspace._load_device_id",
+                   side_effect=AssertionError("explicit profile need not read node identity")):
+            c = Client(w, "unit", harness="codex")
+        self.addCleanup(c.close)
+        self.assertEqual(c.session.profile.device_id, "node-profile")
+        self.assertEqual(c.session.profile.harness, "codex")
+        answer = c.call({"action": "capture", "id": "explicit-original", "text": "Synthetic explicit profile"})
+        self.assertEqual(answer["status"], "received")
+        book = w.broker.stores["private"].read()
+        self.assertEqual(book.raw[answer["receipt"]]["device_id"], "node-profile")
+
+    def test_issue_refuses_missing_or_invalid_current_node_without_writes(self):
+        w = self.w
+        node = w.root / "node.json"
+        original_node = node.read_bytes()
+        current = (w.root / "current.json").read_bytes()
+        store = w.broker.stores["private"]
+        original = store.inputs()
+        sessions = set(w.broker.sessions)
+        cached = w.device_id
+        for bad in (None, b"not json", b"[]", b'{"device_id":""}',
+                    b'{"device_id":"node-valid","extra":true}',
+                    b'{"device_id":"node-one","device_id":"node-two"}',
+                    b'{"device_id":false}', b'{"device_id":"../unsafe"}', bytes([255])):
+            with self.subTest(bad=bad):
+                if bad is None:
+                    node.unlink()
+                else:
+                    node.write_bytes(bad)
+                with self.assertRaises(Invalid):
+                    w.issue()
+                self.assertEqual(w.device_id, cached)
+                self.assertEqual(set(w.broker.sessions), sessions)
+                self.assertEqual(store.inputs(), original)
+                self.assertEqual((w.root / "current.json").read_bytes(), current)
+                if bad is None:
+                    self.assertFalse(node.exists())
+                else:
+                    self.assertEqual(node.read_bytes(), bad)
+        node.write_bytes(original_node)
+        Workspace(w.root).set_device_id("node-restored")
+        self.assertEqual(w.issue().profile.device_id, "node-restored")
+
+    def test_issue_reads_and_signs_under_same_workspace_lock(self):
+        from memorystrata import workspace
+
+        w = self.w
+        Workspace(w.root).set_device_id("node-new")
+        real_lock, real_load, real_issue = workspace.locked, workspace._load_device_id, w.broker.issue
+        events = []
+
+        @contextmanager
+        def observe_lock(path):
+            self.assertEqual(path, w.lockfile)
+            with real_lock(path):
+                events.append("lock")
+                yield
+                events.append("release")
+
+        def observe_read(root, *args, **kwargs):
+            self.assertEqual(events, ["lock"])
+            events.append("read")
+            return real_load(root, *args, **kwargs)
+
+        def observe_issue(profile):
+            self.assertEqual(events, ["lock", "read"])
+            self.assertEqual(profile.device_id, "node-new")
+            events.append("issue")
+            return real_issue(profile)
+
+        with (patch.object(workspace, "locked", observe_lock),
+              patch.object(workspace, "_load_device_id", observe_read),
+              patch.object(w.broker, "issue", observe_issue)):
+            session = w.issue()
+        self.assertEqual(events, ["lock", "read", "issue", "release"])
+        self.assertEqual(session.profile.device_id, "node-new")
+
+    def test_text_and_batch_intake_issue_before_locked_collection(self):
+        import memorystrata.intake as intake_module
+        from memorystrata import workspace
+        from memorystrata.journal import stable
+
+        w = self.w
+        store = w.broker.stores["private"]
+        root = w.root.parent
+        old_path, new_path = root/"old.txt", root/"new.txt"
+        other1, other2, manifest = root/"one.txt", root/"two.txt", root/"manifest.json"
+        for path, text in ((old_path, "Synthetic earlier original"), (new_path, "Synthetic newer original"),
+                           (other1, "Synthetic batch one"), (other2, "Synthetic batch two")):
+            path.write_text(text, encoding="utf-8")
+        manifest.write_bytes(stable({"files": [{"id": "one", "path": str(other1)},
+                                               {"id": "two", "path": str(other2)}]}))
+        original_device = w.device_id
+        sessions = set(w.broker.sessions)
+        real_lock, real_selected = workspace.locked, intake_module._selected
+        real_collect, real_batch = w.broker.collect, w.broker.collect_selected
+        inside = False
+        events, rechecked = [], []
+
+        @contextmanager
+        def observe_lock(path):
+            nonlocal inside
+            self.assertEqual(path, w.lockfile)
+            # Fail before attempting a nested OS lock even on a regression.
+            # Only ordinary sequential lock acquisitions are exercised.
+            self.assertFalse(inside, "nested workspace lock")
+            with real_lock(path):
+                inside = True
+                events.append("lock")
+                try:
+                    yield
+                finally:
+                    inside = False
+                    events.append("release")
+
+        def observe_selected(path, *args):
+            if inside:
+                rechecked.append(path)
+            return real_selected(path, *args)
+
+        def observe_collect(*args, **kwargs):
+            self.assertTrue(inside, "collection must hold workspace lock")
+            return real_collect(*args, **kwargs)
+
+        def observe_batch(*args, **kwargs):
+            self.assertTrue(inside, "batch collection must hold workspace lock")
+            return real_batch(*args, **kwargs)
+
+        def approve(operation, recheck_paths):
+            events.clear()
+            rechecked.clear()
+            with (patch.object(workspace, "locked", observe_lock),
+                  patch.object(intake_module, "locked", observe_lock),
+                  patch.object(intake_module, "_selected", observe_selected),
+                  patch.object(w.broker, "collect", observe_collect),
+                  patch.object(w.broker, "collect_selected", observe_batch)):
+                answer = operation()
+            self.assertEqual(answer["status"], "received")
+            self.assertEqual(events, ["lock", "release", "lock", "release"])
+            self.assertEqual(rechecked, recheck_paths)
+            self.assertEqual(set(w.broker.sessions), sessions)
+            return answer
+
+        def preview(path, external):
+            return intake_module.intake(w, "unit", path=path, external=external)["approve"]
+
+        first_ticket = preview(old_path, "old")
+        first = approve(lambda: intake_module.intake(w, "unit", path=old_path, external="old",
+                                                     approve=first_ticket), [old_path])["receipt"]
+        original_event = deepcopy(store.read().events[first])
+        # A preview is not a session; sign only when approved, using the
+        # trusted node identity at issuance even if the preview predates it.
+        second_ticket = preview(new_path, "new")
+        Workspace(w.root).set_device_id("node-single")
+        second = approve(lambda: intake_module.intake(w, "unit", path=new_path, external="new",
+                                                      approve=second_ticket), [new_path])["receipt"]
+        second_event = deepcopy(store.read().events[second])
+        batch_ticket = intake_module.batch_intake(w, "unit", manifest=manifest)["approve"]
+        Workspace(w.root).set_device_id("node-batch")
+        rows = approve(lambda: intake_module.batch_intake(w, "unit", manifest=manifest,
+                                                          approve=batch_ticket),
+                       [manifest, other1, other2])["receipts"]
+        book = store.read()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(book.version, 4)
+        self.assertEqual(book.events[first], original_event)
+        self.assertEqual(book.events[second], second_event)
+        self.assertEqual(book.raw[first]["device_id"], original_device)
+        self.assertEqual(book.raw[second]["device_id"], "node-single")
+        self.assertEqual([book.raw[r]["device_id"] for r in rows], ["node-batch", "node-batch"])
+        self.assertEqual(w.device_id, "node-batch")
 
     def test_config_change_and_freeze(self):
         with self.assertRaises(FileExistsError):
