@@ -36,6 +36,7 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
           PUSH_BEFORE: ${{ github.event.before }}
         run: |
           python - <<'PY'
@@ -47,6 +48,18 @@ jobs:
           MODES = {"A": ("000000", "100644"), "M": ("100644", "100644"), "D": ("100644", "000000")}
           OBJECTS = {"040000": "tree", "100644": "blob", "100755": "blob",
                      "120000": "blob", "160000": "commit"}
+          HOST_EXACT = {
+              ".github/workflows/codex-host.yml",
+              ".github/workflows/multi-harness-contract.yml",
+              "tools/build_zipapp.py",
+              "tools/accept_codex_host.py",
+              "tools/accept_project.py",
+              "tools/accept_cross_harness.py",
+              "tests/test_multi_harness.py",
+              "tests/test_multi_harness_ci.py",
+              "LICENSE",
+          }
+          HOST_PREFIXES = ("memorystrata/", "tools/host-ci/")
           OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
           Change = namedtuple("Change", "path status old_mode new_mode old_oid new_oid")
 
@@ -65,7 +78,8 @@ jobs:
               return (parts[0] == "docs" and len(parts) > 1 and "\\" not in path
                       and not any(ord(c) < 32 or 0xd800 <= ord(c) <= 0xdfff for c in path)
                       and all(s and not s.startswith(".") for s in parts)
-                      and parts[-1].endswith(".md") and len(parts[-1]) > 3
+                      and any(parts[-1].endswith(ext) and len(parts[-1]) > len(ext)
+                              for ext in (".md", ".html"))
                       and parts[-1].casefold() not in GOVERNANCE)
 
           def changes(raw):
@@ -176,6 +190,66 @@ jobs:
                           pure = False
               return bool(pure)
 
+          def topic_diff_paths(raw):
+              if not isinstance(raw, bytes):
+                  return None
+              if not raw:
+                  return ()
+              if not raw.endswith(b"\0"):
+                  return None
+              parts = raw.split(b"\0")[:-1]
+              if len(parts) % 2:
+                  return None
+              paths = []
+              valid_modes = {"000000"} | set(OBJECTS)
+              for index in range(0, len(parts), 2):
+                  try:
+                      header = parts[index].decode("ascii", errors="strict")
+                      path = parts[index + 1].decode("utf-8", errors="strict")
+                  except UnicodeDecodeError:
+                      return None
+                  if not header.startswith(":"):
+                      return None
+                  fields = header[1:].split(" ")
+                  if len(fields) != 5:
+                      return None
+                  om, nm, oo, no, status = fields
+                  if om not in valid_modes or nm not in valid_modes or status not in {"A", "D", "M", "T"}:
+                      return None
+                  if len(oo) != len(no) or not OID.fullmatch(oo) or not OID.fullmatch(no):
+                      return None
+                  old_absent, new_absent = om == "000000", nm == "000000"
+                  if ((old_absent, new_absent) != {
+                          "A": (True, False), "D": (False, True),
+                          "M": (False, False), "T": (False, False)}[status]
+                          or old_absent != (not oo.strip("0"))
+                          or new_absent != (not no.strip("0"))):
+                      return None
+                  if (not path or any(part in {"", ".", ".."} for part in path.split("/"))
+                          or "\\" in path or any(ord(ch) < 32 for ch in path)):
+                      return None
+                  paths.append(path)
+              return tuple(paths) if len(set(paths)) == len(paths) else None
+
+          def topic_needs_host_macos(base, head):
+              if not (OID.fullmatch(head) and head.strip("0")):
+                  return True
+              mb = git("merge-base", "--all", "--", base, head)
+              if mb is None:
+                  return True
+              try:
+                  bases = mb.decode("ascii", errors="strict").splitlines()
+              except UnicodeDecodeError:
+                  return True
+              if len(bases) != 1 or not (OID.fullmatch(bases[0]) and bases[0].strip("0")):
+                  return True
+              paths = topic_diff_paths(
+                  git("diff", "--raw", "--no-abbrev", "--no-renames", "-z", bases[0], head, "--")
+              )
+              if paths is None:
+                  return True
+              return any(p in HOST_EXACT or p.startswith(HOST_PREFIXES) for p in paths)
+
           def main():
               event = os.environ.get("EVENT_NAME", "")
               base = os.environ.get({"pull_request": "PR_BASE", "push": "PUSH_BEFORE"}.get(event, ""), "")
@@ -188,6 +262,8 @@ jobs:
                           def tree(ref):
                               return git("ls-tree", "--full-tree", "-r", "-t", "-z", ref)
                           run_matrix = not docs_only(records, complete, tree(base), tree("HEAD"))
+                  if not run_matrix and event == "pull_request":
+                      run_matrix = topic_needs_host_macos(base, os.environ.get("PR_HEAD", ""))
               with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
                   out.write(f"run_matrix={'true' if run_matrix else 'false'}\n")
               print(f"event={event} run_matrix={run_matrix}")
@@ -229,6 +305,20 @@ jobs:
       - run: python -m memorystrata demo --git
       - run: python tools/build_zipapp.py dist/memorystrata.pyz
       - run: python dist/memorystrata.pyz demo
+      - name: Run cross-harness stdio MCP contract on macOS
+        if: matrix.os == 'macos-15-intel'
+        run: python -I tools/accept_cross_harness.py --program dist/memorystrata.pyz
+      - name: Install pinned Codex host package on macOS
+        if: matrix.os == 'macos-15-intel'
+        run: npm ci --prefix tools/host-ci --ignore-scripts --no-audit --no-fund
+      - name: Build and extract Codex host trial bundle on macOS
+        if: matrix.os == 'macos-15-intel'
+        run: |
+          python -I tools/build_zipapp.py --bundle dist/trial.zip
+          python -I -c "from zipfile import ZipFile; ZipFile('dist/trial.zip').extractall('dist/installed')"
+      - name: Run real Codex host trial on macOS
+        if: matrix.os == 'macos-15-intel'
+        run: python -I dist/installed/MemoryStrata/tools/accept_codex_host.py --program dist/installed/MemoryStrata/memorystrata.pyz --node-entry tools/host-ci/node_modules/@openai/codex/bin/codex.js
 
   required:
     name: required / local-ledger

@@ -68,16 +68,28 @@ class DocGate(TestCase):
         return self.scope["docs_only"](records, complete, before, after)
 
     def _run_preflight(self, diff, before, after, *, event="pull_request", base="a" * 40,
-                       fail_tree=None, fail_diff=False, blobs=None, sizes=None, error=False):
+                       head="b" * 40, common="c" * 40, topic=None, fail_tree=None,
+                       fail_diff=False, fail_merge=False, merge_output=None,
+                       fail_topic=False, blobs=None, sizes=None, error=False):
         calls = []
         blobs = {} if blobs is None else blobs
+        topic_raw = diff if topic is None else topic
         def git(args, *, capture_output):
             self.assertTrue(capture_output)
             calls.append(args)
             if args[1] == "diff":
-                self.assertEqual(args, ["git", "diff", "--raw", "--no-abbrev",
-                                        "--no-renames", "-z", base, "HEAD"])
-                rc, data = int(fail_diff), diff
+                if args[-1] == "--":
+                    self.assertEqual(args, ["git", "diff", "--raw", "--no-abbrev",
+                                            "--no-renames", "-z", common, head, "--"])
+                    rc, data = int(fail_topic), topic_raw
+                else:
+                    self.assertEqual(args, ["git", "diff", "--raw", "--no-abbrev",
+                                            "--no-renames", "-z", base, "HEAD"])
+                    rc, data = int(fail_diff), diff
+            elif args[1] == "merge-base":
+                self.assertEqual(args, ["git", "merge-base", "--all", "--", base, head])
+                rc = int(fail_merge)
+                data = (common + "\n").encode("ascii") if merge_output is None else merge_output
             elif args[1] == "ls-tree":
                 self.assertEqual(args[:-1], ["git", "ls-tree", "--full-tree", "-r", "-t", "-z"])
                 self.assertIn(args[-1], (base, "HEAD"))
@@ -93,6 +105,8 @@ class DocGate(TestCase):
         output, printed = mock.mock_open(), StringIO()
         env = {"EVENT_NAME": event, "PR_BASE": base, "PUSH_BEFORE": base,
                "GITHUB_OUTPUT": "synthetic-output"}
+        if head is not None:
+            env["PR_HEAD"] = head
         with mock.patch.dict(self.scope, {"subprocess": SimpleNamespace(run=git), "open": output}), \
                 mock.patch.dict(os.environ, env, clear=True), redirect_stdout(printed):
             if error:
@@ -112,6 +126,59 @@ class DocGate(TestCase):
             tree("README.md", "docs/指南 中文.md", "docs/ref.md")))
         self.assertTrue(self.classify(change("A", "README.md"), b"", tree("README.md")))
         self.assertTrue(self.classify(change("D", "README.md"), old("README.md"), b""))
+
+    def test_html_docs_under_docs_exempt_matrix_without_widening_other_paths(self):
+        from tools.build_zipapp import APP_FILES, SUPPORT
+        self.assertFalse(any(p.endswith(".html") for p in (*APP_FILES, *SUPPORT)))
+        html_main = "docs/confidentiality-and-permissions-visual-guide.html"
+        html_sub = "docs/sub/图解 离线.html"
+        for event in ("pull_request", "push"):
+            self.assertEqual(
+                self._run_preflight(change("A", html_sub), b"", tree(html_sub), event=event)[0],
+                "run_matrix=false\n",
+            )
+            self.assertEqual(
+                self._run_preflight(change("M", html_main), old(html_main), tree(html_main), event=event)[0],
+                "run_matrix=false\n",
+            )
+            result, calls = self._run_preflight(
+                change("M", html_main) + change("A", html_sub) + change("M", "docs/architecture.md"),
+                old(html_main, "docs/architecture.md"),
+                tree(html_main, html_sub, "docs/architecture.md"),
+                event=event,
+            )
+            self.assertEqual(result, "run_matrix=false\n")
+            expected_calls = (["diff", "ls-tree", "ls-tree", "merge-base", "diff"]
+                              if event == "pull_request" else ["diff", "ls-tree", "ls-tree"])
+            self.assertEqual([c[1] for c in calls], expected_calls)
+        self.assertTrue(self.classify(change("D", html_main), old(html_main), b""))
+        for src, dst, expected in (
+            ("docs/a.html", "docs/sub/b.html", True),
+            ("docs/a.md", "docs/a.html", True),
+            ("docs/a.html", "index.html", False),
+            ("handbook/a.html", "docs/a.html", False),
+        ):
+            with self.subTest(src=src, dst=dst):
+                result, _ = self._run_preflight(change("D", src) + change("A", dst),
+                                                old(src), tree(dst))
+                self.assertEqual(result, "run_matrix=false\n" if expected else "run_matrix=true\n")
+        for bad_html in (
+            "index.html", "README.html", "Docs/guide.html", "docs/guide.HTML",
+            "docs/guide.Html", "docs/guide.htm", "docs/.html", "docs/.notes/guide.html",
+            "docs/a\\b.html", "desktop/windows/index.html", "memorystrata/view.html",
+            "tools/report.html", "skills/a/guide.html", ".agents/skills/a/guide.html",
+        ):
+            with self.subTest(bad_html=bad_html):
+                self.assertFalse(self.classify(change("A", bad_html), b"", tree(bad_html)))
+        self.assertFalse(self.classify(
+            change("A", "docs/guide.html"), old("docs/Guide.html"),
+            tree("docs/guide.html", "docs/Guide.html")))
+        self.assertFalse(self.classify(
+            change("M", html_main, ("100644", "100755")), old(html_main), tree(html_main)))
+        self.assertFalse(self.classify(
+            change("M", html_main) + change("M", "memorystrata/access.py"),
+            old(html_main, "memorystrata/access.py"),
+            tree(html_main, "memorystrata/access.py")))
 
     def test_a1_both_original_sides_of_moves_must_be_allowed(self):
         for src, dst, expected in (
@@ -200,7 +267,9 @@ class DocGate(TestCase):
         for event in ("pull_request", "push"):
             result, calls = self._run_preflight(raw, before, after, event=event)
             self.assertEqual(result, "run_matrix=false\n")
-            self.assertEqual([c[1] for c in calls], ["diff", "ls-tree", "ls-tree"])
+            expected_calls = (["diff", "ls-tree", "ls-tree", "merge-base", "diff"]
+                              if event == "pull_request" else ["diff", "ls-tree", "ls-tree"])
+            self.assertEqual([c[1] for c in calls], expected_calls)
         for revision in ("a"*40, "HEAD"):
             result, _ = self._run_preflight(raw, before, after, fail_tree=revision)
             self.assertEqual(result, "run_matrix=true\n")
@@ -351,6 +420,17 @@ class RequiredGate(TestCase):
             ("ubuntu-latest", "3.11"), ("ubuntu-latest", "3.14"),
             ("macos-15-intel", "3.11"), ("windows-latest", "3.11"), ("windows-latest", "3.14"),
         ])
+        for macos_step in (
+            "        if: matrix.os == 'macos-15-intel'",
+            "        run: python -I tools/accept_cross_harness.py --program dist/memorystrata.pyz",
+            "        run: npm ci --prefix tools/host-ci --ignore-scripts --no-audit --no-fund",
+            "          python -I tools/build_zipapp.py --bundle dist/trial.zip",
+            "        run: python -I dist/installed/MemoryStrata/tools/accept_codex_host.py --program dist/installed/MemoryStrata/memorystrata.pyz --node-entry tools/host-ci/node_modules/@openai/codex/bin/codex.js",
+        ):
+            self.assertIn(macos_step, smoke.splitlines())
+        self.assertEqual(smoke.splitlines().count("        if: matrix.os == 'macos-15-intel'"), 4)
+        for other_flow in ("multi-harness-contract.yml", "codex-host.yml", "desktop-windows.yml"):
+            self.assertNotIn("macos", (WORKFLOWS / other_flow).read_text(encoding="utf-8").lower())
 
 
     def test_other_gates_use_same_closed_contract_and_fixed_names(self):
@@ -408,7 +488,7 @@ class RequiredGate(TestCase):
             self.assertEqual(sum(a.startswith("actions/checkout@") for a in actions),
                              len(re.findall(r"(?m)^\s+persist-credentials: false$", raw)))
         host = yaml_job("codex-host.yml", "host")
-        self.assertIn("        os: [ubuntu-latest, macos-15-intel, windows-latest]", host.splitlines())
+        self.assertIn("        os: [ubuntu-latest, windows-latest]", host.splitlines())
         self.assertIn("      fail-fast: false", host.splitlines())
         self.assertIn("    timeout-minutes: 10", host.splitlines())
         self.assertIn("      - run: npm ci --prefix tools/host-ci --ignore-scripts --no-audit --no-fund",
@@ -447,7 +527,7 @@ class ScopeContract(TestCase):
 
     def test_exact_former_path_filters_and_recursive_prefixes(self):
         sample_paths = (
-            "README.md", "docs/x.md", "AGENTS.md",
+            "README.md", "docs/x.md", "docs/visual-guide.html", "docs/sub/图解.html", "AGENTS.md",
             "docs/harness-ci.md", "docs/harness-adapters.md", "docs/harness-ci.md.backup",
             "memorystrata/a.py", "memorystrata/nested/中文.py", "memorystrata-other/a.py",
             "MemoryStrata/a.py", "tools/build_zipapp.py", "tools/host-ci/package.json",
@@ -609,3 +689,110 @@ class ScopeContract(TestCase):
                     output, commands = self.run_scope(namespace, event="pull_request", **kwargs)
                     self.assertEqual(output, "run_required=true\n")
                     self.assertEqual(len(commands), commands_count)
+
+    def test_joint_pr_preview_and_topic_macos_host_coverage_and_gates(self):
+        ci_scope = workflow_classifier()
+        doc_exceptions = {"docs/harness-ci.md", "docs/harness-adapters.md"}
+        self.assertEqual(
+            set(ci_scope["HOST_EXACT"]) | doc_exceptions,
+            self.FLOWS["codex-host.yml"][0] | self.FLOWS["multi-harness-contract.yml"][0],
+        )
+        self.assertEqual(
+            set(ci_scope["HOST_PREFIXES"]),
+            self.FLOWS["codex-host.yml"][1] | self.FLOWS["multi-harness-contract.yml"][1],
+        )
+        codex_ns, _ = workflow_program("codex-host.yml", "scope", "SCOPE")
+        multi_ns, _ = workflow_program("multi-harness-contract.yml", "scope", "SCOPE")
+        gate_ns, _ = workflow_program("ci.yml", "required", "GATE")
+
+        helper = DocGate()
+        helper.scope = ci_scope
+
+        md_doc, html_doc = "docs/architecture.md", "docs/guide.html"
+        harness_doc = "docs/harness-ci.md"
+        code_file = "memorystrata/access.py"
+        codex_tool = "tools/accept_codex_host.py"
+        multi_tool = "tools/accept_cross_harness.py"
+
+        cases = (
+            # Topic touched memorystrata/ code + MD, main already absorbed code so preview only has MD
+            (change("M", md_doc), old(md_doc), tree(md_doc),
+             change("M", md_doc) + change("M", code_file),
+             ("true", "true", "true")),
+            # Topic touched codex host tool + HTML, preview only has HTML
+            (change("M", html_doc), old(html_doc), tree(html_doc),
+             change("M", html_doc) + change("M", codex_tool),
+             ("true", "true", "false")),
+            # Topic touched cross-harness tool + MD, preview only has MD
+            (change("M", md_doc), old(md_doc), tree(md_doc),
+             change("M", md_doc) + change("M", multi_tool),
+             ("true", "false", "true")),
+            # Actual preview + topic code + MD
+            (change("M", md_doc) + change("M", code_file),
+             old(md_doc, code_file), tree(md_doc, code_file),
+             change("M", md_doc) + change("M", code_file),
+             ("true", "true", "true")),
+            # Explicit prose-only harness doc exception: Linux/Windows multi-harness runs, macOS smoke skipped
+            (change("M", harness_doc), old(harness_doc), tree(harness_doc),
+             change("M", harness_doc),
+             ("false", "false", "true")),
+            # Pure ordinary MD + HTML on both preview and topic
+            (change("M", md_doc) + change("M", html_doc),
+             old(md_doc, html_doc), tree(md_doc, html_doc),
+             change("M", md_doc) + change("M", html_doc),
+             ("false", "false", "false")),
+        )
+        for preview, before_t, after_t, topic, expected in cases:
+            with self.subTest(expected=expected, topic=topic):
+                local_out, _ = helper._run_preflight(
+                    preview, before_t, after_t, event="pull_request", topic=topic)
+                codex_out, _ = self.run_scope(
+                    codex_ns, event="pull_request", raw=preview, topic=topic)
+                multi_out, _ = self.run_scope(
+                    multi_ns, event="pull_request", raw=preview, topic=topic)
+                actual = (
+                    local_out.strip().split("=")[1],
+                    codex_out.strip().split("=")[1],
+                    multi_out.strip().split("=")[1],
+                )
+                self.assertEqual(actual, expected)
+                # Verify required gate blocks skipped macOS smoke whenever local_out == 'true'
+                if actual[0] == "true":
+                    self.assertEqual(gate_ns["gate_result"]("success", "true", "skipped")[0], 1)
+                    self.assertEqual(gate_ns["gate_result"]("success", "true", "success")[0], 0)
+                else:
+                    self.assertEqual(gate_ns["gate_result"]("success", "false", "skipped")[0], 0)
+
+        # Incomplete/ambiguous PR topic evidence conservatively runs Local matrix (including macOS)
+        preview_md = change("M", md_doc)
+        bt, at = old(md_doc), tree(md_doc)
+        for bad_opts in (
+            {"head": None},
+            {"head": ""},
+            {"head": "0" * 40},
+            {"head": "not-hex"},
+            {"fail_merge": True},
+            {"merge_output": b""},
+            {"merge_output": b"\xff"},
+            {"merge_output": b"c" * 40 + b"\n" + b"d" * 40 + b"\n"},
+            {"fail_topic": True},
+            {"topic": b"broken"},
+            {"topic": preview_md[:-1]},
+        ):
+            with self.subTest(bad_opts=bad_opts):
+                out, _ = helper._run_preflight(preview_md, bt, at, event="pull_request", **bad_opts)
+                self.assertEqual(out, "run_matrix=true\n")
+
+        # Preview guidance static check still consumes exact merge-preview blob before topic scope
+        helper._run_preflight(
+            change("M", "AGENTS.md"), old("AGENTS.md"), tree("AGENTS.md"),
+            event="pull_request", topic=change("M", "AGENTS.md") + change("M", code_file),
+            blobs={"b" * 40: b"\0"}, error=True,
+        )
+        valid_out, calls = helper._run_preflight(
+            change("M", "AGENTS.md"), old("AGENTS.md"), tree("AGENTS.md"),
+            event="pull_request", topic=change("M", "AGENTS.md") + change("M", code_file),
+            blobs={"b" * 40: b"valid rule\n"},
+        )
+        self.assertEqual(valid_out, "run_matrix=true\n")
+        self.assertIn(["git", "cat-file", "blob", "b" * 40], calls)
