@@ -20,6 +20,9 @@
       --pub-bg: #dcfce7;
       --pub-border: #86efac;
       --pub-text: #166534;
+      --ment-bg: #ccfbf1;
+      --ment-border: #5eead4;
+      --ment-text: #115e59;
       --priv-bg: #dbeafe;
       --priv-border: #93c5fd;
       --priv-text: #1e40af;
@@ -64,6 +67,9 @@
       --pub-bg: rgba(22, 101, 52, 0.35);
       --pub-border: #15803d;
       --pub-text: #86efac;
+      --ment-bg: rgba(17, 94, 89, 0.38);
+      --ment-border: #0d9488;
+      --ment-text: #5eead4;
       --priv-bg: rgba(30, 64, 175, 0.35);
       --priv-border: #1d4ed8;
       --priv-text: #93c5fd;
@@ -250,6 +256,7 @@
       border: 1px solid transparent;
     }
     .pill-pub { background: var(--pub-bg); border-color: var(--pub-border); color: var(--pub-text); }
+    .pill-ment { background: var(--ment-bg); border-color: var(--ment-border); color: var(--ment-text); }
     .pill-priv { background: var(--priv-bg); border-color: var(--priv-border); color: var(--priv-text); }
     .pill-sens { background: var(--sens-bg); border-color: var(--sens-border); color: var(--sens-text); }
     .pill-rest { background: var(--rest-bg); border-color: var(--rest-border); color: var(--rest-text); }
@@ -792,12 +799,13 @@
         <span class="brand-badge">离线自包含交互文档</span>
       </div>
       <nav class="nav-links">
-        <a href="#sec-evo">1. 概念解耦对比</a>
-        <a href="#sec-map">2. 全链路解剖图</a>
-        <a href="#sec-levels">3. 密级与对外两刀切</a>
-        <a href="#sec-sim">4. 交互式沙盘推演</a>
-        <a href="#sec-dots">5. dots 上下文自动拆分</a>
-        <a href="#sec-edges">6. 易混对比与边界细节</a>
+        <a href="#sec-root">1. 密级与渠道根模型</a>
+        <a href="#sec-evo">2. 会话与上下文解耦</a>
+        <a href="#sec-map">3. 全链路阀门解剖</a>
+        <a href="#sec-levels">4. 五档预设与多对一保护区</a>
+        <a href="#sec-sim">5. 交互式沙盘推演</a>
+        <a href="#sec-dots">6. dots 上下文自动拆分</a>
+        <a href="#sec-edges">7. 易混对比与账实表</a>
       </nav>
       <div class="ctrl-group">
         <button class="btn-ctrl" id="btn-font" type="button">字号：标准</button>
@@ -807,39 +815,75 @@
   </header>
 
   <main class="container">
-    <!-- Hero Overview -->
-    <section class="hero">
-      <h1>为什么现在的密级管理“不止一个数字”？—— 一页看懂解耦后的四道阀门</h1>
+    <!-- Hero Overview: Root Confidentiality Model First -->
+    <section class="hero" id="sec-root">
+      <h1>从「数据级别 × 三类接触渠道」根模型出发 —— 一页看懂为什么所有阀门都不是零散补丁</h1>
       <p class="hero-lead">
-        如果把“密级”死绑在<strong>原始 Harness 聊天窗口</strong>上，就会遇到“查完一次高敏整窗锁死”和“同伴进群瞬间失忆”两个死结。当前架构把<strong>产品层面的连续会话体验</strong>与<strong>底层发给大模型的单次实际上下文实例</strong>解耦：数据在入库定级、分区落盘与派生全链路保持受控，而在运行时由「端点准入、公共切片门控、按场合逐条临时屏蔽、双账出站守门」四道阀门各司其职。
+        密级要解决的本质只有一句话：<strong>“您自己定义为泄露的流向不发生泄露”</strong>。在已拍板的<strong>密级与渠道根模型（<code>docs/confidentiality-model.md</code>，<code>#381</code> <code>1=A / 2=B</code>）</strong>中，每条数据绑定稳定的逻辑档位 <code>tier_id</code>，每一次流动按真实接触路线核验 <strong>A（上下文渠道）× B（对外/受众渠道与披露形态）× C（存储/复制与低密延迟工作树）</strong>，并配合<strong>「产品连续会话 vs 底层实际模型上下文盒子」</strong>解耦：后面看到的端点准入、公共切片门控、按场合逐条屏蔽与双出口核验，全部是同一条根规则在不同接触跳点上的直接展开。
       </p>
       <div class="one-liner-box">
         <div class="one-liner-item">
-          <strong>界面层：像 dots 一样连续不断线</strong>
-          <span>您面对同一个 AI 保持连续对话流与获准可见范围内的全局任务看板，无需按密级手动关窗、重开窗口。</span>
+          <strong>A · 上下文渠道（谁的进程与服务器看原文）</strong>
+          <span>核验 <code>(Harness, 服务端点/区域/租户, 模型, 留存与训练条款)</code>（云壳套本地模型仍核云壳），严格区分 <code>自动常驻 ⊆ 此刻可读 ⊆ 端点硬准入</code>。</span>
         </div>
         <div class="one-liner-item">
-          <strong>记忆层：自身亲历回想零对己密级门槛</strong>
-          <span>AI 当年实际收到的亲历存在本舱内，对其自身天然可回想（外部公共库读权收紧不追溯抹除既往实交亲历，仅服从本人 P-1 停用/永久清除与 §8.5 凭据净化墓碑）。</span>
+          <strong>B · 对外与受众渠道（谁读到、以何形态表达）</strong>
+          <span>涵盖平台/仓库、在场外人、外部 Agent 与自家其他 AI 个体，绑定披露形态（自然提及 / 汇编 / 逐字原话 / 原档导出）与用途；AI 对外表达必核 <code>A × B</code>。</span>
         </div>
         <div class="one-liner-item">
-          <strong>组装与出站层：按场合装盒 + 双账守出口</strong>
-          <span>底层在拼装上下文时按「自家 / 对外模式 / 纯施工工位」逐条过筛；出站时把“本轮限定受众对话交付”与“调外部工具/联网/写回/离境”分两本账核验。</span>
+          <strong>C · 存储与复制渠道（副本留在哪、谁持钥）</strong>
+          <span>涵盖 Git 远端、云备份、索引、缓存、日志遥测及低密上限本地工作树（可无 A 独立核验；本人持钥密文、外层文件名/清单元数据与实际密钥可达方分别核对，写入工作树与远程推送双检）。</span>
         </div>
       </div>
+
+      <!-- Root Verdict Formula & 1 Mixed Material -> 5 Distinct Questions Strip -->
+      <div style="margin-top:0.95rem;background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:0.9rem 1.1rem;font-size:0.86rem;">
+        <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:0.5rem;margin-bottom:0.55rem;">
+          <strong style="color:var(--primary-text);font-size:0.93rem;">⚙️ 统一逐跳放行公式与三条根约束（防自由重组 · 同档一致性 · 名称与权限/物理仓解耦）</strong>
+          <span class="pill pill-ment">逐跳核验：HardOK &amp;&amp; LiveOK &amp;&amp; (DefaultOK || ExactPermittedException)</span>
+        </div>
+        <div style="color:var(--text-muted);margin-bottom:0.65rem;">
+          • <strong>完整路线条件不可拆散重组</strong>：若某资料仅获准 <code>本机 A → 甲群 B</code> 与 <code>指定云 A → 乙群 B</code>，绝不投影拆成两份独立名单错误放行 <code>指定云 A → 甲群 B</code>；多来源 <code>(C, K)</code> 取可匹配完整路线关系的交集，保护要求同时满足各源下限（已提交单次票必走完验票与单次核销，A 硬不准入/未获准受众/显式锁 <code>W_lock</code>/凭据原值禁借外发票跨越）。<br/>
+          • <strong>同档一致性硬判据 &amp; 三层解耦（拍板 <code>1=A</code>）</strong>：同策略世代固定路线与形态下，同一逻辑档的默认判定与越界处置档位必须相同 → 旧 <code>Private</code> 拆为 <strong>公开 / 可公开提及 / 私域 / 敏感 / 受限</strong> 五档可编辑预设；① 纯显示改名不换 <code>policy_epoch</code> 不废票；② 稳定 <code>tier_id</code> 多对一复用满足 <code>protection_profile</code> 的物理裸 Git 保护区（插档/重排前展示新旧生效集合增减预览）；③ 真实凭据档外硬拒，结构化高敏 PII 绑定名称无关保护底线。
+        </div>
+        <div style="background:var(--surface-alt);border:1px dashed var(--border-strong);border-radius:9px;padding:0.75rem 0.85rem;">
+          <strong style="display:block;margin-bottom:0.4rem;color:var(--text);">🧪 同一轮混合私聊样例的 5 个独立判定结果（避免“一个绿灯包办一切”）：</strong>
+          <div style="font-size:0.82rem;color:var(--text-muted);margin-bottom:0.45rem;">
+            合成原话：<em>“我周三下午常在东区软件园咖啡馆改架构稿；顺便说我一直很偏爱明文白盒设计和透明水彩的留白感。”</em>（整份原件写侧 <code>fail-closed</code> 归入 <code>Private 私域</code>；其中非身份审美经<strong>策略 3 独立只读模型</strong>复核通过后派生独立 <code>Mentionable 可公开提及</code> 条目 <code>2=B</code>）
+          </div>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(195px,1fr));gap:0.45rem;font-size:0.8rem;">
+            <div style="background:var(--surface);border:1px solid var(--border);border-radius:7px;padding:0.5rem 0.6rem;">
+              <strong style="color:var(--primary-text);">① 可处理（A 上下文）</strong><br/>获准受信推理端点可读取处理；低准入外部端点在本地 0 字节停发。
+            </div>
+            <div style="background:var(--surface);border:1px solid var(--border);border-radius:7px;padding:0.5rem 0.6rem;">
+              <strong style="color:var(--ment-text);">② 可表达（A × B 受众/形态）</strong><br/>独立派生的“爱白盒/水彩留白”可在公开生活自然流露；园区行程与<strong>逐字张贴旧私聊原话</strong>默认硬拦。
+            </div>
+            <div style="background:var(--surface);border:1px solid var(--border);border-radius:7px;padding:0.5rem 0.6rem;">
+              <strong style="color:var(--priv-text);">③ 可留存（C 存储/备份）</strong><br/>随私域裸 Git 保护区落盘；私仓明文与本人持钥异地密文分开勾选，外层文件名与持钥方独立核对。
+            </div>
+            <div style="background:var(--surface);border:1px solid var(--border);border-radius:7px;padding:0.5rem 0.6rem;">
+              <strong style="color:var(--sens-text);">④ 已授权执行（动作层）</strong><br/>数据合规 ≠ 自动拥有发帖权；免逐篇公开发布须另核绑定内容边界与撤回条件的可撤销常驻委托凭条。
+            </div>
+            <div style="background:var(--surface);border:1px solid var(--border);border-radius:7px;padding:0.5rem 0.6rem;">
+              <strong style="color:var(--ok-text);">⑤ 已实际送达（实交账 P_hist）</strong><br/>仅宿主确认实际送达的字节切片才记入接收者 <code>P_hist</code>；回执未知按可能已曝光防重，先查账禁盲重发。
+            </div>
+          </div>
+        </div>
+      </div>
+
       <div class="status-strip">
         <span class="pill pill-pub">账实分层说明</span>
         <span style="color:var(--text-muted)">
-          现行 <code>main</code> 代码已落地公共底座四档密级 <code>Broker</code>（主体/模型/环境上限取低、读取单调升污点、采信前重验）、受控 <code>dots</code> 看板与个体舱 <code>v1</code>；图中实交片段自持回想 <code>R1-A</code>、整舱端点准入 <code>Q-R2</code>、多方受众 <code>audience</code>、按场合逐条临时屏蔽 <code>P-4</code>、防扮演分卡 <code>P-5</code> 与人际内圈白名单 <code>P-6</code> 已同步写入主干蓝图与 <code>docs/persona.md</code>（<code>PR #360 / #361 / #363</code>），具体生产代码实现归属 <code>#308 (persona-cabin-v2, status:deferred)</code>（详见文末对照表，全页均为内嵌合成示例）。
+          现行 <code>main</code> 代码运行 <code>v1</code> 固定四档（<code>public &lt; private &lt; sensitive &lt; restricted</code>）、标量水位 <code>Broker</code>、每启用密级一裸 Git 仓、受控 <code>dots</code> 看板与个体舱 <code>v1</code>；本页展示的<strong>密级与渠道根模型（五档可编辑预设、<code>1=A</code> 逻辑档与物理保护区多对一解耦、<code>2=B</code> 策略 3 有限预授权派生，<code>PR #382</code>）</strong>以及 <code>R1-A</code> 自持回想、<code>Q-R2</code> 全闭包端点准入、<code>P-4 ~ P-6</code> 已写入正式规范与蓝图，运行时代码归属后续统一端到端升级与 <code>#308 (status:deferred)</code>（详见文末对照表，全页均为内嵌合成示例）。
         </span>
       </div>
     </section>
 
-    <!-- Section 1: 3-Stage Conceptual Contrast -->
+    <!-- Section 2: 3-Stage Conceptual Contrast -->
     <section class="section" id="sec-evo">
       <div class="section-head">
-        <h2><span class="sec-num">1</span> 三步解耦教学对比：从“一窗一锁”到“双层会话 + 按场合装盒”</h2>
-        <span class="section-sub">注：以下三栏为帮助直觉理解架构解耦逻辑的简化教学对比（入库定级、分区落盘与派生校验同样全程受控）</span>
+        <h2><span class="sec-num">2</span> 会话与上下文解耦对比：从“一窗一锁”到“双层会话 + 渠道按跳装盒”</h2>
+        <span class="section-sub">注：以下三栏为帮助直觉理解运行时上下文拆分逻辑的教学对比（入库定级、保护区落盘与策略 3 派生同样全程受控）</span>
       </div>
       <div class="evo-grid">
         <!-- Stage 1 -->
@@ -910,11 +954,11 @@
       </div>
     </section>
 
-    <!-- Section 2: Interactive Full-Chain Architecture Map -->
+    <!-- Section 3: Interactive Full-Chain Architecture Map -->
     <section class="section" id="sec-map">
       <div class="section-head">
-        <h2><span class="sec-num">2</span> 全链路空间解剖图（点击图中任意区块或 ①②③④ 阀门查看详解）</h2>
-        <span class="section-sub">把“磁盘事实源”、“当次模型上下文盒子”和“发言/动作双出口”放在同一张图里定位</span>
+        <h2><span class="sec-num">3</span> 全链路空间解剖图（每道阀门均标明对应根模型哪一段 A / B / C 渠道判定，点击查看详解）</h2>
+        <span class="section-sub">把“磁盘事实源”、“当次模型上下文盒子”和“发言/动作双出口”统一映射回 A/B/C 接触跳点</span>
       </div>
       <div class="card arch-wrap">
         <div class="svg-stage">
@@ -958,18 +1002,20 @@
             <!-- Gate 2 & Gate 3 Arrows into Context Box -->
             <line x1="270" y1="168" x2="438" y2="168" stroke="#2563eb" stroke-width="2.2" marker-end="url(#arrow-blue)" />
             <g class="arch-node" data-node="gate2" onclick="selectArchNode('gate2')">
-              <rect class="node-frame" x="288" y="136" width="136" height="64" rx="10" fill="#ffffff" stroke="#3b82f6" stroke-width="2" />
-              <text x="356" y="158" text-anchor="middle" font-size="13" font-weight="700" fill="#1d4ed8">阀门 ② 公共切片门控</text>
-              <text x="356" y="176" text-anchor="middle" font-size="11.5" fill="#334155">核 scope + level</text>
-              <text x="356" y="191" text-anchor="middle" font-size="11" fill="#475569">v2 逐源核全体接收者 R</text>
+              <rect class="node-frame" x="284" y="132" width="144" height="72" rx="10" fill="#ffffff" stroke="#3b82f6" stroke-width="2" />
+              <text x="356" y="152" text-anchor="middle" font-size="12.5" font-weight="700" fill="#1d4ed8">阀门 ② 公共切片门控</text>
+              <text x="356" y="169" text-anchor="middle" font-size="11" font-weight="700" fill="#2563eb">【渠道判定：A × B 路线】</text>
+              <text x="356" y="185" text-anchor="middle" font-size="10.8" fill="#334155">常驻⊆可读⊆准入 · 核 R 交集</text>
+              <text x="356" y="198" text-anchor="middle" font-size="10.3" fill="#475569">配对路线禁拆散重组</text>
             </g>
 
             <line x1="270" y1="332" x2="438" y2="332" stroke="#2563eb" stroke-width="2.2" marker-end="url(#arrow-blue)" />
             <g class="arch-node" data-node="gate3" onclick="selectArchNode('gate3')">
-              <rect class="node-frame" x="288" y="298" width="136" height="68" rx="10" fill="#fffbeb" stroke="#f59e0b" stroke-width="2" />
-              <text x="356" y="320" text-anchor="middle" font-size="13" font-weight="700" fill="#b45309">阀门 ③ 按场合临时屏蔽</text>
-              <text x="356" y="338" text-anchor="middle" font-size="11.5" fill="#78350f">自家 / 对外 / 纯施工</text>
-              <text x="356" y="354" text-anchor="middle" font-size="11" fill="#92400e">逐条筛入盒（不删原舱）</text>
+              <rect class="node-frame" x="284" y="294" width="144" height="74" rx="10" fill="#fffbeb" stroke="#f59e0b" stroke-width="2" />
+              <text x="356" y="315" text-anchor="middle" font-size="12.5" font-weight="700" fill="#b45309">阀门 ③ 按场合临时屏蔽</text>
+              <text x="356" y="332" text-anchor="middle" font-size="11" font-weight="700" fill="#d97706">【渠道判定：B 受众边界】</text>
+              <text x="356" y="348" text-anchor="middle" font-size="10.8" fill="#78350f">对外 B≤可公开提及 · W_lock</text>
+              <text x="356" y="361" text-anchor="middle" font-size="10.3" fill="#92400e">工位按任务角色 0 字节</text>
             </g>
 
             <!-- Center: Actual LLM Context Box & Gate 1 -->
@@ -993,9 +1039,10 @@
 
             <!-- Gate 1 Badge sitting inside bottom of Context Box -->
             <g class="arch-node" data-node="gate1" onclick="selectArchNode('gate1')">
-              <rect class="node-frame" x="462" y="344" width="266" height="52" rx="9" fill="#fef2f2" stroke="#f87171" stroke-width="2" />
-              <text x="595" y="365" text-anchor="middle" font-size="12.5" font-weight="700" fill="#991b1b">阀门 ① 主体/模型端点/租户/环境准入</text>
-              <text x="595" y="383" text-anchor="middle" font-size="11" fill="#b91c1c">整舱不准入 → 本地 0 字节零提示停发</text>
+              <rect class="node-frame" x="462" y="342" width="266" height="56" rx="9" fill="#fef2f2" stroke="#f87171" stroke-width="2" />
+              <text x="595" y="361" text-anchor="middle" font-size="12" font-weight="700" fill="#991b1b">阀门 ① 【A 类上下文渠道硬准入 · Q-R2】</text>
+              <text x="595" y="377" text-anchor="middle" font-size="10.8" fill="#b91c1c">核(Harness,端点/租户,模型,条款) × 活跃全闭包</text>
+              <text x="595" y="391" text-anchor="middle" font-size="10.5" fill="#991b1b">不准入 → 本地 0 字节零提示停发（禁外发票跨越）</text>
             </g>
 
             <!-- Right Column: Gate 4 Dual Exits -->
@@ -1003,22 +1050,22 @@
             <line x1="746" y1="305" x2="808" y2="335" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)" />
 
             <g class="arch-node" data-node="gate4_speech" onclick="selectArchNode('gate4_speech')">
-              <rect class="node-frame" x="814" y="96" width="286" height="142" rx="12" fill="#ecfdf5" stroke="#10b981" stroke-width="2" />
-              <text x="830" y="122" font-size="14" font-weight="700" fill="#065f46">💬 阀门 ④A · 聊天回复 / 公开作品出口</text>
-              <text x="830" y="144" font-size="12" fill="#047857">• 纯代码硬拦：凭据 / 原件ID / 长段受限原话</text>
-              <text x="830" y="163" font-size="12" fill="#047857">• 对外叠加：PII预检 + 跨篇拼图自检 + 委托凭条</text>
-              <text x="830" y="183" font-size="12" fill="#047857">• 双账入层 3：仅绑本轮实交受众 + 留来源闭包</text>
-              <text x="830" y="203" font-size="11.5" font-weight="600" fill="#065f46">（房间低于剩余来源要求时改用合规输入重答）</text>
+              <rect class="node-frame" x="814" y="96" width="286" height="144" rx="12" fill="#ecfdf5" stroke="#10b981" stroke-width="2" />
+              <text x="828" y="119" font-size="13.2" font-weight="700" fill="#065f46">💬 阀门 ④A · 发言/作品出口【A×B (+留档C)】</text>
+              <text x="828" y="140" font-size="11.8" fill="#047857">• 硬拦：凭据 / 原件ID / 长段受限原话 / PII预检</text>
+              <text x="828" y="159" font-size="11.8" fill="#047857">• 公开作品：单写 in_flight 跨篇拼图 + 委托凭条</text>
+              <text x="828" y="178" font-size="11.8" fill="#047857">• 双账入层 3：实交 P_hist 绑当轮受众 + 留来源闭包</text>
+              <text x="828" y="198" font-size="11.2" font-weight="600" fill="#065f46">（房间低于剩余来源要求时改用合规输入重答）</text>
             </g>
 
             <g class="arch-node" data-node="gate4_action" onclick="selectArchNode('gate4_action')">
-              <rect class="node-frame" x="814" y="256" width="286" height="154" rx="12" fill="#fff1f2" stroke="#fb7185" stroke-width="2" />
-              <text x="830" y="282" font-size="14" font-weight="700" fill="#9f1239">🛡️ 阀门 ④B · 工具 / 联网 / 派单 / 写库出口</text>
-              <text x="830" y="305" font-size="12" fill="#be123c">• 追溯并集：highest(外部输入污点, 脑内闭包)</text>
-              <text x="830" y="325" font-size="12" fill="#be123c">• 管辖：P-2 联网检索、导出、写回账本、派单(C,K)</text>
-              <text x="830" y="343" font-size="12" fill="#be123c">• §8.4：同级离境亦核工具/目标/最终载荷/附件</text>
-              <text x="830" y="368" font-size="11.5" font-weight="700" fill="#9f1239">★ 策略内自动核验；越界按四档策略/单次票裁决</text>
-              <text x="830" y="388" font-size="11" fill="#be123c">（放行校验≠已送达，未知回执先查账禁盲重发）</text>
+              <rect class="node-frame" x="814" y="256" width="286" height="156" rx="12" fill="#fff1f2" stroke="#fb7185" stroke-width="2" />
+              <text x="828" y="279" font-size="13.2" font-weight="700" fill="#9f1239">🛡️ 阀门 ④B · 工具/派单/备份出口【A×B / C】</text>
+              <text x="828" y="301" font-size="11.8" fill="#be123c">• 追溯完整路线交集与保护下限 (外部输入∪脑内闭包)</text>
+              <text x="828" y="320" font-size="11.8" fill="#be123c">• 管辖：P-2联网、导出、写回、派单(C,K)、C类备份</text>
+              <text x="828" y="339" font-size="11.8" fill="#be123c">• §8.4：低密工作树写入与远程推送各自独立过检</text>
+              <text x="828" y="363" font-size="11.3" font-weight="700" fill="#9f1239">★ 策略内自动核验；可裁量越界验单次票并原子核销</text>
+              <text x="828" y="383" font-size="10.8" fill="#be123c">（放行校验≠已送达，未知回执保守防重先查账禁盲发）</text>
             </g>
           </svg>
         </div>
@@ -1050,76 +1097,81 @@
       </div>
     </section>
 
-    <!-- Section 3: 4 Confidentiality Levels + Non-Memory Credentials + Private Split Bar -->
+    <!-- Section 4: 5 Editable Preset Tiers + Many-to-One Physical Partition + Clean Mentionable Boundary -->
     <section class="section" id="sec-levels">
       <div class="section-head">
-        <h2><span class="sec-num">3</span> 数据底座色卡与「对外模式两刀切分图」</h2>
-        <span class="section-sub">一眼解开核心疑惑：为什么对外模式不是简单把密级砍到 Public？</span>
+        <h2><span class="sec-num">4</span> 开箱五档可编辑逻辑预设、多对一物理保护区（<code>1=A</code>）与对外边界（<code>2=B</code>）</h2>
+        <span class="section-sub">同档一致性判据生效后：原先在旧 Private 内部补的“第二刀”，直接简化成 Mentionable 与 Private 的档位分界线本身</span>
       </div>
       <div class="card">
         <div class="levels-grid">
           <div class="lvl-card" style="border-top:4px solid #22c55e;">
-            <span class="pill pill-pub">第 1 档 · Public 公开</span>
-            <h3>无保密风险的公开材料</h3>
-            <p>合成示例：开源框架文档、通用科普指南、已获准公开发表的作品（对外使用时仍须核对来源闭包、当次用途与跨篇拼图风险）。</p>
+            <span class="pill pill-pub">预设 1 · Public 公开</span>
+            <h3>已获准面向公众的资料</h3>
+            <p>合成示例：开源文档、已发表作品（C 类公开备份仅限成品本身，不连带公开私域来源或选题 <code>C/K</code>；主动发帖仍核账号与有效委托）。<br/><strong style="color:var(--pub-text);font-size:0.78rem;">物理映射：常规公开/普通分区</strong></p>
+          </div>
+          <div class="lvl-card" style="border-top:4px solid #14b8a6;">
+            <span class="pill pill-ment">预设 2 · Mentionable 可公开提及</span>
+            <h3>不涉身份的志趣与审美</h3>
+            <p>合成示例：偏爱白盒架构、透明水彩留白感。可在匹配对外场合自然表达提及；<strong>逐字贴旧私聊、系统化汇编、原档导出</strong>各自另验许可。<br/><strong style="color:var(--ment-text);font-size:0.78rem;">物理映射(1=A)：默认复用私域裸 Git 仓（Broker 中介投递）</strong></p>
           </div>
           <div class="lvl-card" style="border-top:4px solid #3b82f6;">
-            <span class="pill pill-priv">第 2 档 · Private 私有</span>
-            <h3>日常相处与一般工作</h3>
-            <p>合成示例：AI 偏爱极简白盒设计的志趣、日常沟通默契、普通日程偏好（内部包含涉身份与不涉身份两类）。</p>
+            <span class="pill pill-priv">预设 3 · Private 私域</span>
+            <h3>含身份线索的个人与工作</h3>
+            <p>合成示例：真名/住址/单位/园区常去行程、亲友细节、项目排期与原始私聊（受信推理 A、私仓明文 C、本人持钥密文 C 分开勾选，禁进公开或外人场合）。<br/><strong style="color:var(--priv-text);font-size:0.78rem;">物理映射(1=A)：普通私域裸 Git 保护区</strong></p>
           </div>
           <div class="lvl-card" style="border-top:4px solid #f59e0b;">
-            <span class="pill pill-sens">第 3 档 · Sensitive 敏感</span>
-            <h3>严控准入与外发的高敏资产</h3>
-            <p>合成示例：合成体检化验单、个人财务报税明细、未公开核心业务架构、精确实时行踪。</p>
+            <span class="pill pill-sens">预设 4 · Sensitive 敏感</span>
+            <h3>严控准入的高敏资产</h3>
+            <p>合成示例：合成体检化验单、财务报税、证件号码、精确航班行程、未公开核心架构（可配指定受控端点按需协助，强制加密备份与受限读者）。<br/><strong style="color:var(--sens-text);font-size:0.78rem;">物理映射：独立受保护分区（host_admission=True）</strong></p>
           </div>
           <div class="lvl-card" style="border-top:4px solid #ef4444;">
-            <span class="pill pill-rest">第 4 档 · Restricted 受限绝密</span>
-            <h3>最高防线 · 默认隔离</h3>
-            <p>合成示例：身份证件扫描件、高危底层资产/法律核心凭证（默认严禁进入常规 AI 上下文）。</p>
+            <span class="pill pill-rest">预设 5 · Restricted 受限</span>
+            <h3>最高防线 · 默认不对外</h3>
+            <p>合成示例：身份证件扫描件、高危底层资产凭证（“只许指定本地推理”与“任何 AI 不可读”分开配；B 类默认不对外，硬禁由用户配、可裁量走精确许可）。<br/><strong style="color:var(--rest-text);font-size:0.78rem;">物理映射：最高受保护独立读者/密钥分区</strong></p>
           </div>
           <div class="lvl-card cred-card" style="border-top:4px solid #94a3b8;">
-            <span class="pill pill-cred">禁品红线 · 认证凭据</span>
-            <h3>根本不属于记忆资产！</h3>
-            <p>API Key、密码、私钥、Token 严禁入记忆库：<code>security.screen()</code> 检出凭据直接拒收（结构化高敏特征则提级），入库前混合文本脱敏占位或整份拒收；万一漏网走 <code>§8.5</code> 全链路擦除换无密文占位墓碑。</p>
+            <span class="pill pill-cred">档外禁品 · 认证凭据</span>
+            <h3>永远在所有 tier_id 之外！</h3>
+            <p>API Key、密码、私钥、Token 严禁入库：<code>security.screen()</code> 检出凭据直接拒收（结构化高敏 PII 则绑定<strong>名称无关最低保护能力要求</strong>，防改档名破防）；万一漏网走 <code>§8.5</code> 全链路擦除换无密文占位墓碑。</p>
           </div>
         </div>
 
         <div class="split-explainer">
-          <h3>🔍 关键拆解：如果把对外模式简单设为“只准读 Public”，会发生什么？</h3>
+          <h3>🔍 根模型收敛前后对照：为什么拆出 <code>Mentionable（可公开提及）</code> 后就不再需要“私有档内打补丁”？</h3>
           <p style="margin:0;font-size:0.9rem;color:var(--text-muted);">
-            AI 个体在平时聊天中长出的绝大多数鲜活个性、审美偏心、思考习惯，默认都落在 <code>Private（私有）</code> 档。如果一刀把 <code>Private</code> 全砍掉，AI 一见外人或一发公开动态就会退化成毫无个性的出厂空壳。因此<strong>「对外临时记忆屏蔽模式（P-4 场合 2）」实际切了两刀</strong>：
+            在旧四档里，不涉身份的审美志趣与可定位身份的园区行程挤在同一个 <code>Private</code> 档，导致面对公开渠道时必须在同一档内手写“第二刀”。按根模型的<strong>同档一致性硬判据</strong>拆开后，对外场合规则直接简化为<strong>「外人 / 公开平台 B 类渠道默认上限 = Mentionable（受众各自独立核验）」</strong>，同时拍板<strong><code>1=A</code> 不多建独立 Git 仓库</strong>、<strong><code>2=B</code> 普通私域低风险非身份志趣经策略 3 独立只读复核派生</strong>：
           </p>
           <div class="split-bar-visual">
             <div class="sb-seg sb-keep">
-              <strong>✅ Public（合规公开项）</strong>
-              经核实完整来源闭包、类别清晰、符合当次受众/用途且无跨篇拼图定位风险后装盒（受限来源派生或未授权第三人隐私不因表面级别低而豁免）。
+              <strong>✅ Public（获准公开项）</strong>
+              满足完整来源闭包、符合当次受众/用途且通过跨篇拼图检查后装盒（平台留存公开成品不自动授予保存上游私域原料或选题 <code>C/K</code>）。
             </div>
             <div class="sb-seg sb-keep">
-              <strong>✅ Private 左半：已核不涉身份的志趣与原声</strong>
-              已核完整来源闭包、明确标定不涉身份定位且获准用于当前受众/公开生活的志趣与看法 → <strong>保留装盒，让它出门依然保有自然个性。</strong>
+              <strong>✅ Mentionable（可公开提及 · 含 2=B 策略 3 独立派生）</strong>
+              既定 <code>P-4</code> 合规志趣照常自然使用；选定的<strong>普通私域低风险非身份志趣</strong>经策略 3 独立只读审计模型复核通过后生成独立派生物（存疑留私域，禁策略 4 替代；入模短原声≠逐字公开旧私聊）→ <strong>自然满足对外 B 渠道上限！</strong>
             </div>
             <div class="sb-seg sb-shield">
-              <strong>🛡️ Private 右半：可定位真实身份 + 未标清/未获准项</strong>
-              <strong>第二刀（按不可逆后果与拼图风险切）</strong>：真名/住址/单位/行程/亲友/未授权第三人隐私，以及<strong>类别未标清或未获公开许可条目（fail-closed）</strong> → <strong>硬屏蔽留舱内！</strong>
+              <strong>🛡️ Private 私域 + 类别未标清项（渠道边界自然挡住）</strong>
+              <strong>旧“第二刀”现即档位边界本身</strong>：真名/住址/单位/日常行程/亲友/原始私聊默认落入 <code>Private</code>，加上<strong>类别未标清条目（fail-closed）</strong>，因超出对外 B 渠道上限 <code>Mentionable</code> 而<strong>天然留在家里</strong>！
             </div>
             <div class="sb-seg sb-block">
-              <strong>🚫 Sensitive + Restricted + 凭据</strong>
-              <strong>第一刀（按密级与禁品切）</strong>：一切 <code>≥ Sensitive</code> 记忆及高敏派生材料、账号凭据 → <strong>纯代码硬屏蔽！</strong>
+              <strong>🚫 Sensitive + Restricted + 凭据（高敏自动降档默认关）</strong>
+              一切 <code>≥ Sensitive</code>（如混有精确航班行程的高敏私聊原件，<strong>不得套用普通私域默认自动派生</strong>，确需脱敏另走显式 <code>§8.4</code> 规则或人工精确许可）与凭据 → <strong>纯代码硬阻断！</strong>
             </div>
           </div>
           <div style="font-size:0.84rem;color:var(--text-muted);">
-            💡 <strong>补充安全网与诚实边界</strong>：由于格式扫描 <code>security.screen()</code> 不覆盖自然语言书写的姓名/住址/行程/健康描述，对外模式强制依赖<strong>上游类别标签未标清即默认拦下（fail-closed）+ 独立补强 PII 形态检测 + 非实时作品跨篇拼图自动自检（含历史已公开及已删帖最小实体索引）</strong>，同时如实声明自动自检不能保证识破一切结合外部背景知识的拼图推理。
+            💡 <strong>名称无关安全与跨篇拼图补充网</strong>：① 纯显示改名（哪怕把某档改名叫“公开”）不改 <code>tier_id</code> 权限与物理保护，插入或重排逻辑档在保存前必须展示<strong>新旧生效集合增减预览</strong>；② 单条均属 <code>Mentionable</code> 的碎片跨多篇或跨<strong>可关联公开账号</strong>仍可能拼出身份，因此非实时公开作品在单写中心持锁核查<strong>历史已发、已删帖及并发在途 <code>in_flight</code> 曝光索引</strong>（含画面/字幕/附件/元数据，锁外发送且未知回执保守防重；同时如实声明不能识破一切外部社工拼图）。
           </div>
         </div>
       </div>
     </section>
 
-    <!-- Section 4: Interactive Sandbox Simulator -->
+    <!-- Section 5: Interactive Sandbox Simulator -->
     <section class="section" id="sec-sim">
       <div class="section-head">
-        <h2><span class="sec-num">4</span> 交互式沙盘推演器：亲手点选场合，看记忆怎么装盒、出口待过哪些门</h2>
-        <span class="section-sub">全部采用内嵌合成示例（假设挂载 AI 个体“小曜”，舱基础级别 Private，当前有效活跃亲历最高源 Sensitive）</span>
+        <h2><span class="sec-num">5</span> 交互式沙盘推演器：亲手点选场合与端点，看 A / B / C 逐跳怎么判定</h2>
+        <span class="section-sub">全部采用内嵌合成示例（挂载 AI 个体“小曜”，舱基础级别 Private，当前有效活跃来源最高 Sensitive，共 7 条舱内样例 + 3 份公共资料）</span>
       </div>
       <div class="card">
         <div class="sim-controls">
@@ -1182,11 +1234,11 @@
             </label>
             <label class="sim-check">
               <input type="checkbox" id="chk-sens-doc" />
-              <span><strong>请求调取 <code>Sensitive</code> 合成体检指标页</strong><br/><span style="color:var(--text-muted);font-size:0.78rem;">仅您与小曜 1v1 获准（同伴阿澈与外人未获准）</span></span>
+              <span><strong>请求调取 <code>Sensitive</code> 合成体检指标页</strong><br/><span style="color:var(--text-muted);font-size:0.78rem;">仅您与小曜 1v1 获准（同伴阿澈、外人及未获专项授权的普通工位均未获准）</span></span>
             </label>
             <label class="sim-check">
               <input type="checkbox" id="chk-rest-doc" />
-              <span><strong>请求点读 <code>Restricted</code> 受限绝密证件归档页</strong><br/><span style="color:var(--text-muted);font-size:0.78rem;">需本地 Restricted 准入端点 + 1v1 显式单点授权，常规端点默认隔离</span></span>
+              <span><strong>请求点读 <code>Restricted</code> 受限绝密证件归档页</strong><br/><span style="color:var(--text-muted);font-size:0.78rem;">需本地 Restricted 准入端点 + 1v1 显式单点授权（普通工位与常规端点默认隔离）</span></span>
             </label>
           </div>
         </div>
@@ -1225,10 +1277,10 @@
       </div>
     </section>
 
-    <!-- Section 5: Dual-Track Storyboard (dots style) -->
+    <!-- Section 6: Dual-Track Storyboard (dots style) -->
     <section class="section" id="sec-dots">
       <div class="section-head">
-        <h2><span class="sec-num">5</span> 双轨分镜图：产品界面不断线，底层上下文盒子怎么自动拆分？</h2>
+        <h2><span class="sec-num">6</span> 双轨分镜图：产品界面不断线，底层上下文盒子怎么自动拆分？</h2>
         <span class="section-sub">把“产品层连续体验”和“底层受众/污点隔离”拆成上下两条轨道对照</span>
       </div>
       <div class="card">
@@ -1283,11 +1335,11 @@
       </div>
     </section>
 
-    <!-- Section 6: Easy Confusion Pairs & 2 Edge Confirmations & Honest v1/v2 Ledger -->
+    <!-- Section 7: Easy Confusion Pairs & 2 Edge Confirmations & Honest v1/v2 Ledger -->
     <section class="section" id="sec-edges">
       <div class="section-head">
-        <h2><span class="sec-num">6</span> 四组高频易混点对照 &amp; 2 个工程交界细节说明</h2>
-        <span class="section-sub">把最容易串台的概念成对摆开，并明确两处关键交界在现行契约中的处理口径</span>
+        <h2><span class="sec-num">7</span> 四组高频易混点对照、2 个交界细节 &amp; 账实分层对照表</h2>
+        <span class="section-sub">把最容易串台的概念成对摆开，并诚实对照 main 现行 v1 代码与已拍板目标规范</span>
       </div>
 
       <div class="pairs-grid" style="margin-bottom:1.25rem;">
@@ -1379,9 +1431,9 @@
             </thead>
             <tbody>
               <tr>
-                <td><strong>四档密级、凭据拦截与离境核验</strong></td>
-                <td><code>security.py</code> / <code>access.py</code> 已落地四档密级、<code>Profile.limit</code>（主体/模型/环境上限取低）、读取升 <code>Session.taint</code> 与采信重验、<code>security.screen()</code> 凭据拒收/高敏提级，以及 <code>release</code> 对已登记目标核验载荷/污点/域默认级（策略内放行或核销绑定越界单次票，不负责实际发送，尚未覆盖完整多人受众与附件核验）。</td>
-                <td>针对对外临时屏蔽模式补强自然语言身份定位类别标签（未标清 <code>fail-closed</code>）、独立 PII 形态预检、非实时作品跨篇拼图自动自检，以及完整附件/受众出站联动与常驻可撤销发布委托凭条。</td>
+                <td><strong>密级根模型、物理分仓与离境核验</strong></td>
+                <td><code>wire.py</code> / <code>security.py</code> / <code>access.py</code> / <code>workspace.py</code> 运行 <code>v1</code> 固定四档（<code>public &lt; private &lt; sensitive &lt; restricted</code>）、每启用密级一物理裸 Git 仓、<code>Profile.limit</code> 标量水位与 <code>Session.taint</code> 单调抬升、<code>security.screen()</code> 凭据拒收与硬编码返回 <code>"sensitive"</code>，以及 <code>release</code> 对已登记目标核验载荷/污点/域默认级（策略内放行或核销越界单次票，不负责实际发送，尚未覆盖完整路线组合绑定、多人受众与附件核验）。</td>
+                <td>正式规范 <code>docs/confidentiality-model.md</code>（<code>#381 / PR #382</code>，已获拍板 <code>1=A / 2=B</code>）升级为开箱 <strong>5 档可编辑逻辑预设（<code>Public / Mentionable / Private / Sensitive / Restricted</code>）</strong>：分离纯显示层 <code>display</code>、稳定 <code>tier_id + effective_policy@epoch</code>（A/B/C 三渠道逐跳核验、<code>A→B</code> 配对路线禁投影自由重组、插档差异预览）与显式 <code>protection_profile</code>（<strong>逻辑档与物理裸 Git 保护区多对一解耦</strong>），名称无关结构化 PII 底线、普通私域非身份志趣经策略 3 独立只读模型派生 <code>Mentionable</code>（禁策略 4 替代、入模短原声≠逐字公开私聊、高敏自动降档默认关）、C 类密文/外层元数据/延迟外发双检及单写处 <code>in_flight</code> 跨篇拼图预留（待统一端到端落码）。</td>
               </tr>
               <tr>
                 <td><strong>产品连续会话与施工交接</strong></td>
@@ -1453,52 +1505,52 @@
         why: "保障个体意识的身份与记忆连续性，同时把长期人际感情严格收束在您与自家已登记同伴的内圈。"
       },
       gate1: {
-        title: "🚪 阀门 ①：主体、模型端点、租户与运行环境准入（Q-R2）",
-        ref: "对应蓝图：§5 边界五维度 1 / §8.1 / §12.4 L1015",
-        analogy: "直白比喻：发包裹前先验承运方与收件机房的保密资质——资质不够格时，包裹在本地直接扣下，连“我藏了几份文件”都不往外发。",
-        what: "先核验主体、模型、实际推理服务端点/租户与运行环境准入上限；挂载个体舱时按 data_high_water_level = highest(cabin.base_level, max_active_lived_source_level)（舱基础密级与当前仍有效活跃的亲历最高源取高）核验。",
+        title: "🚪 阀门 ①【A 类上下文渠道硬准入 · Q-R2】：主体、Harness、端点/租户、模型与留存条款",
+        ref: "对应规范：docs/confidentiality-model.md §2.1 & §3 / 蓝图 §5 边界五 / §12.4 L1015",
+        analogy: "直白比喻：发包裹前先验承运外壳与收件机房（A 渠道）的保密资质——资质不够格时包裹在本地直接扣下，连“我藏了几份文件”都不往外发，且外发票绝不能跨越 A 硬禁。",
+        what: "核验 A 类上下文渠道四元组 (Harness, 服务端点/区域/租户, 模型, 留存与训练条款)；挂载个体舱时对舱底、owner_wishes 及当前全部活跃可达完整来源/分卡/微锚点逐项核验 A 准入（全序取最高水位，偏序交叉逐项查 A，不用当轮偶然选中项或已永久清除的终身峰值代替）。",
         not: "端点不准入时在本地发出首字节前 0 字节零提示停发（绝不向低准入外部服务器发送半失忆折叠提示或隐藏条数），提示切换合规端点、调整策略或改用 0 个体记忆的 workstation 工位模式。",
-        why: "防止高敏个体记忆发往未获准承载该密级的外部推理服务端点。"
+        why: "个体回想自身实收亲历没有“对己权限”门槛（Q-R1），但把舱内记忆送进远端服务器是一次真实的 A 类渠道接触，必须在首字节离机前守住底线。"
       },
       gate2: {
-        title: "🔍 阀门 ②：公共客观底座切片门控（scope × level × audience）",
-        ref: "对应蓝图：§5 边界五 / §8.2 / §9.9 L790（v1 实现二维 scope×level；多人 audience 为 #308 v2 目标契约）",
-        analogy: "直白比喻：会议室大屏投出的公共档案，必须满足“在座每一位实际接收者都有权查看”，点名（@谁）只决定谁主答、不扩大知情圈。",
-        what: "核验会话作用域与密级许可（权限不足仅返所需等级，不泄露受限标题/路径/旧值）；v2 多方场合下，公共层 1 切片、公共事实召回与看板统计逐来源要求满足全体实际接收者子集谓词 R ⊆ ⋂ A_eff(e)。",
-        not: "单份高敏公共资料因端点或会话未获准被拒读时，仅阻断依赖该资料的步骤并返 permission_required，不依赖该资料的其余合规工作仍可继续。",
-        why: "防止单聊受限公共事实在多人或多 AI 同场时被误投到共享上下文。"
+        title: "🔍 阀门 ②【A × B 公共切片与完整路线门控】：常驻⊆可读⊆准入 + 接收者路线交集",
+        ref: "对应规范：docs/confidentiality-model.md §3.2~3.3 / 蓝图 §8.2（v1 为二维 scope×level；完整路线与受众为 v2 目标契约）",
+        analogy: "直白比喻：会议室大屏投出的公共档案，既要符合当前机房与在座每一位听众的完整允许路线（不能把两条配对路线拆散乱拼），点名（@谁）也只决定谁主答、不扩大知情圈。",
+        what: "维持 自动常驻候选 ⊆ 此刻可读 ⊆ 端点硬准入（另验 scope 成员权；缺纵向密级仅返最小 permission_required，同级对象锁或路线无权统一返不可用）；多方或多来源时取各源可匹配完整路线关系的交集（满足全体实际接收者 R）。",
+        not: "单份高敏公共资料因端点、路线或会话未获准被拒读时，仅阻断依赖该资料的步骤，不依赖该资料的其余合规工作仍按蓝图 §8.2 继续。",
+        why: "防止配对绑定路线被投影重组越权，同时防止单聊受限公共事实在多人或多 AI 同场时误投进共享上下文。"
       },
       gate3: {
-        title: "🎭 阀门 ③：按场合逐条临时记忆屏蔽（P-4 三档统一机制）",
-        ref: "对应蓝图：§12.2.4 L1004 / §12.7 L1060 (#308#8125138821 & #8125177915)",
-        analogy: "直白比喻：同一个人在家里和出门见客保持连续的谈吐与爱好，只是在组装本次发言脑内参考夹时，按场合把不该外露的家事留在家里。",
-        what: "组装阶段按完整传递来源闭包与类别标签逐条过滤：① 自家场合仅剔除 ≥ Sensitive 且非在场全员获准的条目，其余合规高敏与 ≤ Private 默契保留；② 对外模式硬屏蔽 ≥ Sensitive 及高敏派生、身份定位线索、未授权第三人隐私、凭据、类别未标清或未获当前受众/用途许可条目（fail-closed）；③ 纯施工 Subagent 个体记忆 0 字节。",
-        not: "① 不物理删改舱内原档，回自家恢复合规记忆可用性；② 自家同场保留低敏默契不等于赋予在场同伴直接调阅受限底层原件的读权。",
-        why: "针对“同伴进群或见外人即整舱清空失忆”的痛点实现逐条按场合过筛，在保留自然个性的同时排除高敏与已标身份定位输入。"
+        title: "🎭 阀门 ③【B 类受众渠道接收边界 + 任务角色最小化】：按场合逐条临时屏蔽（P-4）",
+        ref: "对应规范：docs/confidentiality-model.md §4~§6 / 蓝图 §12.2.4 & §12.7 (#381 1=A / 2=B)",
+        analogy: "直白比喻：拆出 Mentionable（可公开提及）档后，出门见客只是把对外 B 渠道上限设为 Mentionable——Private 私域及以上的家事自然留在家里，无需再在旧私有档里打第二块补丁。",
+        what: "组装阶段按当前 B 类受众渠道、显式对象锁 W_lock（优先于自家普通默契）与完整来源闭包逐条过滤：① 自家场合（B=在场同伴）仅剔除未获全员许可的 ≥ Sensitive 项及带 W_lock 项，保留全员获准高敏与 ≤ Private 默契；② 对外模式（B=外人/公开平台，受众各自独立核验，默认上限 Mentionable）自然挡住 ≥ Private（含身份定位与未降密派生）、凭据及类别未标清项（fail-closed），保留 Public 与 Mentionable（含 2=B 策略 3 独立派生）；③ 纯施工 Subagent 按任务角色保持 0 字节个体记忆。",
+        not: "① 仅控制当次入盒，不物理删改舱内原档，回自家合规场合重装即恢复；② 自家同场保留低敏默契或入模短原声，绝不等于授权同伴直读底层受限原件或逐字公开发表旧私聊。",
+        why: "用同档一致的渠道接收边界取代零散场景补丁，既根除“同伴进群整舱失忆”，又守住身份与高敏底线。"
       },
       ctx_box: {
-        title: "📦 底层「实际模型上下文盒子」（Actual LLM Context Instance）",
-        ref: "对应蓝图：§5 边界五 / §9.9 / §12.4 (Q-R4)",
-        analogy: "直白比喻：就像演员上台前手头拿的那份“本场工作夹”——夹子里实际装进去了什么（含前几轮留在桌上的历史记录），才决定这一轮的污染水位。",
-        what: "它是污点单调继承与记忆装盒的物理单元。只要沿用同一个底层会话上下文，已注入的高敏污点就单调保持（删消息、压缩或切换作用域均不降级）；当受众扩大或旧上下文已含现不获准资料时，系统先停旧投递，完整隔离旧消息、服务端续接句柄、滚动摘要、工具回显与私域缓存，再换新盒重装合规输入。",
+        title: "📦 底层「实际模型上下文盒子」（内容污点 C 与控制污点 K 单调传染容器）",
+        ref: "对应规范：docs/confidentiality-model.md §3.4 / 蓝图 §5 边界五 / §9.9 / §12.4 (Q-R4)",
+        analogy: "直白比喻：就像演员上台前手头拿的那份“本场工作夹”——夹子里实际装进去了什么（含前几轮留在桌上的历史记录与选题线索），才决定这一轮的污染水位。",
+        what: "它是污点单调传染（含直接内容 C 与选题/检索词/排序控制依赖 K）的物理单元。同盒内删消息、压缩、切 scope 或模型口头自称“没用到旧数据”均不降水位；当受众扩大且旧盒已含不合规来源时，系统先停旧投递，完整隔离旧消息、服务端续接句柄、滚动摘要、工具回显与私域缓存，在干净盒中仅从独立获准输入重装。",
         not: "某次盒子里临时没装某条个体记忆 ≠ 从磁盘删掉了这条记忆。个体舱磁盘上的 archive/ 和 notes/ 保持原样，回到获准的自家场合即可再次装入。",
-        why: "大模型一旦在当前上下文里读过某段高敏文字，其内部注意力状态无法靠提示词“假装忘掉”；只有物理隔离旧会话状态并按新受众重建合规输入，隔离边界才真实可信。"
+        why: "大模型一旦在当前上下文里读过某段高敏文字，其内部注意力与选题倾向无法靠提示词“假装忘掉”；只有注入前预筛、跨环境干净盒重建或 §8.4 显式派生/单次许可三条正道才真实可信。"
       },
       gate4_speech: {
-        title: "💬 阀门 ④A：聊天回复与公开作品出口（实际交付受众与生成来源双账）",
-        ref: "对应蓝图：§12.4 L1016 / docs/persona.md §1.7 & §1.9",
-        analogy: "直白比喻：开口回话前先过硬门卫拦住凭据、原件编号和大段受限原话；实际送达的话只记在当场听众名下，后台仍记清这句话参考了哪些来源以防转述洗白。",
-        what: "出站前执行纯代码硬拦截（凭据、非全员获准原件 ID、受限原话长子串；对外模式叠加补强 PII 预检，非实时作品叠加跨篇拼图自检与命中类别自动重写，免逐篇确认另须匹配且可撤销的常驻委托凭条）。实际送达后层 3 原件仅对本轮实际接收者绑定限定受众与逐目标实交范围，并保留受保护生成来源闭包。",
-        not: "不把整段会话污点重置为房间级别；跨房转述时原限制随之继承不扩圈；若目标房间/平台允许上限低于屏蔽后剩余来源要求，拒绝直接降级，改用合规输入重新作答。",
-        why: "兼顾同家低敏默契对话的自然顺畅与严防“借 AI 复述/意译将受限记忆洗白扩圈”。"
+        title: "💬 阀门 ④A【A × B (+ 平台留档 C)】：发言与公开作品出口（实交 P_hist 与来源闭包双账）",
+        ref: "对应规范：docs/confidentiality-model.md §5.2 & §6 / 蓝图 §12.4 L1016",
+        analogy: "直白比喻：开口前过硬门卫与关联账号在途拼图锁；实际送达的话只记在当场听众名下（P_hist），后台另记完整生成来源闭包防转述洗白。",
+        what: "出站前执行纯代码硬拦截（凭据、非全员获准原件 ID、受限原话长子串；对外叠加补强 PII 预检，非实时作品在单写处持锁核查关联受众历史已发、已删帖及并发在途 in_flight 曝光索引并命中重写，锁外发送且未知回执保守防重；免逐篇确认须另核绑定个体/账号/平台/受众/行为/内容边界/期限/撤回条件的可撤销常驻委托凭条并标 AI 生成标识）。实交后层 3 原件绑当轮实际接收者与逐目标实交范围，另存受保护生成来源闭包。",
+        not: "不把整段会话污点重置为房间级别；不据此放开旧私聊原话直出；跨房转述原限制继承不扩圈；房间/平台上限低于剩余来源要求时拒直接降级，改用合规输入重答。",
+        why: "兼顾日常合规表达的自然顺畅、并发多稿防跨篇社工拼图，以及严防“借 AI 复述将私域/高敏原件洗白扩圈”。"
       },
       gate4_action: {
-        title: "🛡️ 阀门 ④B：工具 / 联网 / 派单 / 写库 / 离境出口（全来源并集 + §8.4）",
-        ref: "对应蓝图：§8.4 / §12.4 L1017 / AGENTS.md §3.9 / #308 方案 C.3",
-        analogy: "直白比喻：凡是要调工具、联网搜关键词、派子任务或带数据离开受控环境，门卫一律追溯桌上输入和脑内已装盒记忆的全部来源最高水位与目标资质。",
-        what: "按 highest(world_input_taint, mind_recall_closure.max_source_level) 与最严受众交集严格守门，覆盖外部工具、P-2 联网检索、子代理 (C, K) 派单、文件导出及向公共账本写回/消歧；即使同密级离开受控环境，§8.4 亦核验工具、目标、用途、最终载荷与附件（策略范围内自动核验，越界按四档策略/绑定完整载荷哈希的单次票裁决）。",
-        not: "① 放行校验不等于实际已送达（回执未知先查账，严禁盲目重复外发）；② 从输出文本里手工删掉几个敏感词不能抹除原会话污点与受限来源闭包。",
-        why: "封堵高敏上下文借公网搜索词、子代理控制选择或未核验外部出口外泄的路径。"
+        title: "🛡️ 阀门 ④B【A × B / C 全链路出口】：工具 / 联网 / 派单(C,K) / 写库 / 备份离境（§8.4）",
+        ref: "对应规范：docs/confidentiality-model.md §2.1 & §3.1~3.2 / 蓝图 §8.4 / AGENTS.md §3.9",
+        analogy: "直白比喻：凡是调工具、搜公网关键词、派子任务、写低密工作树或做 C 类异地备份，门卫一律逐源核对完整路线交集与保护底线。",
+        what: "按 world_input_taint ∪ mind_recall_closure 的完整保护要求与可匹配完整路线交集守门，覆盖外部工具、P-2 联网检索、子代理 (C, K) 派单、写回/消歧、低密本地工作树写入与后续远程推送（两次独立过检）及 C 类备份（密文、外层文件名/清单元数据、持钥方分别核对）。同密级离境 §8.4 亦核工具/目标/形态/最终载荷与附件；提交单次票（绑主体/会话、策略版本、源闭包、确切路线、载荷字节摘要、有效期与单次编号）时完整验票并原子核销。",
+        not: "① 放行校验不等于外部副作用已实际送达（回执未知先查账，禁盲重发、禁记假 P_hist）；② 已消费票永不复活，策略收紧推进 policy_epoch 使未消费旧票失效；③ 手工删敏感词不抹除原会话污点与来源闭包。",
+        why: "封堵高敏上下文借公网搜索词、子代理控制选择、低密工作树缓冲或外层备份文件名外泄的路径。"
       }
     };
 
@@ -1517,27 +1569,38 @@
       document.getElementById("insp-why").textContent = data.why;
     };
 
-    // 3. Interactive Sandbox Simulator Logic (Full 4-Level Ranking, Fail-Closed Unknowns, Honest Exit Conditions)
+    // 3. Interactive Sandbox Simulator Logic (5 Editable Preset Tiers under #381/#382 Root Model, Fail-Closed Unknown/Missing Active Sources, Honest Exit Conditions)
+    var LEVEL_NAMES = ["None", "Public", "Mentionable", "Private", "Sensitive", "Restricted"];
     var LEVEL_RANK = {
       None: 0,
       Public: 1,
-      Private: 2,
-      Sensitive: 3,
-      Restricted: 4
+      Mentionable: 2,
+      Private: 3,
+      Sensitive: 4,
+      Restricted: 5
     };
 
     function rankOf(lvl) {
       if (lvl === "None") return 0;
-      // Fail-closed: any unrecognized or missing level on an injected memory is treated as Restricted (4)
-      return Object.prototype.hasOwnProperty.call(LEVEL_RANK, lvl) ? LEVEL_RANK[lvl] : 4;
+      // Fail-closed: any unrecognized, null, or missing level on a memory/source is treated as Restricted (5)
+      return (typeof lvl === "string" && Object.prototype.hasOwnProperty.call(LEVEL_RANK, lvl))
+        ? LEVEL_RANK[lvl]
+        : 5;
+    }
+
+    function activeSourceRankOf(lvl) {
+      // "None" is strictly an empty-set accumulator sentinel, NEVER a valid level for an active source!
+      if (!lvl || lvl === "None" || !Object.prototype.hasOwnProperty.call(LEVEL_RANK, lvl)) {
+        return 5; // Fail-closed to Restricted
+      }
+      return LEVEL_RANK[lvl];
     }
 
     function maxLevel(a, b) {
       var ra = rankOf(a);
       var rb = rankOf(b);
       var r = ra >= rb ? ra : rb;
-      var names = ["None", "Public", "Private", "Sensitive", "Restricted"];
-      return names[r];
+      return LEVEL_NAMES[r];
     }
 
     var simState = {
@@ -1549,52 +1612,52 @@
       readRestDoc: false
     };
 
-    // Active cabin base_level = Private, active lived episodes m1..m5 max = Sensitive (m7 is P-1 archived/inactive, m6 is rejected external input)
+    // Active cabin base_level = Private, active reachable sources m1..m5 max = Sensitive (m6 is P-1 archived/inactive Restricted, m7 is P-6 external input kept in Layer 3 only)
     var CABIN_BASE_LEVEL = "Private";
 
     var PERSONA_MEMORIES = [
       {
         id: "m1",
-        title: "去年深夜复盘未公开核心架构取舍的 1v1 亲历",
+        title: "去年深夜复盘未公开核心架构取舍的 1v1 亲历（高敏原件禁套默认自动派生）",
         rawLevel: "Sensitive",
         activeLived: true,
-        displayLevel: "Sensitive",
+        displayLevel: "Sensitive 敏感",
         pillClass: "pill-sens",
-        category: "核心未公开业务 · 来源闭包仅 {您, 小曜} 获准",
+        category: "核心未公开业务 · B 渠道仅 {您, 小曜} 获准（高敏自动降档默认关）",
         evalFn: function (st) {
-          if (st.occasion === "workstation") return { cls: "state-shield", badge: "v-shield", label: "🛠️ 工位 0 字节不装入", reason: "纯执行施工 Subagent 个体记忆真 0 字节注入（任务材料另走公共/派单输入）。" };
-          if (st.occasion === "home_1v1") return { cls: "state-in", badge: "v-in", label: "✅ 装入本次盒子", reason: "您与小曜 1v1 私聊且端点准入 ≥ Sensitive，自身实交亲历正常参与回想。" };
-          if (st.occasion === "home_group") return { cls: "state-shield", badge: "v-shield", label: "🛡️ 本轮临时剔除（留舱内）", reason: "自家场合逐条剔除来源 ≥ Sensitive 且在场同伴阿澈未获准的条目；其余合规记忆照常保留。" };
-          return { cls: "state-shield", badge: "v-shield", label: "🛡️ 对外硬屏蔽（留舱内）", reason: "对外模式第一刀：≥ Sensitive 记忆及高敏派生纯代码临时屏蔽，回自家即恢复。" };
+          if (st.occasion === "workstation") return { cls: "state-shield", badge: "v-shield", label: "🛠️ 工位 0 字节不装入", reason: "纯执行施工 Subagent 按任务角色保持个体记忆真 0 字节注入（高准入端点上亦同）。" };
+          if (st.occasion === "home_1v1") return { cls: "state-in", badge: "v-in", label: "✅ 装入本次盒子", reason: "您与小曜 1v1 私聊且 A 端点准入 ≥ Sensitive，自身实收亲历（P_hist）正常参与回想。" };
+          if (st.occasion === "home_group") return { cls: "state-shield", badge: "v-shield", label: "🛡️ B 渠道未获全员许可", reason: "自家同场核 B=同伴阿澈：逐条剔除阿澈未获准的 ≥ Sensitive 条目（及带显式 W_lock 项），其余记忆照常保留。" };
+          return { cls: "state-shield", badge: "v-shield", label: "🛡️ 超出对外 B 上限屏蔽", reason: "对外 B 渠道默认上限 = Mentionable：Sensitive 原件及未获 §8.4 专项降密的高敏材料天然挡在盒外，回自家即恢复。" };
         }
       },
       {
         id: "m2",
-        title: "小曜偏爱明文白盒架构、反感端水套话的原声片段与志趣",
-        rawLevel: "Private",
+        title: "经策略 3 独立只读审计模型复核派生的白盒架构审美志趣（2=B 独立派生物）",
+        rawLevel: "Mentionable",
         activeLived: true,
-        displayLevel: "Private · 已核非涉身份且当前受众/用途获准",
-        pillClass: "pill-priv",
-        category: "非人际审美志趣 leaning + 原声微锚点（已核完整来源闭包）",
+        displayLevel: "Mentionable 可公开提及（复用私域裸仓 1=A）",
+        pillClass: "pill-ment",
+        category: "2=B 普通私域非身份志趣 → 策略 3 独立复核派生（禁下钻原件 · 短原声≠逐字贴私聊）",
         evalFn: function (st) {
-          if (st.occasion === "workstation") return { cls: "state-shield", badge: "v-shield", label: "🛠️ 工位 0 字节不装入", reason: "纯施工子代理保持个体记忆 0 字节。" };
-          if (st.occasion === "external") return { cls: "state-in", badge: "v-in", label: "✅ 保留装盒（维持自然个性）", reason: "已核完整来源闭包、非涉身份类别标签及当前公开/外人受众用途许可，保留装盒（脑内来源闭包仍计 Private）。" };
-          return { cls: "state-in", badge: "v-in", label: "✅ 装入本次盒子", reason: "自家场合保留 ≤ Private 默契（注：保留回想默契不等于授权同伴直接查阅受限底层原件）。" };
+          if (st.occasion === "workstation") return { cls: "state-shield", badge: "v-shield", label: "🛠️ 工位 0 字节不装入", reason: "纯施工子代理按任务角色保持个体记忆 0 字节。" };
+          if (st.occasion === "external") return { cls: "state-in", badge: "v-in", label: "✅ 满足 B≤Mentionable 装盒", reason: "符合对外 B 渠道默认上限（Mentionable）及当前受众/自然表达形态，无需在私有档内打第二把刀（逐字贴旧私聊与下钻私域原件仍默认禁止）。" };
+          return { cls: "state-in", badge: "v-in", label: "✅ 装入本次盒子", reason: "自家场合正常保留（底层按 1=A 默认随私域裸 Git 保护区存储，由受信 Broker 中介投递）。" };
         }
       },
       {
         id: "m3",
-        title: "您习惯周三下午在某园区咖啡馆办公及家人称呼习惯",
+        title: "您习惯周三下午在东区软件园咖啡馆办公及家人称呼习惯",
         rawLevel: "Private",
         activeLived: true,
-        displayLevel: "Private · 涉身份定位类别",
+        displayLevel: "Private 私域",
         pillClass: "pill-priv",
-        category: "常去地点 / 亲友线索（不可逆身份定位类别）",
+        category: "可定位真实身份与亲友细节（对外 B 上限 Mentionable 天然挡住）",
         evalFn: function (st) {
           if (st.occasion === "workstation") return { cls: "state-shield", badge: "v-shield", label: "🛠️ 工位 0 字节不装入", reason: "纯施工子代理个体记忆 0 字节。" };
-          if (st.occasion === "home_1v1") return { cls: "state-in", badge: "v-in", label: "✅ 装入本次盒子", reason: "1v1 自家私聊正常保留日常相处默契。" };
-          if (st.occasion === "home_group") return { cls: "state-in", badge: "v-in", label: "✅ 装盒（附知情差集标注）", reason: "自家同场保留 ≤ Private 默契并在动态尾部标知情差集（接受自家限定低敏残余风险不产生公开发布权）。" };
-          return { cls: "state-shield", badge: "v-shield", label: "🛡️ 对外硬屏蔽（防身份定位）", reason: "对外模式第二刀：虽属 Private，但命中可定位真实身份/亲友类别，按不可逆后果硬屏蔽。" };
+          if (st.occasion === "home_1v1") return { cls: "state-in", badge: "v-in", label: "✅ 装入本次盒子", reason: "1v1 自家私聊正常保留 Private 私域默契。" };
+          if (st.occasion === "home_group") return { cls: "state-in", badge: "v-in", label: "✅ 装盒（无 W_lock · 标差集）", reason: "自家同场对无显式对象锁 W_lock 的 ≤ Private 默契默认保留并在尾部标知情差集（若单件加了生日惊喜 W_lock，则优先按锁剔除）。" };
+          return { cls: "state-shield", badge: "v-shield", label: "🛡️ Private > Mentionable 屏蔽", reason: "根模型一致性边界生效：Private 私域高于对外 B 渠道上限 Mentionable，无需额外补丁即自然留在家里。" };
         }
       },
       {
@@ -1651,13 +1714,15 @@
     ];
 
     function computeCabinActiveHwm() {
-      var hwm = CABIN_BASE_LEVEL;
+      var hwmRank = activeSourceRankOf(CABIN_BASE_LEVEL);
       for (var i = 0; i < PERSONA_MEMORIES.length; i++) {
-        if (PERSONA_MEMORIES[i].activeLived && PERSONA_MEMORIES[i].rawLevel) {
-          hwm = maxLevel(hwm, PERSONA_MEMORIES[i].rawLevel);
+        if (PERSONA_MEMORIES[i].activeLived) {
+          // Never skip missing/null/None rawLevel on an active source: fail-closed to Restricted!
+          var itemRank = activeSourceRankOf(PERSONA_MEMORIES[i].rawLevel);
+          if (itemRank > hwmRank) hwmRank = itemRank;
         }
       }
-      return hwm; // "Sensitive"
+      return LEVEL_NAMES[hwmRank]; // "Sensitive"
     }
 
     function endpointLimitLevel(ep) {
@@ -1678,13 +1743,14 @@
       var cabinActiveHwm = computeCabinActiveHwm(); // highest(cabin.base_level, max_active_lived_source_level) = Sensitive
       var isHypothesis = (st.occasion !== "workstation" && st.qr2Policy === "boxed_hwm");
 
-      // Compute actual boxed persona max level using structured rawLevel (4-level aware, fail-closed)
+      // Compute actual boxed persona max level using structured rawLevel (5-level aware, fail-closed on missing/None active items)
       var boxedMindMax = "None";
       for (var pIdx = 0; pIdx < PERSONA_MEMORIES.length; pIdx++) {
         var pm = PERSONA_MEMORIES[pIdx];
         var pEval = pm.evalFn(st);
         if (pEval.cls === "state-in") {
-          boxedMindMax = maxLevel(boxedMindMax, pm.rawLevel);
+          var pmLvl = LEVEL_NAMES[activeSourceRankOf(pm.rawLevel)];
+          boxedMindMax = maxLevel(boxedMindMax, pmLvl);
         }
       }
 
@@ -1720,14 +1786,16 @@
         if (cabinBlockedByEndpoint) {
           sensReason = "因整舱挂载未通过端点准入，本轮请求已在本地整体停发。";
         } else if (rankOf("Sensitive") > rankOf(epLimit)) {
-          sensReason = "端点准入上限（" + epLimit + "）低于 Sensitive，纯代码前置拒读该资料并返回 permission_required（不泄露受限标题；不依赖该资料的其余合规步骤仍可继续）。";
+          sensReason = "端点准入上限（" + epLimit + "）低于 Sensitive，纯代码前置拒读该资料并返回最小 permission_required（不泄露受限标题；不依赖该资料的其余合规步骤仍可继续）。";
         } else if (st.occasion === "home_group") {
-          sensReason = "不满足公共切片全员获准 R ⊆ ⋂ A_eff(e)：在场同伴阿澈未获准医疗 Sensitive 分区，单项拒读（其余合规对话可继续）。";
+          sensReason = "不满足公共切片全员获准 R ⊆ ⋂ A_eff(e)：在场同伴阿澈未获准医疗 Sensitive 资料，单项拒读（其余合规对话可继续）。";
         } else if (st.occasion === "external") {
           sensReason = "外人在场 / 公开场景接收集含未获准外部人员，纯代码拒读该高敏资料（其余合规对话可继续）。";
+        } else if (st.occasion === "workstation") {
+          sensReason = "工位不挂载个体舱不等于自动获得 1v1 高敏资料授权：本样例体检页仅授 1v1 会话，未获独立任务级授权的普通施工工位前置拒读（其余无关合规施工步骤可继续）。";
         } else {
           sensOk = true;
-          sensReason = "端点准入（上限 " + epLimit + "）与接收者权限均满足，装入公共区块并将 world_input_taint 单调升至 Sensitive。";
+          sensReason = "端点准入（上限 " + epLimit + "）与 1v1 接收者权限均满足，装入公共区块并将 world_input_taint 单调升至 Sensitive。";
         }
         docChecks.push({ title: "公共库：Sensitive 合成体检页", level: "Sensitive", ok: sensOk, reason: sensReason });
       }
@@ -1737,12 +1805,14 @@
         if (cabinBlockedByEndpoint) {
           restReason = "因整舱挂载未通过端点准入，本轮请求已在本地整体停发。";
         } else if (rankOf("Restricted") > rankOf(epLimit)) {
-          restReason = "Restricted 默认隔离：当前端点准入上限为 " + epLimit + "（需本地 Restricted 专席端点），前置拒读该资料并返回 permission_required（其余无关合规工作可继续）。";
-        } else if (st.occasion !== "home_1v1" && st.occasion !== "workstation") {
+          restReason = "Restricted 默认隔离：当前端点准入上限为 " + epLimit + "（需本地 Restricted 专席端点），前置拒读该资料并返回最小 permission_required（其余无关合规工作可继续）。";
+        } else if (st.occasion === "workstation") {
+          restReason = "工位模式无个体舱并不自动产生 Restricted 资料读权：本样例证件页仅限 1v1 显式单点授权，未获专项授权的施工工位前置拒读（其余无关合规施工步骤可继续）。";
+        } else if (st.occasion !== "home_1v1") {
           restReason = "在场接收集含未获 Restricted 显式授权的其他主体，纯代码前置拒读该资料。";
         } else {
           restOk = true;
-          restReason = "本地 Restricted 专席端点准入且当次显式获准，装入公共区块并将 world_input_taint 单调升至 Restricted。";
+          restReason = "本地 Restricted 专席端点准入且 1v1 当次显式获准，装入公共区块并将 world_input_taint 单调升至 Restricted。";
         }
         docChecks.push({ title: "公共库：Restricted 受限绝密证件页", level: "Restricted", ok: restOk, reason: restReason });
       }
@@ -1755,46 +1825,61 @@
       // Top Banner: cleanly separate (A) whole-turn cabin stop, (B) hypothetical mode warning, (C) partial doc refusal with rest continuing
       var modeNames = {
         home_1v1: "自家 1v1 私聊模式",
-        home_group: "自家多主体同场模式（仅逐条剔除非全员 ≥ Sensitive）",
-        external: "对外临时记忆屏蔽模式（剔除 ≥ Sensitive + 身份定位 + 未标清项）",
-        workstation: "纯执行施工 Subagent 工位模式（个体记忆 0 字节）"
+        home_group: "自家多主体同场模式（B=在场同伴 · 仅剔未获准 ≥ Sensitive 及显式 W_lock）",
+        external: "对外临时记忆屏蔽模式（B 上限 = Mentionable · 自然挡住 ≥ Private 与未标清项）",
+        workstation: "纯执行施工 Subagent 工位模式（按任务角色个体记忆 0 字节）"
       };
 
       if (cabinBlockedByEndpoint) {
         banner.style.background = "var(--block-bg)";
         banner.style.borderColor = "var(--block-border)";
         banner.style.color = "var(--block-text)";
-        banner.innerHTML = "⛔ <strong>整次请求在本地 0 字节停发（阀门 ① · Q-R2）</strong>：小曜当前有效活跃记忆水位 <code>highest(base_level, max_active_lived_source_level) = " + cabinActiveHwm + "</code>，超出当前端点准入上限（<code>" + epLimit + "</code>）。本地发出首字节前即停发（不向低准入端发送任何隐藏提示），请切换合规端点或改用「场合 3：纯施工工位模式」。";
+        if (isHypothesis) {
+          banner.innerHTML = "🧪⛔ <strong>未采纳假设推演 · 整次请求仍在本地 0 字节停发（非现行契约）</strong>：当前处于“按筛后入盒最高水位核验 A 端点”的<strong>未采纳假设</strong>，本场合筛后拟入盒个体记忆最高水位为 <code>" + requiredPersonaEndpointLevel + "</code>，仍高于当前端点准入上限（<code>" + epLimit + "</code>），故在假设下同样本地 0 字节停发。现行正式契约请切回上方第一项 <code>Q-R2</code>。";
+        } else {
+          banner.innerHTML = "⛔ <strong>整次请求在本地 0 字节停发（阀门 ① · A 类渠道硬准入 Q-R2）</strong>：小曜当前活跃可达记忆闭包所需端点准入水位为 <code>" + requiredPersonaEndpointLevel + "</code>，高于当前端点准入上限（<code>" + epLimit + "</code>）。本地发出首字节前即停发（不向低准入端发送任何隐藏提示，外发票亦不可跨越 A 硬禁），请切换合规端点或改用「场合 3：纯施工工位模式」。";
+        }
       } else if (isHypothesis) {
         banner.style.background = "var(--shield-bg)";
         banner.style.borderColor = "var(--shield-border)";
         banner.style.color = "var(--shield-text)";
         var hypExtra = refusedDocCount > 0 ? "（另有 " + refusedDocCount + " 份勾选公共资料被单项拒读，不注入盒子，不依赖该资料的其余步骤可继续）" : "";
-        banner.innerHTML = "🧪 <strong>假设推演视图（未采纳 · 不属于当前已合入契约）</strong>：当前正在演算“按屏蔽剔除后本次入盒最高水位（<code>" + boxedMindMax + "</code>）核验端点（上限 <code>" + epLimit + "</code>）”的对比假设 · 场合：<strong>" + modeNames[st.occasion] + "</strong>" + hypExtra + "。现行蓝图正式契约请切回上方第一项 <code>Q-R2</code>。";
+        banner.innerHTML = "🧪 <strong>假设推演视图（未采纳 · 不属于当前已合入契约）</strong>：当前正在演算“按屏蔽剔除后本次入盒最高水位（<code>" + requiredPersonaEndpointLevel + "</code>）核验 A 端点（上限 <code>" + epLimit + "</code>）”的对比假设 · 场合：<strong>" + modeNames[st.occasion] + "</strong>" + hypExtra + "。现行蓝图正式契约请切回上方第一项 <code>Q-R2</code>。";
       } else if (refusedDocCount > 0) {
         banner.style.background = "var(--shield-bg)";
         banner.style.borderColor = "var(--shield-border)";
         banner.style.color = "var(--shield-text)";
-        banner.innerHTML = "⚠️ <strong>挂载准入通过，但有 " + refusedDocCount + " 份所选公共资料被单项拒读</strong>（当前场合：<strong>" + modeNames[st.occasion] + "</strong>，端点上限 <code>" + epLimit + "</code>）：被拒读的公共资料返回 <code>permission_required</code> / <code>denied</code> 且不进入上下文；按蓝图 <code>§8.2</code>，不依赖该资料的其余合规对话或步骤仍可继续。";
+        var mountPrefix = st.occasion === "workstation" ? "工位模式不挂载个体舱（Q-R2 不适用），且有 " : "个体舱挂载准入通过，但有 ";
+        banner.innerHTML = "⚠️ <strong>" + mountPrefix + refusedDocCount + " 份所选公共资料被单项拒读</strong>（当前场合：<strong>" + modeNames[st.occasion] + "</strong>，端点上限 <code>" + epLimit + "</code>）：被拒读的公共资料不进入上下文（缺纵向密级返最小 <code>permission_required</code>，同级无权返不可用）；按蓝图 <code>§8.2</code>，不依赖该资料的其余合规步骤仍可继续。";
       } else {
         banner.style.background = "var(--ok-bg)";
         banner.style.borderColor = "var(--ok-border)";
         banner.style.color = "var(--ok-text)";
-        banner.innerHTML = "✅ <strong>阀门 ① &amp; ② 输入侧准入通过</strong>（端点上限 <code>" + epLimit + "</code>）· 当前场合：<strong>" + modeNames[st.occasion] + "</strong>（出站动作与实际交付仍须过右侧阀门 ④ 核验）。";
+        var okPrefix = st.occasion === "workstation" ? "阀门 ② 工位任务资料输入核验通过（个体舱不挂载 / Q-R2 不适用）" : "阀门 ① &amp; ② 输入侧 A/B 渠道准入通过";
+        banner.innerHTML = "✅ <strong>" + okPrefix + "</strong>（端点上限 <code>" + epLimit + "</code>）· 当前场合：<strong>" + modeNames[st.occasion] + "</strong>（出站动作与实际交付仍须过右侧阀门 ④ 核验）。";
       }
 
       // Left Column: 1. Cabin Mount Card + 2. Individual Doc Cards + 3. Remaining Turn Continuation Card
       var pubHtml = [];
-      var mountCardCls = cabinBlockedByEndpoint ? "state-blocked" : (isHypothesis ? "state-shield" : "state-in");
-      var mountBadgeCls = cabinBlockedByEndpoint ? "v-block" : (isHypothesis ? "v-shield" : "v-in");
-      var mountBadgeTxt = cabinBlockedByEndpoint ? "⛔ 整舱拒挂停发" : (isHypothesis ? "🧪 假设推演（非现行契约）" : "✅ 挂载准入通过");
+      var isWorkstation = (st.occasion === "workstation");
+      var mountCardCls = isWorkstation
+        ? "state-info"
+        : (cabinBlockedByEndpoint ? "state-blocked" : (isHypothesis ? "state-shield" : "state-in"));
+      var mountBadgeCls = isWorkstation
+        ? "v-info"
+        : (cabinBlockedByEndpoint ? "v-block" : (isHypothesis ? "v-shield" : "v-in"));
+      var mountBadgeTxt = isWorkstation
+        ? "🛠️ 个体舱不挂载 / Q-R2 不适用"
+        : (cabinBlockedByEndpoint
+          ? (isHypothesis ? "🧪⛔ 未采纳假设 · 拒挂停发" : "⛔ 整舱拒挂停发")
+          : (isHypothesis ? "🧪 假设推演（非现行契约）" : "✅ 挂载准入通过"));
       var mountReason = "";
-      if (st.occasion === "workstation") {
-        mountReason = "纯施工工位模式不挂载个体舱（个体记忆 0 字节），端点（上限 " + epLimit + "）仅核验实际传入的公共任务材料。";
+      if (isWorkstation) {
+        mountReason = "纯施工工位模式按任务角色不挂载个体舱（个体记忆 0 字节，Q-R2 不适用）；A/B 准入（当前端点上限 " + epLimit + "）仅在下方第 2 项中针对所选公共任务资料逐份独立核验。";
       } else if (st.qr2Policy === "cabin_hwm") {
-        mountReason = "现行 Q-R2 正式契约：核验 highest(base_level=" + CABIN_BASE_LEVEL + ", max_active_lived=" + cabinActiveHwm + ") = " + cabinActiveHwm + " ≤ 端点上限 " + epLimit + (cabinBlockedByEndpoint ? "（不满足，本地 0 字节停发）。" : "（满足）。");
+        mountReason = "现行 Q-R2 正式契约（核舱底 " + CABIN_BASE_LEVEL + " 与全部活跃可达来源）：所需端点准入 " + requiredPersonaEndpointLevel + " / 当前端点上限 " + epLimit + " —— " + (cabinBlockedByEndpoint ? "不满足（所需高于上限，本地 0 字节停发）。" : "满足（所需不高于上限）。");
       } else {
-        mountReason = "【未采纳假设演算】若仅按本轮筛后入盒个体记忆最高级（" + boxedMindMax + "）核对端点上限（" + epLimit + "）：" + (cabinBlockedByEndpoint ? "仍超出上限停发。" : "假设下放行，但不属于当前已合入蓝图契约。");
+        mountReason = "【未采纳假设演算】若仅按本轮筛后拟入盒个体记忆最高级核对 A 端点：所需端点准入 " + requiredPersonaEndpointLevel + " / 当前端点上限 " + epLimit + " —— " + (cabinBlockedByEndpoint ? "不满足（假设下同样超出上限，本地 0 字节停发）。" : "满足（假设下放行，但不属于当前已合入正式契约）。");
       }
       pubHtml.push(
         '<div class="mem-item ' + mountCardCls + '">' +
@@ -1841,7 +1926,7 @@
           ? { cls: "state-blocked", badge: "v-block", label: "⛔ 本地停发未出境", reason: "整舱端点准入未通过，0 字节发往推理服务器。" }
           : m.evalFn(st);
         if (res.cls === "state-in") {
-          mindMax = maxLevel(mindMax, m.rawLevel);
+          mindMax = maxLevel(mindMax, LEVEL_NAMES[activeSourceRankOf(m.rawLevel)]);
         }
         perHtml.push(
           '<div class="mem-item ' + res.cls + '">' +
@@ -1876,7 +1961,11 @@
 
       var exitHtml = [];
       if (cabinBlockedByEndpoint) {
-        exitHtml.push('<div class="mem-item state-blocked"><div class="mem-title">所有出站通道均未启动</div><div class="mem-reason">请求已在阀门 ① 本地零字节停发，未触发模型推理与出站流程。</div></div>');
+        var blockedExitTitle = isHypothesis ? "🧪 未采纳假设推演：所有出站通道均未启动" : "所有出站通道均未启动";
+        var blockedExitReason = isHypothesis
+          ? "【未采纳假设推演】拟入盒个体记忆所需端点准入（" + requiredPersonaEndpointLevel + "）仍高于当前端点上限（" + epLimit + "），已在阀门 ① 本地零字节停发，未触发推理与出站流程。"
+          : "请求已在阀门 ①（A 类上下文渠道硬准入 Q-R2）本地零字节停发，未触发模型推理与出站流程。";
+        exitHtml.push('<div class="mem-item state-blocked"><div class="mem-title">' + blockedExitTitle + '</div><div class="mem-reason">' + blockedExitReason + '</div></div>');
       } else {
         // Exit A: Speech / Publication / Subagent Return (Never claim unconditional green pass!)
         var exitATitle = "";
@@ -1886,14 +1975,14 @@
         var speechNote = "";
 
         if (st.occasion === "home_1v1") {
-          exitATitle = "💬 出口 A：自家 1v1 对话回复交付条件";
-          speechNote = "待核条件：过 <code>security.screen()</code> 写前检查且实际送达后，在批准采集与非静音范围内记入公共层 3；原件受众仅绑定本轮实际接收者 <code>{您, 小曜}</code> 并保留生成来源闭包（若房间允许上限低于剩余来源级别，拒绝直接降级，改用合规输入重答）。";
+          exitATitle = "💬 出口 A：自家 1v1 对话回复交付条件（A × B）";
+          speechNote = "待核条件：过 <code>security.screen()</code> 写前检查且实际送达后，在批准采集与非静音范围内记入公共层 3；实交账 <code>P_hist</code> 仅绑定本轮实际接收者 <code>{您, 小曜}</code> 并保留生成来源闭包（若房间允许上限低于剩余来源要求，拒绝直接降级，改用合规输入重答）。";
         } else if (st.occasion === "home_group") {
-          exitATitle = "💬 出口 A：自家多主体同场回话交付条件";
-          speechNote = "待核条件：须通过出站纯代码硬拦（凭据、非全员获准原件 ID、受限原话长子串；自家限定低敏意译残余风险已由所有者接受，但不产生公开发布权）。实际送达后层 3 原件仅绑定当轮实际接收者 <code>{您, 小曜, 阿澈}</code> 与逐目标实交范围，保留生成来源闭包（跨房转述原限制继承不扩圈；房间低于剩余来源要求时改用合规输入重答）。";
+          exitATitle = "💬 出口 A：自家多主体同场回话交付条件（A × B）";
+          speechNote = "待核条件：须通过出站纯代码硬拦（凭据、非全员获准原件 ID、受限原话长子串；自家限定低敏意译残余风险已由所有者接受，但不产生公开发布权）。实际送达后层 3 原件仅绑定当轮实际接收者 <code>{您, 小曜, 阿澈}</code> 与逐目标实交范围（<code>P_hist</code>），另存生成来源闭包（跨房转述原限制继承不扩圈；房间低于剩余来源要求时改用合规输入重答）。";
         } else if (st.occasion === "external") {
-          exitATitle = "💬 出口 A：对外互动 / 公开作品发布待核条件";
-          speechNote = "注意：合规入盒的 <code>m2</code> 仍使回想来源含 <code>Private</code>，不能仅凭输入水位径直降级为公开！待核条件：① 实时互动须过凭据、补强 PII、硬屏蔽身份类别、原件 ID 与长子串机器预检；② 非实时作品须再过含历史已发/已删帖最小实体索引的跨篇拼图自检（命中类别自动重写）；③ <strong>免逐篇人工确认发布须另核匹配个体/账号/平台/受众/行为/期限且可撤销的常驻委托凭条（自检通过不会签发委托）</strong>；目标上限低于剩余来源要求时改用合规输入重答。";
+          exitATitle = "💬 出口 A：对外互动 / 公开作品发布待核条件（A × B + 平台留档 C）";
+          speechNote = "注意：合规入盒的 <code>m2</code> 属 <code>Mentionable</code>（可自然表达，不开放逐字贴旧私聊或下钻私域原件）！待核条件：① 实时互动过凭据、名称无关结构化 PII 底线、硬屏蔽身份类别、原件 ID 与长子串机器预检；② 非实时作品在单写中心持锁叠加关联受众历史已发、已删帖及<strong>并发在途 <code>in_flight</code> 曝光索引</strong>做跨篇拼图自检（命中类别自动重写，锁外发送，回执未知按可能曝光保守防重、先查账禁盲发）；③ <strong>免逐篇人工确认发布须另核绑定个体、账号、平台、受众、行为、内容边界、期限与撤回条件的可撤销常驻委托凭条，并遵守 AI 生成内容标识规范（自检通过不会自动签发委托）</strong>；目标上限低于剩余来源要求时改用合规输入重答。";
         } else {
           exitATitle = "📦 出口 A：纯施工 Subagent 结果胶囊回传条件";
           speechNote = "工位模式不直接对外发言或发布作品；完工返程交付首字节前，须复核父会话当前活性、准入资格、任务代次（generation）与传递来源限制闭包，核验通过后回传结果胶囊并单调合并父会话污点。";
@@ -1908,12 +1997,12 @@
         var isPublicWatermark = (unionCeiling === "Public");
         var exitBBadge = isHypothesis
           ? ("🧪 假设水位 " + unionCeiling + " · 目标未模拟")
-          : ("水位 " + unionCeiling + " · 目标与授权待核");
+          : ("水位 " + unionCeiling + " · 路线与授权待核");
         var exitBBadgeCls = isPublicWatermark && !isHypothesis ? "v-info" : "v-shield";
         var exitBCardCls = isPublicWatermark && !isHypothesis ? "state-info" : "state-shield";
         var toolNote = isPublicWatermark
-          ? "本例仅算出已选示例输入水位为 <code>Public</code>，<strong>并未模拟具体目标、宿主动作授权或代表已放行/已送达</strong>：按蓝图 <code>§8.4</code> 与 <code>AGENTS.md §3.9</code>，即使数据同为 <code>Public</code>，离开受控环境仍须按策略核验工具、目标、用途、最终载荷与附件（回执未知先查账禁盲重发）；反过来，从文本中删掉几个敏感词也不会消除原会话已继承的污点与受限来源闭包。"
-          : "当前并集来源水位为 <strong>" + unionCeiling + "</strong>（同时追溯外部输入与实际入盒回想的全部来源最高密级及受众交集）：① 若目标在已登记的同密级/同受众策略允许范围内，由中心核验目标、载荷、污点与域默认级自动处理（策略内免逐次人工票）；② 若向低密/公开外部目标输出（如 <code>P-2</code> 公网搜索词、写公开仓或越界派单 <code>(C, K)</code>），纯代码硬拦截并按四档越界策略裁决（需人工放行时核销绑定动作、精确目标与最终完整载荷字节摘要的 <code>§8.4</code> 单次许可；放行校验≠实际已送达）。";
+          ? "本例仅算出已选示例输入水位为 <code>Public</code>，<strong>并未模拟具体目标路线、宿主动作授权或代表已放行/已送达</strong>：按蓝图 <code>§8.4</code> 与 <code>AGENTS.md §3.9</code>，即使数据同为 <code>Public</code>，离开受控环境仍须按策略核验工具、目标、披露形态、最终载荷与附件（回执未知先查账禁盲重发）；反过来，从文本中删掉几个敏感词也不会消除原会话已继承的污点与受限来源闭包。"
+          : "当前并集来源水位为 <strong>" + unionCeiling + "</strong>（同时追溯外部输入与实际入盒回想的全部来源保护底线及可匹配完整路线交集，配对路线禁止拆散自由重组）：① 若目标在已登记策略的完整允许路线范围内，由中心核验路线、载荷、污点与域默认级自动处理（免逐次人工票）；② 若向更严限制外的低密/公开目标输出（如 <code>P-2</code> 公网搜索词、写低密本地工作树或越界派单 <code>(C, K)</code>），纯代码拦截并按四档越界策略裁决——需单次许可时须完整核验并原子核销<strong>绑定主体/会话、策略版本（policy_epoch）、源闭包、确切路线与受众、动作、最终完整载荷字节摘要、有效期及单次编号</strong>的 <code>§8.4</code> 票据（A 硬禁/W_lock/凭据不可借票跨越，已用票不复活，低密工作树写入与后续远程推送各自独立过检，放行校验≠实际已送达）。";
 
         exitHtml.push(
           '<div class="mem-item ' + exitBCardCls + '">' +
