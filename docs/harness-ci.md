@@ -2,8 +2,8 @@
 
 | 检查 | 能证明 | 不能证明 |
 | --- | --- | --- |
-| [多宿主配置与 stdio MCP 交接契约](../.github/workflows/multi-harness-contract.yml) | 在 Linux、macOS 15、Windows 上，各自从当前检出构建一次标准 `memorystrata.pyz`。用 Claude Code、Antigravity 两种生成配置分别启动独立 MCP 服务进程，在一份临时合成账本上实际读写、交接与重验。 | 没有启动 Claude Code、Antigravity 或 Codex 产品，也不调用模型。通过不代表任一 GUI 已信任/加载配置、真实用户项目已接入，或宿主压缩后一定会主动重验。 |
-| [原有 Real Codex host trial](../.github/workflows/codex-host.yml) | 保留独立 Codex 宿主程序的原有试验、触发条件与证据。 | Codex 的结果不能替代另两个产品的真机验收；两个协议进程也不替代 Codex 的检查。 |
+| [多宿主配置与 stdio MCP 交接契约](../.github/workflows/multi-harness-contract.yml) | 在 Linux、Windows 上由本工作流独立构建并运行；macOS 15 同款构建与 `accept_cross_harness.py` 交接检查并入 [Local ledger CI](../.github/workflows/ci.yml) 的单一 `macos-15-intel` 作业复用同一标准 `memorystrata.pyz` 执行（保持非纯文档变更三平台完整实跑，并将单 PR macOS 并发占用从 3 压至 1）。用 Claude Code、Antigravity 两种生成配置分别启动独立 MCP 服务进程，在一份临时合成账本上实际读写、交接与重验。 | 没有启动 Claude Code、Antigravity 或 Codex 产品，也不调用模型。通过不代表任一 GUI 已信任/加载配置、真实用户项目已接入，或宿主压缩后一定会主动重验。 |
+| [原有 Real Codex host trial](../.github/workflows/codex-host.yml) | 在 Linux、Windows 上保留独立 Codex 宿主程序的原有试验、触发条件与证据；macOS 15 同款 `npm ci` + `accept_codex_host.py` 试验同样并入 `Local ledger CI` 的单一 `macos-15-intel` 作业串行执行。 | Codex 的结果不能替代另两个产品的真机验收；两个协议进程也不替代 Codex 的检查。 |
 
 **如何读回执**：合成报告应为 `result: passed`、`synthetic: true`、`real_harnesses: []`、`model_calls: 0`。先读 A、B 两个进程能否独立核验，再看五字段工作记忆交接、旧版本不可覆盖、变更未核时旧值不可用、撤销后旧会话不可复活，以及任务结束后保留持久历史。报告中的人工决策是测试夹具操作，不是用户对业务事实的确认。某一平台取消或未运行不能记作该平台通过。
 
@@ -21,4 +21,4 @@ python3 -I tools/build_zipapp.py dist/memorystrata.pyz
 python3 -I tools/accept_cross_harness.py --program dist/memorystrata.pyz
 ```
 
-矩阵使用 GitHub 提供的 `ubuntu-latest`、`macos-15-intel` 和 `windows-latest`，各作业独立运行，设有超时。之所以统一固定为 `macos-15-intel`（独立 `x86_64` 托管池）而非 `macos-15` / `macos-26`（Apple Silicon ARM64 默认共享池），是基于本仓实测的托管池排队领取率而非架构依赖（`tools/host-ci` 锁定的 `@openai/codex` 同时包含 `darwin-x64` 与 `darwin-arm64`）：在 GitHub 标准共享托管池中，`macos-15` / `macos-26` 因承接全网 `macos-latest` 默认流量频繁触发 15 分钟 `runner_id=0` 未领取超时取消，而 `macos-15-intel` 领取率显著更稳（官方生命周期至 2027-08-02 弃用 / 2027-11-29 退役，详见 [协作与巡检协议](collaboration.md) 第 4 步 (b)）。PR 与推送到 main 使用相同的路径过滤，亦可单独手动触发；普通 CI 与已有宿主检查不受影响。新增工作流采用 YAML 的 JSON 子集，让标准库单测能直接校验触发器、文件集、平台、运行命令、只读权限和 Actions 固定提交，无需为了读取工作流安装新依赖。配置生成与各宿主使用说明见[多外壳接入](harness-adapters.md)。
+两套宿主工作流矩阵使用 `ubuntu-latest` 和 `windows-latest` 独立运行并保留固定 `required / ...` 门禁，macOS 侧的两项宿主验收统一收敛在 `Local ledger CI` 的唯一 `macos-15-intel` 作业中同机串行执行（仅单改 `docs/harness-ci.md` / `docs/harness-adapters.md` 纯 Markdown 文档时跑 Linux/Windows `handoff`，不额外启动 macOS `smoke`）。之所以统一固定为 `macos-15-intel` 而非 `macos-15` / `macos-26`，是基于本仓历史运行中 `macos-15-intel` 显著更少的未分配排队取消经验（`tools/host-ci` 锁定的 `@openai/codex` 虽同时包含 `darwin-x64` 与 `darwin-arm64` 发行包，但包锁存在不替代 `macos-arm64` 实跑覆盖；按 GitHub 官方公告 `actions/runner-images#15456`，macOS 15 的 Intel 与 ARM64 镜像均定于 2027-08-02 弃用 / 2027-11-29 退役，官方亦提供 `macos-26-intel` 等后续待实测迁移候选，详见 [协作与巡检协议](collaboration.md) 第 4 步 (b)）。PR 与推送到 main 使用相同的路径过滤，亦可单独手动触发。新增工作流采用 YAML 的 JSON 子集，让标准库单测能直接校验触发器、文件集、平台、运行命令、只读权限和 Actions 固定提交，无需为了读取工作流安装新依赖。配置生成与各宿主使用说明见[多外壳接入](harness-adapters.md)。

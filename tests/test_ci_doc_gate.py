@@ -114,9 +114,19 @@ class DocGate(TestCase):
         self.assertTrue(self.classify(change("D", "README.md"), old("README.md"), b""))
 
     def test_html_docs_under_docs_exempt_matrix_without_widening_other_paths(self):
+        from tools.build_zipapp import APP_FILES, SUPPORT
+        self.assertFalse(any(p.endswith(".html") for p in (*APP_FILES, *SUPPORT)))
         html_main = "docs/confidentiality-and-permissions-visual-guide.html"
         html_sub = "docs/sub/图解 离线.html"
         for event in ("pull_request", "push"):
+            self.assertEqual(
+                self._run_preflight(change("A", html_sub), b"", tree(html_sub), event=event)[0],
+                "run_matrix=false\n",
+            )
+            self.assertEqual(
+                self._run_preflight(change("M", html_main), old(html_main), tree(html_main), event=event)[0],
+                "run_matrix=false\n",
+            )
             result, calls = self._run_preflight(
                 change("M", html_main) + change("A", html_sub) + change("M", "docs/architecture.md"),
                 old(html_main, "docs/architecture.md"),
@@ -392,6 +402,17 @@ class RequiredGate(TestCase):
             ("ubuntu-latest", "3.11"), ("ubuntu-latest", "3.14"),
             ("macos-15-intel", "3.11"), ("windows-latest", "3.11"), ("windows-latest", "3.14"),
         ])
+        for macos_step in (
+            "        if: matrix.os == 'macos-15-intel'",
+            "        run: python -I tools/accept_cross_harness.py --program dist/memorystrata.pyz",
+            "        run: npm ci --prefix tools/host-ci --ignore-scripts --no-audit --no-fund",
+            "          python -I tools/build_zipapp.py --bundle dist/trial.zip",
+            "        run: python -I dist/installed/MemoryStrata/tools/accept_codex_host.py --program dist/installed/MemoryStrata/memorystrata.pyz --node-entry tools/host-ci/node_modules/@openai/codex/bin/codex.js",
+        ):
+            self.assertIn(macos_step, smoke.splitlines())
+        self.assertEqual(smoke.splitlines().count("        if: matrix.os == 'macos-15-intel'"), 4)
+        for other_flow in ("multi-harness-contract.yml", "codex-host.yml", "desktop-windows.yml"):
+            self.assertNotIn("macos", (WORKFLOWS / other_flow).read_text(encoding="utf-8").lower())
 
 
     def test_other_gates_use_same_closed_contract_and_fixed_names(self):
@@ -449,7 +470,7 @@ class RequiredGate(TestCase):
             self.assertEqual(sum(a.startswith("actions/checkout@") for a in actions),
                              len(re.findall(r"(?m)^\s+persist-credentials: false$", raw)))
         host = yaml_job("codex-host.yml", "host")
-        self.assertIn("        os: [ubuntu-latest, macos-15-intel, windows-latest]", host.splitlines())
+        self.assertIn("        os: [ubuntu-latest, windows-latest]", host.splitlines())
         self.assertIn("      fail-fast: false", host.splitlines())
         self.assertIn("    timeout-minutes: 10", host.splitlines())
         self.assertIn("      - run: npm ci --prefix tools/host-ci --ignore-scripts --no-audit --no-fund",

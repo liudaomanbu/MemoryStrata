@@ -230,6 +230,20 @@ jobs:
       - run: python -m memorystrata demo --git
       - run: python tools/build_zipapp.py dist/memorystrata.pyz
       - run: python dist/memorystrata.pyz demo
+      - name: Run cross-harness stdio MCP contract on macOS
+        if: matrix.os == 'macos-15-intel'
+        run: python -I tools/accept_cross_harness.py --program dist/memorystrata.pyz
+      - name: Install pinned Codex host package on macOS
+        if: matrix.os == 'macos-15-intel'
+        run: npm ci --prefix tools/host-ci --ignore-scripts --no-audit --no-fund
+      - name: Build and extract Codex host trial bundle on macOS
+        if: matrix.os == 'macos-15-intel'
+        run: |
+          python -I tools/build_zipapp.py --bundle dist/trial.zip
+          python -I -c "from zipfile import ZipFile; ZipFile('dist/trial.zip').extractall('dist/installed')"
+      - name: Run real Codex host trial on macOS
+        if: matrix.os == 'macos-15-intel'
+        run: python -I dist/installed/MemoryStrata/tools/accept_codex_host.py --program dist/installed/MemoryStrata/memorystrata.pyz --node-entry tools/host-ci/node_modules/@openai/codex/bin/codex.js
 
   required:
     name: required / local-ledger
