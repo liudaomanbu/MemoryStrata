@@ -94,16 +94,17 @@ replication / delayed-egress worktree) channels under
 `Automatic ⊆ CurrentlyReadable ⊆ EndpointEligible` and complete paired-route
 matching (no free projection recombination), while mapping multiple logical
 `tier_id`s many-to-one onto underlying physical bare-Git partitions (serialized
-per physical partition, without cross-granting C-channel whole-bundle
-replication clearance when low-clearance clients cannot read a shared bare repo
-directly bypassing the Broker), and (3) name-independent hard security
-invariants and cross-epoch evolution rules—secrets remain outside all tiers,
-structural PII screening binds to name-independent protection capability floors
-rather than a hardcoded tier label, tier insertions/reorderings/route-pairing
-swaps preview full-route effective-set diffs before atomic publication, and
-retired/unmapped `tier_id`s fail closed without deleting originals. Do not
-treat these target contracts as active in `v1` code until the unified
-implementation lands.
+per physical partition; low-clearance clients cannot read a shared bare repo
+directly bypassing the Broker, and sharing a physical repo never cross-grants
+C-channel whole-bundle replication clearance), and (3) name-independent hard
+security invariants and cross-epoch evolution rules—secrets remain outside all
+tiers, structural PII screening binds to name-independent protection capability
+floors rather than a hardcoded tier label, tier insertions/reorderings/route-pairing
+swaps preview full-route effective-set diffs before atomic publication, retired
+tiers stop accepting new assignments while existing records and references
+continue to resolve under effective rules, and unknown, missing, or unmapped
+tier IDs fail closed without deleting originals. Do not treat these target
+contracts as active in `v1` code until the unified implementation lands.
 
 ## 复现实测：冷进程与同会话读取
 
