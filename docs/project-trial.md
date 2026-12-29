@@ -6,16 +6,24 @@
 
 ## 1. 准备并自检
 
-要求 Python 3.11 以上和 Git 2.28 以上，在可信、固定、不自动同步的位置解压。下列命令从能看到 `memorystrata.pyz` 的目录执行。完整自检还要有 Python 标准库中的 sqlite3，普通 Git 记忆库不依赖它。普通试用不需要 pip、API 密钥、付费服务或额外模型。
+要求 Python 3.11 以上和 Git 2.28 以上；完整自检还要有 Python 标准库中的 sqlite3，普通 Git 记忆库不依赖它。普通试用不需要 pip、API 密钥、付费服务或额外模型。只从可信来源取得源码或程序，在固定、不自动同步的位置使用。先分清你拿到的是哪一种形态。
 
-| | Windows PowerShell | macOS / Linux |
-|---|---|---|
-| 查看环境 | `py -3 -I memorystrata.pyz doctor` | `python3 -I memorystrata.pyz doctor` |
-| 跑独立读写验收 | `py -3 -I tools/accept_project.py --program memorystrata.pyz` | `python3 -I tools/accept_project.py --program memorystrata.pyz` |
+| 使用形态（先进入指定目录） | 操作 | Windows PowerShell | macOS / Linux |
+|---|---|---|---|
+| 可信源码仓库根目录（含 `memorystrata/`、`tools/`） | 构建程序 | `py -3 -I tools/build_zipapp.py memorystrata.pyz` | `python3 -I tools/build_zipapp.py memorystrata.pyz` |
+| 同一源码根目录 | 查看环境 | `py -3 -I memorystrata.pyz doctor` | `python3 -I memorystrata.pyz doctor` |
+| 同一源码根目录 | 跑独立读写验收 | `py -3 -I tools/accept_project.py --program memorystrata.pyz` | `python3 -I tools/accept_project.py --program memorystrata.pyz` |
+| 单独的裸 `memorystrata.pyz` 所在目录 | 查看环境 | `py -3 -I memorystrata.pyz doctor` | `python3 -I memorystrata.pyz doctor` |
+| 同一裸 pyz 所在目录 | 运行内嵌合成演示 | `py -3 -I memorystrata.pyz demo` | `python3 -I memorystrata.pyz demo` |
+| 完整便携包解压后的 `MemoryStrata/` 目录（含 `memorystrata.pyz`、`tools/`、`docs/`、`SHA256SUMS`） | 查看环境 | `py -3 -I memorystrata.pyz doctor` | `python3 -I memorystrata.pyz doctor` |
+| 同一完整便携包目录 | 跑独立读写验收 | `py -3 -I tools/accept_project.py --program memorystrata.pyz` | `python3 -I tools/accept_project.py --program memorystrata.pyz` |
 
-用 `git --version` 核实版本。Windows 没有 py 时，可用已安装的 Python 3.11+ 的 `python` 命令。自检在新的临时目录中创建并清理**合成**业务工程和账本，不向你的项目读取资料。检查 `result` 为 `passed`、`source` 为 `markdown-git`、`unsettled_receipts` 为 0。失败就停在这里，先看最后一条错误。
+- 从可信源码根目录使用时先构建；若需生成完整便携包，Windows 运行 `py -3 -I tools/build_zipapp.py --bundle dist/MemoryStrata.zip`，macOS/Linux 运行 `python3 -I tools/build_zipapp.py --bundle dist/MemoryStrata.zip`。构建目标必须不存在；已有目标时选择新目标，本页后续命令需对应实际程序路径。
+- 裸 pyz 仅含程序内嵌模块和数据等，不提供外层 `tools/accept_project.py` 等验收脚本，也不提供同目录的便携文档。上述 `doctor` 和 `demo` 可运行，但演示不等于独立读写验收。要跑该验收，请获取**同版本**的完整便携包或可信源码树，不要混用不同版本的验收工具与程序。
+- 完整便携包不需重新构建。解压后应在 `MemoryStrata/` 内执行命令，使用随包提供的 `SHA256SUMS` 核对传输完整性，但校验和不能替代对来源的确认。
+- 后续本页的内嵌 `memorystrata.pyz` 命令可在上述三种形态各自的程序所在目录执行。可选的 `tools/accept_codex_host.py`、`tools/measure_project.py` 等外层脚本则只在可信源码根目录或完整便携包目录使用。
 
-> 从源码使用：在可信仓库根目录先运行 `python3 -I tools/build_zipapp.py memorystrata.pyz`。若要生成完整试用包，运行 `python3 -I tools/build_zipapp.py --bundle dist/MemoryStrata.zip`。目标必须不存在。便携包的 SHA256SUMS 用于核对传输，不能替代对来源的确认。已拿到便携包无需重新构建。
+Windows 用 `py -3 --version`、macOS/Linux 用 `python3 --version` 核实 Python 版本；用 `git --version` 核实 Git 版本。Windows 没有 py 时，可用已安装的 Python 3.11+ 的 `python` 命令。独立读写验收在新的临时目录中创建并清理**合成**业务工程和账本，不向你的项目读取资料。检查 `result` 为 `passed`、`source` 为 `markdown-git`、`unsettled_receipts` 为 0。失败就停在这里，先看最后一条错误。
 
 ## 2. 建自己的工作区
 

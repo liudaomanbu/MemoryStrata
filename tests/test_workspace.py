@@ -2,8 +2,11 @@
 from copy import deepcopy
 from pathlib import Path
 from shutil import which
+from stat import S_IFDIR, S_IFLNK
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from memorystrata.tasks import status
 from memorystrata.workspace import Workspace, default_config
@@ -28,6 +31,74 @@ class WorkspaceTests(unittest.TestCase):
         tmp = self.enterContext(TemporaryDirectory())
         self.w = Workspace.create(Path(tmp)/"project", default_config("unit"))
         self.client = self.w.issue()
+
+    def test_stable_lock_allows_reopened_workspace_writes(self):
+        w = self.w
+        lock = w.lockfile
+        initial = lock.lstat()
+        w.owner("private", [task("start", "active")], expected=0)
+        reopened = Workspace(w.root)
+        reopened.owner("private", [task("pause", "paused", "start")], expected=1)
+        self.assertEqual(w.broker.stores["private"].read().version, 2)
+        self.assertEqual(status(reopened.broker.stores["private"].read(), "unit", "task", DAY)["phase"],
+                         "paused")
+        actual = lock.lstat()
+        self.assertEqual((actual.st_dev, actual.st_ino), (initial.st_dev, initial.st_ino))
+        self.assertEqual(lock.read_bytes(), b"1")
+
+    def _assert_lock_refusal(self, observations, reason):
+        # Model ordinary erroneous metadata without changing the actual
+        # file, creating linked paths, or performing real races.
+        w = self.w
+        lock = w.lockfile
+        current = (w.root / "current.json").read_bytes()
+        store = w.broker.stores["private"]
+        original = store.inputs()
+        original_lstat = type(lock).lstat
+        metadata = iter(observations)
+
+        def observe(path):
+            if path == lock:
+                info = next(metadata)
+                if isinstance(info, OSError):
+                    raise info
+                return info
+            return original_lstat(path)
+
+        with patch.object(type(lock), "lstat", observe):
+            with self.assertRaisesRegex(Invalid, reason):
+                w.owner("private", [task("start", "active")], expected=0)
+        self.assertEqual(store.inputs(), original)
+        self.assertEqual((w.root / "current.json").read_bytes(), current)
+        self.assertEqual(lock.read_bytes(), b"1")
+
+    def test_invalid_lock_metadata_refuses_before_owner_write(self):
+        initial = self.w.lockfile.lstat()
+        valid = {key: getattr(initial, key) for key in ("st_mode", "st_size", "st_dev", "st_ino")}
+        for info, reason in (
+            (FileNotFoundError(), "workspace lock unavailable"),
+            (SimpleNamespace(**{**valid, "st_size": 0}), "invalid workspace lock file"),
+            (SimpleNamespace(**{**valid, "st_mode": S_IFDIR}), "invalid workspace lock file"),
+            (SimpleNamespace(**{**valid, "st_mode": S_IFLNK}), "invalid workspace lock file"),
+            (SimpleNamespace(**{**valid, "st_ino": 0}), "workspace lock identity unavailable"),
+        ):
+            with self.subTest(reason=reason):
+                self._assert_lock_refusal([info], reason)
+
+    def test_lock_identity_mismatch_refuses_before_owner_write(self):
+        initial = self.w.lockfile.lstat()
+        valid = {key: getattr(initial, key) for key in ("st_mode", "st_size", "st_dev", "st_ino")}
+        for key in ("st_dev", "st_ino"):
+            changed = SimpleNamespace(**{**valid, key: valid[key] + 1})
+            with self.subTest(field=key, stage="open"):
+                self._assert_lock_refusal([changed], "workspace lock identity changed")
+            with self.subTest(field=key, stage="locked"):
+                self._assert_lock_refusal([initial, changed], "workspace lock identity changed")
+        with self.subTest(stage="locked-missing"):
+            self._assert_lock_refusal([initial, FileNotFoundError()], "workspace lock unavailable")
+        # Refusals leave a normal, reusable lock object and unchanged ledger.
+        self.w.owner("private", [task("start", "active")], expected=0)
+        self.assertEqual(self.w.broker.stores["private"].read().version, 1)
 
     def test_config_change_and_freeze(self):
         with self.assertRaises(FileExistsError):
