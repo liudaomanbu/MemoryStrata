@@ -21,4 +21,4 @@ python3 -I tools/build_zipapp.py dist/memorystrata.pyz
 python3 -I tools/accept_cross_harness.py --program dist/memorystrata.pyz
 ```
 
-矩阵使用 GitHub 提供的 `ubuntu-latest`、`macos-15-intel` 和 `windows-latest`，各作业独立运行，设有超时。PR 与推送到 main 使用相同的路径过滤，亦可单独手动触发；普通 CI 与已有宿主检查不受影响。新增工作流采用 YAML 的 JSON 子集，让标准库单测能直接校验触发器、文件集、平台、运行命令、只读权限和 Actions 固定提交，无需为了读取工作流安装新依赖。配置生成与各宿主使用说明见[多外壳接入](harness-adapters.md)。
+矩阵使用 GitHub 提供的 `ubuntu-latest`、`macos-15-intel` 和 `windows-latest`，各作业独立运行，设有超时。之所以统一固定为 `macos-15-intel`（独立 `x86_64` 托管池）而非 `macos-15` / `macos-26`（Apple Silicon ARM64 默认共享池），是基于本仓实测的托管池排队领取率而非架构依赖（`tools/host-ci` 锁定的 `@openai/codex` 同时包含 `darwin-x64` 与 `darwin-arm64`）：在 GitHub 标准共享托管池中，`macos-15` / `macos-26` 因承接全网 `macos-latest` 默认流量频繁触发 15 分钟 `runner_id=0` 未领取超时取消，而 `macos-15-intel` 领取率显著更稳（官方生命周期至 2027-08-02 弃用 / 2027-11-29 退役，详见 [协作与巡检协议](collaboration.md) 第 4 步 (b)）。PR 与推送到 main 使用相同的路径过滤，亦可单独手动触发；普通 CI 与已有宿主检查不受影响。新增工作流采用 YAML 的 JSON 子集，让标准库单测能直接校验触发器、文件集、平台、运行命令、只读权限和 Actions 固定提交，无需为了读取工作流安装新依赖。配置生成与各宿主使用说明见[多外壳接入](harness-adapters.md)。

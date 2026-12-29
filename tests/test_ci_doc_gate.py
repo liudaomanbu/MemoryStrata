@@ -113,6 +113,47 @@ class DocGate(TestCase):
         self.assertTrue(self.classify(change("A", "README.md"), b"", tree("README.md")))
         self.assertTrue(self.classify(change("D", "README.md"), old("README.md"), b""))
 
+    def test_html_docs_under_docs_exempt_matrix_without_widening_other_paths(self):
+        html_main = "docs/confidentiality-and-permissions-visual-guide.html"
+        html_sub = "docs/sub/图解 离线.html"
+        for event in ("pull_request", "push"):
+            result, calls = self._run_preflight(
+                change("M", html_main) + change("A", html_sub) + change("M", "docs/architecture.md"),
+                old(html_main, "docs/architecture.md"),
+                tree(html_main, html_sub, "docs/architecture.md"),
+                event=event,
+            )
+            self.assertEqual(result, "run_matrix=false\n")
+            self.assertEqual([c[1] for c in calls], ["diff", "ls-tree", "ls-tree"])
+        self.assertTrue(self.classify(change("D", html_main), old(html_main), b""))
+        for src, dst, expected in (
+            ("docs/a.html", "docs/sub/b.html", True),
+            ("docs/a.md", "docs/a.html", True),
+            ("docs/a.html", "index.html", False),
+            ("handbook/a.html", "docs/a.html", False),
+        ):
+            with self.subTest(src=src, dst=dst):
+                result, _ = self._run_preflight(change("D", src) + change("A", dst),
+                                                old(src), tree(dst))
+                self.assertEqual(result, "run_matrix=false\n" if expected else "run_matrix=true\n")
+        for bad_html in (
+            "index.html", "README.html", "Docs/guide.html", "docs/guide.HTML",
+            "docs/guide.Html", "docs/guide.htm", "docs/.html", "docs/.notes/guide.html",
+            "docs/a\\b.html", "desktop/windows/index.html", "memorystrata/view.html",
+            "tools/report.html", "skills/a/guide.html", ".agents/skills/a/guide.html",
+        ):
+            with self.subTest(bad_html=bad_html):
+                self.assertFalse(self.classify(change("A", bad_html), b"", tree(bad_html)))
+        self.assertFalse(self.classify(
+            change("A", "docs/guide.html"), old("docs/Guide.html"),
+            tree("docs/guide.html", "docs/Guide.html")))
+        self.assertFalse(self.classify(
+            change("M", html_main, ("100644", "100755")), old(html_main), tree(html_main)))
+        self.assertFalse(self.classify(
+            change("M", html_main) + change("M", "memorystrata/access.py"),
+            old(html_main, "memorystrata/access.py"),
+            tree(html_main, "memorystrata/access.py")))
+
     def test_a1_both_original_sides_of_moves_must_be_allowed(self):
         for src, dst, expected in (
             ("docs/a/intro.md", "docs/b/intro.md", True), ("README.md", "docs/intro.md", True),
@@ -447,7 +488,7 @@ class ScopeContract(TestCase):
 
     def test_exact_former_path_filters_and_recursive_prefixes(self):
         sample_paths = (
-            "README.md", "docs/x.md", "AGENTS.md",
+            "README.md", "docs/x.md", "docs/visual-guide.html", "docs/sub/图解.html", "AGENTS.md",
             "docs/harness-ci.md", "docs/harness-adapters.md", "docs/harness-ci.md.backup",
             "memorystrata/a.py", "memorystrata/nested/中文.py", "memorystrata-other/a.py",
             "MemoryStrata/a.py", "tools/build_zipapp.py", "tools/host-ci/package.json",
