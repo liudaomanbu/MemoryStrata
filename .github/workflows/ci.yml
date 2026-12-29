@@ -176,7 +176,10 @@ jobs:
                                 "A": (True, False), "M": (False, False), "D": (False, True)
                             }.get(status))
                   key = skill_id(path)
-                  if status in ("A", "M") and nm == "100644" and (key is not None or path == "AGENTS.md"):
+                  # The open reader consumes both regular-file modes; matrix
+                  # exemption is still limited by MODES.
+                  if (status in ("A", "M") and nm in ("100644", "100755")
+                          and (key is not None or path == "AGENTS.md")):
                       if not proven or not complete:
                           raise SystemExit("preflight: incomplete guidance object evidence")
                       validate_guidance(no, key)
@@ -201,7 +204,7 @@ jobs:
               if len(parts) % 2:
                   return None
               paths = []
-              valid_modes = {"000000"} | set(OBJECTS)
+              valid_modes = {"000000", "100644", "100755", "120000", "160000"}
               for index in range(0, len(parts), 2):
                   try:
                       header = parts[index].decode("ascii", errors="strict")

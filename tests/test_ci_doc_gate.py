@@ -39,13 +39,14 @@ def change(status, path, modes=None, *, old_oid=None, new_oid=None):
     return f":{old} {new} {oo} {no} {status}\0{path}\0".encode()
 
 
-def tree(*files, side="b"):
+def tree(*files, side="b", modes=None):
     entries = {}
+    modes = modes or {}
     for path in files:
         parts = path.split("/")
         for end in range(1, len(parts)):
             entries["/".join(parts[:end])] = ("040000", "tree", "c" * 40)
-        entries[path] = ("100644", "blob", side * 40)
+        entries[path] = (modes.get(path, "100644"), "blob", side * 40)
     return b"".join(f"{m} {t} {oid}\t{p}\0".encode()
                     for p, (m, t, oid) in sorted(entries.items()))
 
@@ -336,6 +337,81 @@ class DocGate(TestCase):
         output, calls = self._run_preflight(change("D", src), old(src), b"")
         self.assertEqual(output, "run_matrix=false\n")
         self.assertFalse(any(c[1] == "cat-file" for c in calls))
+
+    def _guidance_regular_mode_cases(self):
+        # These modes exist only in synthetic Git metadata, not on disk.
+        for path in ("AGENTS.md", "skills/alpha/SKILL.md", ".agents/skills/alpha/SKILL.md"):
+            body = b"ordinary rule\n" if path == "AGENTS.md" else skill("alpha")
+            for status, om, nm, old_side in (
+                ("A", "000000", "100644", "a"),
+                ("A", "000000", "100755", "a"),
+                ("M", "100644", "100644", "a"),
+                ("M", "100644", "100755", "a"),
+                ("M", "100755", "100755", "a"),
+                ("M", "100755", "100644", "a"),
+                # A pure executable-bit change can leave the blob OID unchanged.
+                ("M", "100644", "100755", "b"),
+                ("M", "100755", "100644", "b"),
+            ):
+                oo = "0"*40 if status == "A" else old_side*40
+                raw = change(status, path, (om, nm), old_oid=oo)
+                before = b"" if status == "A" else tree(path, side=old_side, modes={path: om})
+                after = tree(path, modes={path: nm})
+                yield (path, status, om, nm, old_side), body, raw, before, after
+
+    def test_regular_guidance_modes_validate_content_independently_of_matrix(self):
+        code = change("M", "example.py", old_oid="d"*40, new_oid="e"*40)
+        oid = "b"*40
+        for case, body, raw, before, after in self._guidance_regular_mode_cases():
+            _, _, om, nm, _ = case
+            for diff, bt, ht, expected in (
+                (raw, before, after, "true" if "100755" in (om, nm) else "false"),
+                (raw + code, before + tree("example.py", side="d"),
+                 after + tree("example.py", side="e"), "true"),
+                (code + raw, before + tree("example.py", side="d"),
+                 after + tree("example.py", side="e"), "true"),
+            ):
+                with self.subTest(case=case, mixed=diff != raw, code_first=diff.startswith(code)):
+                    output, calls = self._run_preflight(diff, bt, ht, blobs={oid: body})
+                    self.assertEqual(output, f"run_matrix={expected}\n")
+                    self.assertEqual([c for c in calls if c[1] == "cat-file"],
+                                     [["git", "cat-file", "-s", oid], ["git", "cat-file", "blob", oid]])
+                    self._run_preflight(diff, bt, ht, blobs={oid: body + b"\0"}, error=True)
+
+    def test_regular_guidance_modes_bad_bytes_or_format_fail_closed(self):
+        for case, body, raw, before, after in self._guidance_regular_mode_cases():
+            path, *_ = case
+            malformed = [body + b"\xff", body + b"\0", body + b"patient_id: SYNTHETIC",
+                         body + b"x"*(65537-len(body))]
+            if path != "AGENTS.md":
+                malformed += [b"missing header", body.replace(b"Practice.", b" "),
+                              body.replace(b"name: alpha", b"name: other")]
+            for index, bad in enumerate(malformed):
+                with self.subTest(case=case, invalid=index):
+                    self._run_preflight(raw, before, after, blobs={"b"*40: bad}, error=True)
+
+    def test_regular_guidance_modes_require_complete_matching_git_evidence(self):
+        for case, body, raw, before, after in self._guidance_regular_mode_cases():
+            path, _, _, nm, _ = case
+            wrong_mode = "100644" if nm == "100755" else "100755"
+            entry = f"{nm} blob {'b'*40}\t{path}\0".encode()
+            wrong_oid = entry.replace(b"b"*40, b"f"*40)
+            for index, (diff, bt, ht) in enumerate((
+                (raw, before, after.replace(entry, wrong_oid)),
+                (raw, before, after.replace(entry, entry.replace(nm.encode(), wrong_mode.encode(), 1))),
+                (raw, before, None),
+                (raw, None, after),
+                (raw[:-1], before, after),  # identifiable record, incomplete raw diff
+                (raw + raw, before, after),
+            )):
+                with self.subTest(case=case, incomplete_evidence=index):
+                    _, calls = self._run_preflight(diff, bt, ht, blobs={"b"*40: body}, error=True)
+                    self.assertFalse(any(c[1] == "cat-file" for c in calls))
+            with self.subTest(case=case, missing_blob=True):
+                _, calls = self._run_preflight(raw, before, after, blobs={}, error=True)
+                self.assertEqual([c for c in calls if c[1] == "cat-file"],
+                                 [["git", "cat-file", "-s", "b"*40]])
+
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github/workflows"
 
@@ -736,6 +812,11 @@ class ScopeContract(TestCase):
             (change("M", harness_doc), old(harness_doc), tree(harness_doc),
              change("M", harness_doc),
              ("false", "false", "true")),
+            # A directory record is not a leaf raw-diff mode; all scopes
+            # conservatively run even when the preview is ordinary prose.
+            (change("M", md_doc), old(md_doc), tree(md_doc),
+             change("M", "docs", ("040000", "040000")),
+             ("true", "true", "true")),
             # Pure ordinary MD + HTML on both preview and topic
             (change("M", md_doc) + change("M", html_doc),
              old(md_doc, html_doc), tree(md_doc, html_doc),
