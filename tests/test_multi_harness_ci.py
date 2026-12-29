@@ -55,7 +55,7 @@ class WorkflowContract(unittest.TestCase):
     def test_three_platform_jobs_fail_independently_and_run_the_same_built_package(self):
         self.assertEqual(self.job["runs-on"], "${{ matrix.os }}")
         self.assertEqual(set(self.job["strategy"]["matrix"]["os"]),
-                         {"ubuntu-latest", "macos-15-intel", "windows-latest"})
+                         {"ubuntu-latest", "windows-latest"})
         self.assertIs(self.job["strategy"]["fail-fast"], False)
         self.assertEqual(self.job["timeout-minutes"], 15)
         self.assertNotIn("continue-on-error", self.job)
@@ -65,6 +65,14 @@ class WorkflowContract(unittest.TestCase):
         for step in self.job["steps"]:
             self.assertNotIn("continue-on-error", step)
             self.assertNotIn("if", step)
+        ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        self.assertIn("          - os: macos-15-intel\n            python: '3.11'\n", ci)
+        self.assertIn(
+            "      - name: Run cross-harness stdio MCP contract on macOS\n"
+            "        if: matrix.os == 'macos-15-intel'\n"
+            "        run: python -I tools/accept_cross_harness.py --program dist/memorystrata.pyz\n",
+            ci,
+        )
 
     def test_permissions_and_pinned_actions(self):
         self.assertEqual(self.config["permissions"], {"contents": "read"})
