@@ -58,13 +58,15 @@ filesystem and egress policy before allowing sensitive data.
 
 ## Policy levels
 
-The ordered wire vocabulary is public < private < sensitive < restricted.
-Only private is mounted in the ordinary single-project configuration. Both
+### Current `v1` code contract (`main` baseline)
+
+The ordered `v1` wire vocabulary in `memorystrata/wire.py` is `public < private < sensitive < restricted`.
+Only `private` is mounted in the ordinary single-project configuration. Both
 upper levels require independent host admission and stateful delivery. A
-profile permitted to see sensitive is not necessarily permitted to see
-restricted. Disk search caches are unavailable for protected mounts; their
+profile permitted to see `sensitive` is not necessarily permitted to see
+`restricted`. Disk search caches are unavailable for protected mounts; their
 backup packets and the policy packet require authenticated encryption.
-Old readers that do not understand restricted must refuse that partition.
+Old readers that do not understand `restricted` must refuse that partition.
 Use explicit profiles, scope rules and destination ceilings for local
 subdivisions, not invented unrecognized level names.
 
@@ -73,6 +75,36 @@ can demand a higher level but cannot recognize all confidential meanings.
 No level permits admission of secrets. Treat raw Git history, temporary
 files and the policy bundle as protected by their actual operating-system
 boundary. A per-user ACL may not exclude a process running as that user.
+
+### Approved target root model (pending unified `v2` code landing)
+
+The owner-approved Root Confidentiality Model ([confidentiality-model.md](confidentiality-model.md),
+[#381](https://github.com/liudaomanbu/MemoryStrata/issues/381)) splits the two
+conflicting default behaviors inside old four-tier `private` under the
+same-tier consistency criterion, yielding 5 editable logical presets (`public`,
+`mentionable`, `private`, `sensitive`, `restricted`) backed by non-reusable
+`tier_id`s and decoupling three layers aligned 1-to-1 with
+[confidentiality-model.md §4.2](confidentiality-model.md): (1) pure `display`
+labels and UI order (renaming has zero permission, `policy_epoch`, permit, or
+repo side effects), (2) effective policy and protection constraints (`tier_id` +
+`effective_policy@epoch` + explicit `protection_profile` attributes), evaluating
+self/final payload together with all content and control sources `(C, K)` across
+A (context), B (outbound / audience + disclosure mode), and C (storage /
+replication / delayed-egress worktree) channels under
+`Automatic ⊆ CurrentlyReadable ⊆ EndpointEligible` and complete paired-route
+matching (no free projection recombination), while mapping multiple logical
+`tier_id`s many-to-one onto underlying physical bare-Git partitions (serialized
+per physical partition; low-clearance clients cannot read a shared bare repo
+directly bypassing the Broker, and sharing a physical repo never cross-grants
+C-channel whole-bundle replication clearance), and (3) name-independent hard
+security invariants and cross-epoch evolution rules—secrets remain outside all
+tiers, structural PII screening binds to name-independent protection capability
+floors rather than a hardcoded tier label, tier insertions/reorderings/route-pairing
+swaps preview full-route effective-set diffs before atomic publication, retired
+tiers stop accepting new assignments while existing records and references
+continue to resolve under effective rules, and unknown, missing, or unmapped
+tier IDs fail closed without deleting originals. Do not treat these target
+contracts as active in `v1` code until the unified implementation lands.
 
 ## 复现实测：冷进程与同会话读取
 
