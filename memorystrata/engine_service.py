@@ -42,6 +42,9 @@ MAX_RPC = 128 * 1024
 MAX_DISPATCH = 32
 POLL = .05
 INSTANCE_START_WAIT = 10
+# A single pre-RPC registry lookup may wait as long as the existing owner
+# registration controls; this does not extend the dispatch lock lifetime.
+REGISTRY_PREFLIGHT_WAIT = 10
 HOSTS = harness_plugins.HOOKS
 _CODES = frozenset(("offline", "unavailable", "invalid", "busy", "timeout",
                     "program_mismatch", "shutdown_unverified", "cleanup_unconfirmed"))
@@ -230,15 +233,21 @@ def unregister_binding(home, binding_id):
 
 
 def binding_registered(home, binding_id, *, host=None, scope=None):
-    """Check fixed installed route before starting a process."""
+    """Check the installed route, distinguishing absence from unavailable evidence."""
     try:
         _, directory, _, _ = _private_home(home)
-        with _lock(directory/"engine-registry.lock", _deadline(2)):
+        # One bounded wait before any business RPC. Dispatch will still
+        # refresh the actual registration under this same authority.
+        with _lock(directory/"engine-registry.lock", _deadline(REGISTRY_PREFLIGHT_WAIT)):
             rec = _registry(directory)["bindings"].get(binding_id)
             return rec is not None and (host is None or rec["host"] == host) and (
                 scope is None or scope == rec["scope"])
+    except EngineUnavailable:
+        # EngineUnavailable subclasses Invalid: preserve its fixed code.
+        raise
     except (Invalid, OSError, KeyError, TypeError):
-        return False
+        # A failed lookup cannot establish that the binding is absent.
+        raise EngineUnavailable() from None
 
 
 @dataclass
