@@ -17,12 +17,17 @@ rolling back both the kit and the files, nor revoke uncontrolled copies.
    to the source ledger, or disposable indexes. A stale divergent branch
    cannot become the next backup generation. Use a fresh path every time.
 2. Manifests are authenticated with a separate random key (HMAC-SHA256).
-   Public/private bundles are **not encrypted**. Protect backups like their
+   Public/private bundles are **not encrypted** in the current `v1` code. Protect backups like their
    sources. Sensitive bundles and their policy metadata use the optional
    cryptography AES-GCM implementation, a separate random 256-bit key and a
    fresh 96-bit nonce per file. No plaintext fallback. Manifest inventory,
    dates and size remain visible to a storage administrator. Encrypt the
-   backup volume independently for metadata privacy.
+   backup volume independently for metadata privacy. Under the approved target
+   Root Confidentiality Model ([confidentiality-model.md](confidentiality-model.md)),
+   logical disclosure tiers (`tier_id`) map many-to-one onto physical protection
+   partitions (`protection_profile`), and C-channel replication checks
+   owner-held-key ciphertext, outer filenames/manifest metadata, and actual key
+   holders independently (pending unified `v2` code landing).
 3. Restore accepts only the latest authorized generation, checks it against
    the separate kit before reading any input, and requires independent
    sensitive-host admission. It verifies all required members, rebuilds each

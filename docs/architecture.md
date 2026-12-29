@@ -52,7 +52,7 @@
 2. **轴 2 · 确权状态与可信度**：
    - 三态：`候选态（静默观察池，不污染正式召回）` / `正式态` / `争议态（未决权威冲突或同段互斥达线竞争，禁止静默采信，附警示走独立紧急通道）`。
    - **可信度数学含义**：$\Pr(H \mid E)$，未知记为 `unknown`（绝不当作 `0`）；分别学习**来源可靠性**与**AI 理解可靠性**；无有效正向证据不得自动转正；人工确权与概率解耦，AI 无权撤销人工终审；参数更新后后台追溯重算，采信前优先完成。
-3. **轴 3 · 保密等级**：默认 4 档（`公开 / 私有 / 敏感 / 受限绝密`，可扩展），由纯代码执行三维度可配置策略矩阵（模型与环境准入 × 会话挂载方式 × 外发边界）+ 会话级单调污点传播；认证凭据不属于记忆资产，写前硬拦截。
+3. **轴 3 · 保密等级**：基于「数据级别 × A/B/C 三类接触渠道（上下文渠道 / 对外与受众渠道 / 存储与复制渠道）」根模型与同档一致性硬判据，开箱提供 5 档可编辑逻辑预设（`公开 / 可公开提及 / 私域 / 敏感 / 受限`，首版支持重命名、复制、新增与退役，由不可复用稳定 `tier_id` 驱动并与底层物理裸 Git 保护分区按 `protection_profile` 多对一解耦，详见 [confidentiality-model.md](confidentiality-model.md)）；纯代码强制执行三层读取包含（`自动常驻 ⊆ 此刻可读 ⊆ 端点准入`）、完整路线防重组匹配、内容与控制双污点 `(C, K)` 单调传播及策略 3 有限预授权低风险派生；认证凭据不属于记忆资产（档外写前硬拦截），结构化高敏 PII 绑定名称无关最低保护底线。
 4. **轴 4 · 上下文作用域**：防串台的默认软聚焦单元，承载领域级元属性（写入准确性阈值、软衰减策略、淘汰保护开关），与保密等级严格正交。
 
 ---
@@ -61,8 +61,8 @@
 
 1. **读时非滞后一致性契约（§9.5）**：启动可载入上次获准快照并对可能受影响项标待核；**实际采信前**须核对截至采信检查点的已授权最新层 3 凭证与生效参数版本。`pending` / `permission_required` / `denied` / `disputed` 均禁止用旧值代答或执行。
 2. **低摩擦双通道确权（边界三 / §9.7）**：优先由后台 Dreamer 消化并按作用域阈值自动转正；未达线项静默留观察池，通过**通道 1（对话中顺手核实，零额外打扰）**与**通道 2（注意力预算驱动的精选推送，有硬上限可为零、支持疲劳降频）**确认，紧急争议走独立通道。
-3. **单机跨密级统一结算（§8.2）**：同一事实只维护一套演进历史，不为低权限会话另造“替代现状”；需要高密依据时仅返回 `permission_required` 与 `required_level`，不泄露标题、路径或正文，换获准模型/环境后经工作记忆接棒继续。
-4. **物理事实源与原子发布（§7、§9.10）**：Markdown + Git 为首版唯一权威写入口（每个密级独立分区与单发布引用，操作 ID 幂等防并发覆盖）；SQLite 仅作可丢弃检索索引。
+3. **单机跨密级统一结算（§8.2）**：同一事实只维护一套演进历史，不为低权限会话另造“替代现状”；确因纵向密级读权不足时仅返回 `permission_required` 与最小 `required_level`（同级对象锁或特定路线无权统一返回不可用，不枚举受限对象或虚报升档可解），不泄露标题、路径或正文，换获准模型/环境后经工作记忆接棒继续。
+4. **物理事实源与原子发布（§7、§8.3、§9.10）**：Markdown + Git 为首版唯一权威写入口（每个物理保护分区独立裸仓与单发布引用，操作 ID 幂等防并发覆盖；目标根模型将逻辑密级档 `tier_id` 多对一映射至满足保护底线的物理分区，现行 `v1` 代码为每启用密级一仓）；SQLite 仅作可丢弃检索索引。
 5. **跨外壳交接最小接口（§9.9）**：短会话为常态；启动装载规则版本、获准技能目录与层 1 切片，仅续接指定任务时载入 5 字段工作记忆；运行中优先轻量版本检查，上下文压缩后重验版本、污点、任务与警示。
 
 ---
@@ -74,7 +74,7 @@
 | 蓝图能力域 | 当前代码实现 | 状态与待补齐缺口（对应 [Issue #196](https://github.com/liudaomanbu/MemoryStrata/issues/196)） |
 | :--- | :--- | :--- |
 | **Markdown + Git 权威账本、双时序、原子发布与恢复** | [ledger.py](../memorystrata/ledger.py)、[journal.py](../memorystrata/journal.py)、[git_bridge.py](../memorystrata/git_bridge.py)、[authority.py](../memorystrata/authority.py)、[storage.py](../memorystrata/storage.py)、[recovery.py](../memorystrata/recovery.py) | 已有确定性重放、原子发布、可追溯勘误、迁移与隔离恢复契约；真实库规模、连续使用成本与恢复时限仍需验证。SQLite 仍为派生索引或迁移输入。 |
-| **密级隔离、会话污点、出站检查与权限提示** | [security.py](../memorystrata/security.py)、[access.py](../memorystrata/access.py)、[isolation.py](../memorystrata/isolation.py)、[context.py](../memorystrata/context.py) | 已有获准分区路由、会话核验及多作用域挂载终检，禁止旧授权和越界内容；协议挂载默认关闭，仅可信构造已绑定成员的普通单 private 连接才开放只读 `mount_*`（不含 protected 或混级），句柄不跨连接。具体环境的真实隔离与外发控制须逐项验证。 |
+| **密级隔离、会话污点、出站检查与权限提示** | [security.py](../memorystrata/security.py)、[access.py](../memorystrata/access.py)、[isolation.py](../memorystrata/isolation.py)、[context.py](../memorystrata/context.py) | 现行 `v1` 代码实现固定四档（`public < private < sensitive < restricted`）、标量水位 `Broker`、每启用密级一物理裸 Git 仓及获准分区路由、会话核验与多作用域挂载终检，禁止旧授权和越界内容；协议挂载默认关闭，仅可信构造已绑定成员的普通单 private 连接才开放只读 `mount_*`（不含 protected 或混级），句柄不跨连接。已拍板的目标根规范（[confidentiality-model.md](confidentiality-model.md)，五档可编辑预设、稳定 `tier_id` 与物理保护区多对一解耦、A/B/C 完整路线防重组匹配、名称无关 PII 保护底线及策略 3 低风险 `私域 → 可公开提及` 派生）尚待统一端到端落码升级，具体环境的真实隔离与外发控制亦须逐项验证。 |
 | **确权、人工终审保护与校准重算** | [book.py](../memorystrata/book.py)、[operator.py](../memorystrata/operator.py)、[calibration.py](../memorystrata/calibration.py)、[measurement.py](../memorystrata/measurement.py) | 已有候选/正式/争议态及已批准参数换版的原子重算；未知保持未知，自动结果不能撤销人工终审。独立样本和真实作用域的可信度校准尚待实测。 |
 | **层 1 常驻引导与注意力** | [context.py](../memorystrata/context.py)、[attention.py](../memorystrata/attention.py)、[recall.py](../memorystrata/recall.py) | 已有受授权、预算约束的切片、争议警示、路标（含活跃断点节点摘要、本机 `device.<device_id>` 层 2 设备客观档案优先装填与同域并行线程提示）和可选热度排序；Pinned 免衰减，真实命中与注入、采用分别取证，未知不冒充已采用。排序不改变事实、授权或采信要求。宿主原生自动注入与真实热度反馈仍待验。 |
 | **工作记忆、长期事务、命题与复合综合** | [workspace.py](../memorystrata/workspace.py)、[tasks.py](../memorystrata/tasks.py)、[loops.py](../memorystrata/loops.py)、[synthesis.py](../memorystrata/synthesis.py)、[book.py](../memorystrata/book.py) | 已有五字段交接（含逻辑设备节点 `node.json` `device_id` / `harness` / `same_device` 命名空间）、`dots` 式任务与多线程态势看板 `memory_board`（含跨进程线程租约与 `device.<device_id>` 层 2 客观设备档案关联，只读查询零落盘）、施工轮次与长期事务关联及明确阶段结论；结案不自动终结长期事务。命题条件/例外和反回音室有核心契约；#287 已支持可信本地所有者在已配置且不低于作用域默认等级的单一分区显式编译、读页（可选受控 Markdown 正文与注脚，受保护分区仍需独立宿主准入）；受信宿主同进程内的原 Broker 活会话仅按既有 `raw_access`、作用域、密级与准入授权只读查阅（`view_only`、`untrusted`，无采信凭条，污点单调提升）。不注册模型工具、不新增 MCP/CLI、不扩权；无角色、拒绝或撤权返回 `denied`，需要既有授权返回 `permission_required`，跨分区依据缺口无法核清返回 `pending`，不返旧正文。预览与发布不是跨分区原子事务，旧回执仅作历史审计；普通单 private 的已授权协议可返回本作用域显式任务的 `loop_phase` 路标（`navigation_only`），不回正文、采信凭条或所有者操作。 |
