@@ -220,7 +220,7 @@ $$
 | `memorystrata/wire.py`（`ORDER`）、`memorystrata/security.py`（`rank / protected / screen`） | 固定四档元组；靠 `rank(level) >= rank("sensitive")` 判定受保护属性；`screen()` 命中凭据抛拒收、命中身份证等硬编码返回 `"sensitive"` 字符串。 | 拆分为纯显示 `display`、稳定 `tier_id` + `effective_policy@epoch` 与显式 `protection_profile`；`screen()` 改为返回凭据拒收或**名称无关的内置保护能力要求**（同时声明未命中正则不代表自然语言可公开）。 |
 | `memorystrata/workspace.py`、`memorystrata/recovery.py` | 启用档名直接绑定 `ORDER` 与独立 `.git` 分仓目录；`Workspace.change` 禁止隐藏已有分仓或改动作用域路由，`_publish` 用随机新令牌发布新策略状态；普通离线备份预检限单 `private`。 | 分离纯显示元数据保存（不换策略令牌）与生效策略原子发布（含 `tier_id` 完整路线新旧生效集合差异预览）；实现 `tier_id → physical_partition_id` 多对一映射（按物理分区串行发布与一致快照，共仓不互授 C 类整包复制许可）、混仓 Broker 强制中介及 C 类密文/外层元数据/持钥方独立校验。 |
 | `memorystrata/engine_service.py`、`memorystrata/access.py`、`memorystrata/worker.py` | 普通引擎会话绑定起步至少 `private`；收件与 `release` 叠加 `defaults[scope]`；单次外发票（`approve / release`）已绑 `session.nonce`、`scope`、动作、目标与目标等级、载荷摘要、策略令牌、时限与单次核销编号，但上游来源仍仅以标量 `session.taint` 表示；Worker 限单 `private`。 | **消除“仅加第五档仍卡在 `private` 起步”的可用性断层**：拆清收件保守兜底（`私域`）、出口下限、实际依赖源闭包与获准 `公开 / 可公开提及` 成品的干净合规上下文入口；外发票在既有绑定字段基础上升级绑定本体与完整来源闭包 `(C, K)`、配对路线条件、披露形态与策略世代。 |
-| `memorystrata/persona.py`、`memorystrata/lifecycle.py`、`memorystrata/semantic_sqlite.py` | 个体舱渲染、续接与可选语义索引按 `v1` 标量水位运行；`reconcile` 事件流正在由 `#346` 统一为 `persona-event-v2`。 | 接入 `P_hist / A_eff / W_lock` 三账、`Q-R2` 活跃可达全闭包逐项 A 准入、`Q-R3` 基于 `可公开提及 / 私域` 边界的场合过滤、`Q-R4` 跨受众干净隔离盒重装及单写中心 `in_flight` 拼图占位。 |
+| `memorystrata/persona.py`、`memorystrata/lifecycle.py`、`memorystrata/semantic_sqlite.py` | 个体舱视图渲染、续接与可选语义索引仍按 `persona-cabin-v1` 与 `v1` 标量水位运行（事件流已在 `main` 落地 `persona-event-v2` 内容寻址因果 DAG）。 | 接入 `P_hist / A_eff / W_lock` 三账、`Q-R2` 活跃可达全闭包逐项 A 准入、`Q-R3` 基于 `可公开提及 / 私域` 边界的场合过滤、`Q-R4` 跨受众干净隔离盒重装及单写中心 `in_flight` 拼图占位。 |
 
 ---
 
