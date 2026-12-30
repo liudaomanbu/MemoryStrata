@@ -143,11 +143,23 @@ arbitrary shell tools into cooperative clients. A client that ignores
 Use start with day and optional required, task, lines and budget. Mandatory
 guidance and warnings, dependencies, up to three current tasks and optional
 items share the envelope. The result's bytes cover the entire normalized
-UTF-8 JSON response before MCP framing, and lines count semantic records and
-embedded line breaks. Keep extra room for your client's wrapper and tokenizer.
+UTF-8 JSON response before MCP framing, including the byte count itself.
+Only returned fields count. If optional peer threads do not fit, their
+omission leaves the measured size of the response unchanged. Lines count
+semantic records and embedded line breaks. Keep extra room for your client's
+wrapper and tokenizer.
 An unprocessed visible arrival sets pending; affected mandatory keys fail
 closed. A partial optional listing sets truncated. Neither is a reason to
 infer that something is absent.
+
+Startup checks that the task scan and recall saw the same Git publications
+and archive bytes. A specific `pending` reason for a required key
+(`verify_change` or `time_precision_required`) counts as a disclosure at
+the highest level of that key's dependencies. Unreturned guidance and tasks
+do not raise the session level. If the startup view changes before delivery,
+`start` withholds the reason and returns plain `pending`. Both responses
+leave task focus unchanged and issue no snapshot or read pin. Retry from a
+fresh start.
 
 For one explicitly named task, pass `task_mode="exact"` with a valid
 `task`, for example `{"day":"2032-01-05","task":"project-a","task_mode":"exact"}`

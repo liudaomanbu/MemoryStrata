@@ -4,6 +4,7 @@ from shutil import which
 import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from memorystrata.access import Broker, Profile
 from memorystrata.journal import Journal
@@ -95,6 +96,15 @@ class RecallTests(unittest.TestCase):
         self.assertEqual(a["unique"], 1)
         self.assertAlmostEqual(a["heat"], .5)
         self.assertEqual(self.show(lines=1, pinned=["format"])["items"][0]["anchor"], "format")
+
+    def test_neutral_ranking_skips_signal_counts_but_explicit_decay_still_uses_them(self):
+        self.low.commit([event("signal", "signal", anchor="format", interaction="turn",
+                               stage="mentioned", reference=6)])
+        with patch("memorystrata.recall.attention", wraps=attention) as count:
+            self.assertEqual(self.show(lines=1)["items"][0]["anchor"], "file")
+            count.assert_not_called()
+            self.assertEqual(self.show(lines=1, half_life=3)["items"][0]["anchor"], "format")
+            self.assertTrue(count.called)
 
 
 class ReviewTests(unittest.TestCase):

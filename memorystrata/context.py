@@ -30,14 +30,50 @@ def _extra_lines(obj):
     return 0
 
 
+def _including_byte_count(base):
+    # The response includes its own decimal byte count. Start with one
+    # digit to keep the smallest fixed point at powers of ten.
+    used = base + 1
+    while used != (actual := base + len(str(used))):
+        used = actual
+    return used
+
+
 def size(result):
-    g = result["guidance"]
-    units = (len(g["skills"])+len(g["rules"])+len(result["items"])+len(result["tasks"])
-             +1+int(result["pending"])+_extra_lines(result))
+    units = 1 + len(result["items"]) + _extra_lines(result)
+    if "guidance" in result:
+        g = result["guidance"]
+        units += len(g["skills"]) + len(g["rules"]) + len(result["tasks"]) + int(result["pending"])
     result.update(lines=units, bytes=0)
-    while result["bytes"] != (size := len(stable(result))):
-        result["bytes"] = size
-    return units, size
+    result["bytes"] = _including_byte_count(len(stable(result)) - 1)
+    return units, result["bytes"]
+
+
+def _fill(result, field, rows, lines, budget, *, mounted=False):
+    """Try whole rows in order. A later, shorter row may still fit."""
+    if not rows:
+        return
+    units, used = size(result)
+    # Only the array contents and three metadata values can change. Count
+    # the fixed envelope once, then each UTF-8 row and its separating comma.
+    fixed = used - len(str(units)) - len(str(used)) - len(stable(result["truncated"]))
+    selected = result[field]
+    for i, row in enumerate(rows):
+        if units >= lines:
+            result["truncated"] = True
+            break
+        count = units + 1 + _extra_lines(row)
+        if count <= lines:
+            extra = len(stable(row)) + bool(selected)
+            # A mount announces any remaining candidates until its last row.
+            truncated = result["truncated"] or (mounted and i < len(rows) - 1)
+            total = fixed + extra + len(str(count)) + len(stable(truncated))
+            if _including_byte_count(total) <= budget:
+                selected.append(row)
+                fixed += extra
+                units = count
+                continue
+        result["truncated"] = True
 
 
 def _work(workspace, scope, shown):
@@ -136,10 +172,15 @@ def startup(client, day, *, required=(), lines=8, budget=4096, task=None, task_m
             and (task is None or name(task)), "invalid startup budget")
     require(not exact_task or (task_mode == "exact" and name(task)), "invalid startup task selection")
     s, scope, g, w = client.session, client.scope, client.gate, client.w
-    # Protected workspaces do not keep verified books across requests. Hold
-    # this fully verified view only until this startup response is assembled.
-    proof = {} if any(map(protected_level, g.stores)) else None
+    # Large ordinary partitions, like protected ones, have no cached Book.
+    # Recall must re-read the physical archives before using this request's
+    # view. Never mix its tasks with facts from another publication.
+    proof = {}
+    policy, floors = g.policy, g.floors.copy()
     books, heads = g._snapshot(proof=proof)
+    # Pin visibility before reading any guidance or task metadata. A
+    # withdrawal during either lookup must invalidate the whole response.
+    visible_books = [(level, b) for level, b in books.items() if not g._access(s, scope, level)]
     baseline = s.taint
     try:
         guidance = w.guidance(s, scope)
@@ -152,7 +193,6 @@ def startup(client, day, *, required=(), lines=8, budget=4096, task=None, task_m
     # inaccessible task count as part of a general startup scan.
     runnable = ("planned", "active", "awaiting_evidence")
     task_rows, open_levels = [], []
-    visible_books = [(level, b) for level, b in books.items() if not g._access(s, scope, level)]
     # A task that cannot currently resume is still part of a visible name
     # collision. Check uniqueness before inspecting routes or phases.
     unique = not exact_task or sum((scope, task) in b.tasks for _, b in visible_books) == 1
@@ -184,10 +224,39 @@ def startup(client, day, *, required=(), lines=8, budget=4096, task=None, task_m
     navigation = w.config.get("navigation", {}).get(scope, {})
     try:
         found = client.nav.recall(s, scope, day, required=required, lines=1000, budget=1048576,
-                                  _startup_view=(books, heads, proof) if proof is not None else None,
+                                  _startup_view=(books, heads, proof),
                                   **{**navigation, "half_life": None})
+        recall_level = s.taint
     finally:
         s.taint = baseline
+    visible_level_set = {lvl for lvl, _ in visible_books}
+
+    def view_current():
+        return (g._current(heads) and g._live(s, scope) and g.policy == policy and g.floors == floors
+                and visible_level_set == {lvl for lvl in books if not g._access(s, scope, lvl)})
+
+    def over_budget():
+        # Even a size warning depends on which tasks and rules are visible.
+        return {"status": "budget_exceeded"} if view_current() else PENDING.copy()
+
+    if g.policy != policy or g.floors != floors:
+        return PENDING.copy()
+    if found["status"] == "budget_exceeded":
+        return over_budget()
+    if found["status"] == "pending" and found.get("reason"):
+        # Recall marks verify_change as delivered. A precision notice
+        # has no value level or key, so locate its first dependency in
+        # recall order using the pinned books, without another replay.
+        if found["reason"] == "time_precision_required":
+            for anchor in sorted(required):
+                if g._resolve(s, books, scope, anchor, day)[0] == found:
+                    recall_level = highest(baseline, g._route(books, scope, anchor)[-1])
+                    break
+            else:
+                return PENDING.copy()
+        if not view_current():
+            return PENDING.copy()
+        s.taint = recall_level
     if found["status"] != "selected":
         return found
     if exact_task and not task_rows:
@@ -200,27 +269,21 @@ def startup(client, day, *, required=(), lines=8, budget=4096, task=None, task_m
                    for k in b.by_key if k[0] == scope}
         loaded = {r["anchor"] for r in found["items"]}
         if any(g._resolve(s, books, scope, key, day)[0]["status"] == "disputed" for key in visible-loaded):
-            return {"status": "budget_exceeded"}
+            return over_budget()
     key = token_hex(20)
     result = {"status": "selected", "snapshot": key, "guidance": guidance,
               "items": required_rows, "tasks": task_rows if exact_task else [],
               "pending": bool(open_levels), "truncated": False}
 
-    def fits():
-        units, used = size(result)
+    def fits(candidate):
+        units, used = size(candidate)
         return units <= lines and used <= budget
 
-    if not fits():
-        return {"status": "budget_exceeded"}
+    if not fits(result):
+        return over_budget()
 
-    def fill(field, rows):
-        for entry in rows:
-            result[field].append(entry)
-            if not fits():
-                result[field].pop()
-                result["truncated"] = True
-
-    fill("tasks", [] if exact_task else task_rows[:3])
+    if not exact_task:
+        _fill(result, "tasks", task_rows[:3], lines, budget)
     levels = {r["anchor"]: g._route(books, scope, r["anchor"])[-1] for r in found["items"]}
     # Apply the ordinary wire budget first to measure *actual* room left
     # after warnings, tasks and required rows, including UTF-8 and newlines.
@@ -232,7 +295,7 @@ def startup(client, day, *, required=(), lines=8, budget=4096, task=None, task_m
 
     if optional and navigation.get("half_life"):
         before, truncated = len(result["items"]), result["truncated"]
-        fill("items", optional)
+        _fill(result, "items", optional, lines, budget)
         displayed = {r["anchor"] for r in result["items"][before:]}
         del result["items"][before:]
         result["truncated"] = truncated
@@ -240,48 +303,50 @@ def startup(client, day, *, required=(), lines=8, budget=4096, task=None, task_m
     if optional and any(_is_cur_dev_item(r) for r in optional):
         optional = ([r for r in optional if _is_cur_dev_item(r)]
                     + [r for r in optional if not _is_cur_dev_item(r)])
-    fill("items", optional)
+    _fill(result, "items", optional, lines, budget)
     if any(_is_cur_dev_item(r) for r in result["items"]):
-        result["device_id"] = cur_dev
-        if not fits():
-            result.pop("device_id", None)
+        with_device = {**result, "device_id": cur_dev}
+        if fits(with_device):
+            result = with_device
     result["truncated"] |= len(task_rows) > 3 or found["truncated"]
-    if not fits():
-        return {"status": "budget_exceeded"}
-    if not g._current(heads) or not g._live(s, scope):
-        return PENDING.copy()
+    if not fits(result):
+        return over_budget()
     item_levels = [levels[item["anchor"]] for item in result["items"]]
-    visible_level_set = {lvl for lvl, _ in visible_books}
     focus_level = w.config["scopes"][scope]
     if focus_level in visible_level_set:
-        selected_tasks = {r["task"] for r in result["tasks"]}
-        initial_focus = task if (task is not None and task in selected_tasks) else None
         try:
-            if initial_focus is not None:
-                w._touch_thread_unlocked(s, scope, level=focus_level, task=initial_focus, persist=False)
-            else:
-                w._touch_thread_unlocked(s, scope, level=focus_level, persist=False)
             peers = [th for th in w._visible_threads_unlocked(s, scope, visible_level_set)
                      if not th["is_self"]]
-            if peers:
-                result["peer_threads"] = peers
-                if not fits():
-                    result.pop("peer_threads", None)
-                else:
-                    item_levels.extend(th["level"] for th in peers)
         except OSError:
-            result.pop("peer_threads", None)
-    s.taint = highest(issued_level, *open_levels, *item_levels, *(item["level"] for item in result["tasks"]))
-    if len(s.snapshots) >= 64:
-        s.snapshots.pop(next(iter(s.snapshots)))
+            peers = []
+        if peers:
+            with_peers = {**result, "peer_threads": peers}
+            if fits(with_peers):
+                result = with_peers
+                item_levels.extend(th["level"] for th in peers)
     # A retrieved candidate is not proof the host injected it or that it
     # was used. These bounded request observations expire with the snapshot.
     hits = WakeAudit(scope)
     observed = datetime.now(timezone.utc)
     for item in found["items"]:
         hits.append(WakeSignal(scope, item["anchor"], key, Stage.RETRIEVED, observed))
-    s.snapshots[key] = (scope, day, heads, deepcopy(result["tasks"]),
-                        _work(w, scope, result["tasks"]), hits.records)
+    work = _work(w, scope, result["tasks"])
+    # Thread lookup and checkpoint reads can take time. Recheck the whole
+    # task scan before changing focus, taint or the session's snapshot set.
+    if not view_current():
+        return PENDING.copy()
+    if focus_level in visible_level_set:
+        try:
+            if any(r["task"] == task for r in result["tasks"]):
+                w._touch_thread_unlocked(s, scope, level=focus_level, task=task, persist=False)
+            else:
+                w._touch_thread_unlocked(s, scope, level=focus_level, persist=False)
+        except OSError:
+            pass
+    s.taint = highest(issued_level, *open_levels, *item_levels, *(item["level"] for item in result["tasks"]))
+    if len(s.snapshots) >= 64:
+        s.snapshots.pop(next(iter(s.snapshots)))
+    s.snapshots[key] = (scope, day, heads, deepcopy(result["tasks"]), work, hits.records)
     return result
 
 
@@ -296,14 +361,6 @@ class _Mount:
     work: tuple
     pins: dict = field(default_factory=dict)
     stale: bool = False
-
-
-def _mount_size(result):
-    result["lines"] = 1 + len(result["items"]) + _extra_lines(result)
-    result["bytes"] = 0
-    while result["bytes"] != (used := len(stable(result))):
-        result["bytes"] = used
-    return result["lines"], used
 
 
 def _mounted_rows(g, s, books, scopes, level, day, navigation):
@@ -350,6 +407,7 @@ def mount_start(client, scopes, day, *, lines=8, budget=4096):
         with locked(w.lockfile), g.lock:
             if not g._mount_allowed(s, primary, scopes, level):
                 return DENIED.copy()
+            policy, floors = g.policy, g.floors.copy()
             proof = {} if any(map(protected_level, g.stores)) else None
             books, heads = g._snapshot(proof=proof)
             mandatory, optional, truncated = _mounted_rows(g, s, books, scopes, level, day,
@@ -363,17 +421,12 @@ def mount_start(client, scopes, day, *, lines=8, budget=4096):
                    "truncated": truncated or bool(optional)}
 
             def fits():
-                n, b = _mount_size(out)
+                n, b = size(out)
                 return n <= lines and b <= budget
             within_budget = fits()
             if within_budget:
-                omitted = truncated
-                for i, row in enumerate(optional):
-                    out["truncated"] = omitted or i < len(optional) - 1
-                    out["items"].append(row)
-                    if not fits():
-                        out["items"].pop()
-                        omitted = out["truncated"] = True
+                out["truncated"] = truncated
+                _fill(out, "items", optional, lines, budget, mounted=True)
                 within_budget = fits()
             if rank(screen(out["items"])) > rank(level) or not g._mount_allowed(s, primary, scopes, level):
                 return DENIED.copy()
@@ -384,9 +437,12 @@ def mount_start(client, scopes, day, *, lines=8, budget=4096):
             else:
                 verify = getattr(g, "_revalidate_request", None)
                 verified = callable(verify) and verify(heads, proof)
-            if not verified:
+            if not verified or g.policy != policy or g.floors != floors:
                 return PENDING.copy()
-            # Even a budget warning is scoped metadata and requires a verified view.
+            # The archive check can outlive a member's grant. Recheck the
+            # entire selection before disclosing even a budget warning.
+            if not g._mount_allowed(s, primary, scopes, level):
+                return DENIED.copy()
             if not within_budget:
                 s.taint = highest(s.taint, level)
                 return {"status": "budget_exceeded"}

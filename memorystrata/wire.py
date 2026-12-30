@@ -73,14 +73,14 @@ def _float(n):
 
 
 def _string(s):
-    return (
-        encode_basestring(s)
-        .replace("&", r"\u0026")
-        .replace("<", r"\u003c")
-        .replace(">", r"\u003e")
-        .replace("\u2028", r"\u2028")
-        .replace("\u2029", r"\u2029")
-    )
+    quoted = encode_basestring(s)
+    # Most protocol fields and base64 attachments need none of Go's extra
+    # escapes. Keep replacements local to the affected key or value.
+    if "&" in quoted or "<" in quoted or ">" in quoted:
+        quoted = quoted.replace("&", r"\u0026").replace("<", r"\u003c").replace(">", r"\u003e")
+    if not quoted.isascii():
+        quoted = quoted.replace("\u2028", r"\u2028").replace("\u2029", r"\u2029")
+    return quoted
 
 
 def _json(x):

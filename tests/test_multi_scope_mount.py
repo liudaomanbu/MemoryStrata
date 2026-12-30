@@ -104,6 +104,45 @@ class MultiScope(unittest.TestCase):
                         self.assertEqual(session.mounts, before)
                         self.assertEqual(session.taint, taint)
 
+    def test_secondary_withdrawal_during_final_read_withholds_even_a_budget_notice(self):
+        gate = self.c.gate
+        for budget in (4096, 1):
+            client = Client(self.w, "unit")
+            self.addCleanup(client.close)
+            session = client.session
+            archive = gate._archive
+            reads = []
+
+            def withdraw(level):
+                result = archive(level)
+                reads.append(level)
+                if len(reads) == 2 * len(gate.stores):
+                    gate.authorize(session, "reference", "private", allow=False)
+                return result
+
+            with self.subTest(budget=budget), patch.object(gate, "_archive", side_effect=withdraw), \
+                    patch("memorystrata.context.token_hex") as issue:
+                reply = mount_start(client, ("unit", "reference"), DAY, budget=budget)
+                self.assertIn(("reference", "private"), session.refused)
+                self.assertEqual(reply, {"status": "denied"})
+                self.assertFalse(session.mounts)
+                self.assertEqual(session.taint, "public")
+                issue.assert_not_called()
+
+    def test_recovery_floor_change_during_recheck_blocks_mount(self):
+        gate = self.c.gate
+        verify = gate._revalidate_request
+
+        def advance(*args):
+            verified = verify(*args)
+            gate.floors["private"] = 100
+            return verified
+
+        with patch.object(gate, "_revalidate_request", side_effect=advance):
+            self.assertEqual(self.start(), {"status": "pending"})
+        self.assertFalse(self.c.session.mounts)
+        self.assertEqual(self.c.session.taint, "public")
+
     def test_private_only_start_keeps_the_existing_reference_check(self):
         with TemporaryDirectory() as root:
             w = Workspace.create(Path(root)/"vault", default_config("unit"))
