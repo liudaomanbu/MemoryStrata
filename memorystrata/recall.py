@@ -306,7 +306,18 @@ class Navigator:
                     books, stamp = gate._snapshot()
                 else:
                     books, stamp, proof = _startup_view
-                    if not gate._revalidate_request(stamp, proof) or not gate._live(session, scope):
+                    # Cache membership only selects a verification path. A
+                    # small ordinary workspace can use its normal snapshot
+                    # read without extra Git subprocesses. Compare both the
+                    # publication and the physical bytes to the task scan.
+                    if stamp.keys() == gate._verified.keys():
+                        observed = {}
+                        books, current = gate._snapshot(proof=observed)
+                        if current != stamp or observed != proof:
+                            return PENDING.copy()
+                    elif not gate._revalidate_request(stamp, proof):
+                        return PENDING.copy()
+                    if not gate._live(session, scope):
                         return PENDING.copy()
                 allowed = {l: b for l, b in books.items() if not gate._access(session, scope, l)}
                 # Do not enumerate keys from inaccessible partitions. For
@@ -338,8 +349,10 @@ class Navigator:
                         return PENDING.copy()
                     rows[key], levels[key] = row, level
                     words[key] = fold(key + "\n" + row.get("value", ""))
-                    heats[key] = fsum(attention(b, scope, key, valid_at, half_life)["heat"]
-                                      for b in allowed.values())
+                    # With no decay policy every heat is neutral. Counting
+                    # all signals once per key would not affect the ranking.
+                    heats[key] = 0.0 if half_life is None else fsum(
+                        attention(b, scope, key, valid_at, half_life)["heat"] for b in allowed.values())
                 term = fold(query)
                 scores = {}
                 fusion = {}

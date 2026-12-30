@@ -6,11 +6,91 @@ import unittest
 from unittest.mock import patch
 
 from memorystrata.client import Client
+from memorystrata.context import _fill, size
 from memorystrata.journal import stable
 from memorystrata.workspace import Workspace, default_config
 from test_access import record, DAY
 from test_journal import receipt
 from test_workspace import task, handoff
+
+
+class StartupBudget(unittest.TestCase):
+    @staticmethod
+    def measure(result):
+        # Reference implementation: serialize the entire response on every
+        # attempt, including the decimal length of its own byte count.
+        def breaks(x):
+            if isinstance(x, str):
+                return len((x + "x").splitlines()) - 1
+            if isinstance(x, dict):
+                return sum(map(breaks, x.values()))
+            if isinstance(x, list):
+                return sum(map(breaks, x))
+            return 0
+
+        lines = 1 + len(result["items"]) + breaks(result)
+        if "guidance" in result:
+            guide = result["guidance"]
+            lines += len(guide["rules"]) + len(guide["skills"]) + len(result["tasks"]) + result["pending"]
+        result.update(lines=lines, bytes=0)
+        while result["bytes"] != (used := len(stable(result))):
+            result["bytes"] = used
+        return lines, used
+
+    def test_incremental_choices_match_full_response_at_budget_boundaries(self):
+        rows = [{"value": "太长" * 160}, {"value": "a\r\n第二行\n"},
+                {"value": "🧭<&>", "lists": [{"note": "A\u2028B"}]}, {"value": "x"}]
+        common = {"status": "selected", "snapshot": "0" * 40, "items": [{"warning": "核实"}]}
+        ordinary = {**common, "guidance": {"skills": [], "rules": {"style": "短\n句"}},
+                    "tasks": [], "pending": True}
+        for base, field in ((common, "items"), (ordinary, "items"), (ordinary, "tasks")):
+            mounted = base is common
+            for truncated in (False, True):
+                initial = {**base, "truncated": truncated}
+                budgets = set()
+                for i in range(len(rows) + 1):
+                    sample = deepcopy(initial)
+                    sample[field].extend(rows[:i])
+                    sample["truncated"] |= mounted and i < len(rows)
+                    _, used = self.measure(sample)
+                    budgets.update((used - 1, used, used + 1))
+                for budget in budgets:
+                    for lines in (6, 9, 10, 20):
+                        expected, actual = deepcopy(initial), deepcopy(initial)
+                        omitted = truncated
+                        for i, row in enumerate(rows):
+                            expected["truncated"] = omitted or (mounted and i < len(rows) - 1)
+                            expected[field].append(row)
+                            count, used = self.measure(expected)
+                            if count > lines or used > budget:
+                                expected[field].pop()
+                                omitted = expected["truncated"] = True
+                        self.measure(expected)
+                        _fill(actual, field, rows, lines, budget, mounted=mounted)
+                        size(actual)
+                        self.assertEqual(actual, expected, (mounted, field, budget, lines, truncated))
+
+    def test_self_size_uses_smallest_decimal_fixed_point(self):
+        result = {"items": [], "truncated": False, "pad": ""}
+        for target in (99, 999, 9999):
+            result["pad"] = ""
+            result.update(lines=1, bytes=target)
+            result["pad"] = "x" * (target - len(stable(result)))
+            self.assertEqual(size(result), (1, target))
+            result["pad"] += "x"
+            self.assertEqual(size(result), (1, target + 2))
+            self.assertEqual(result["bytes"], len(stable(result)))
+
+    def test_wide_start_does_not_reserialize_each_accepted_prefix(self):
+        rows = [{"anchor": str(i), "value": "有条件的判断"} for i in range(180)]
+        result = {"items": [], "tasks": [], "pending": False, "truncated": False,
+                  "guidance": {"skills": [], "rules": {}}}
+        with patch("memorystrata.context.stable", wraps=stable) as encode:
+            _fill(result, "items", rows, 1000, 1048576)
+            size(result)
+        self.assertEqual(result["items"], rows)
+        self.assertEqual(result["bytes"], len(stable(result)))
+        self.assertLessEqual(sum(call.args[0] is result for call in encode.call_args_list), 2)
 
 
 @unittest.skipUnless(which("git"), "requires Git")
@@ -27,6 +107,21 @@ class Startup(unittest.TestCase):
 
     def check(self, start, **kw):
         return self.c.call({"action": "refresh", "day": DAY, "snapshot": start["snapshot"], **kw})["status"]
+
+    def test_omitted_peer_threads_leave_exact_wire_size(self):
+        alone = self.start()
+        other = Client(self.w, "unit")
+        self.addCleanup(other.close)
+        request = {"action": "start", "day": DAY}
+        full = other.call(request)
+        self.assertEqual([p["thread_id"] for p in full["peer_threads"]], [self.c.session.thread_id])
+        self.assertEqual(full["bytes"], len(stable(full)))
+        tight = other.call({**request, "budget": alone["bytes"]})
+        self.assertEqual(tight["status"], "selected")
+        self.assertNotIn("peer_threads", tight)
+        self.assertEqual(tight["bytes"], len(stable(tight)))
+        self.assertEqual(tight["bytes"], alone["bytes"])
+        self.assertEqual(tight["lines"], alone["lines"])
 
     def test_full_answer_budget_and_new_data(self):
         self.w.owner("private", record("a", "一项\n有条件的判断", DAY), expected=0)

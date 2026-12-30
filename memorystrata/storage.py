@@ -7,7 +7,7 @@ from pathlib import Path
 import os
 import sqlite3
 
-from .ledger import Ledger, empty, replay, unpackage
+from .ledger import Ledger, _SnapshotWriter, empty, replay, unpackage
 from .wire import FORMAT, OWNER_REVIEW_FORMAT, canonical, decode, digest, encode, require
 
 META_SQL = """CREATE TABLE metadata(
@@ -53,7 +53,8 @@ def _read_verified(conn):
     require(fmt == FORMAT or (fmt == OWNER_REVIEW_FORMAT and level == "private"), "unsupported protocol")
     s = {"format": fmt, "level": level}
     p = Ledger(level)
-    manifest = hashlib.sha256(b'{"format":' + encode(fmt) + b',"level":' + encode(level))
+    manifest = hashlib.sha256()
+    writer = _SnapshotWriter(manifest.update, fmt, level)
     history = []
     rows = conn.execute("SELECT version,operation_id,request,receipt FROM operations ORDER BY version")
     for n, oid, req, ack in rows:
@@ -62,20 +63,11 @@ def _read_verified(conn):
         require(oid == req["operation_id"], "stored operation ID mismatch")
         expected, request_bytes, receipt_bytes = p._append(req)
         require(expected == ack, "missing or changed operation receipt")
-        # Exactly the same canonical JSON as encode(s), streamed instead of
-        # serializing the complete snapshot a second time. Bytes were produced
-        # by replay above, never accepted directly from the SQL rows.
-        manifest.update(b',' if history else b',"history":[')
-        manifest.update(b'{"request":')
-        manifest.update(request_bytes)
-        manifest.update(b',"receipt":')
-        manifest.update(receipt_bytes)
-        manifest.update(b'}')
+        writer.entry(request_bytes, receipt_bytes)
         history.append({"request": req, "receipt": ack})
     if history:
         s["history"] = history
-        manifest.update(b']')
-    manifest.update(b'}')
+    writer.finish()
     verified = manifest.hexdigest()
     require(published == len(history) and checksum == verified, "database manifest mismatch")
     return s, p, verified

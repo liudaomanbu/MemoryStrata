@@ -5,6 +5,7 @@ import base64
 import binascii
 from copy import deepcopy
 from datetime import date, datetime, timedelta
+from io import BytesIO
 import re
 
 from .wire import (
@@ -263,7 +264,7 @@ class Ledger:
 
     def _append(self, m):
         # Return the exact canonical bytes whose hashes enter the chain. The
-        # SQLite reader reuses them for the enclosing manifest, not raw blobs.
+        # snapshot writers reuse them for the enclosing manifest, not raw blobs.
         if m["base"] != self.version:
             raise Stale("base version is stale")
         project = m["policy"] == "project-v1"
@@ -381,7 +382,28 @@ def empty(level):
     return {"format": FORMAT, "level": level}
 
 
-def replay(s, *, version=None, known_at=None, _transport=False):
+class _SnapshotWriter:
+    """Stream the canonical snapshot to a package buffer or manifest hash."""
+
+    def __init__(self, write, fmt, level):
+        self.write = write
+        self.started = False
+        write(b'{"format":' + encode(fmt) + b',"level":' + encode(level))
+
+    def entry(self, request, receipt):
+        self.write(b',' if self.started else b',"history":[')
+        self.started = True
+        self.write(b'{"request":')
+        self.write(request)
+        self.write(b',"receipt":')
+        self.write(receipt)
+        self.write(b'}')
+
+    def finish(self):
+        self.write(b']}' if self.started else b'}')
+
+
+def replay(s, *, version=None, known_at=None, _transport=False, _write=None):
     require(s["format"] == FORMAT
             or (_transport and s["format"] == OWNER_REVIEW_FORMAT and s["level"] == "private"),
             "unsupported protocol; owner-review history requires the project reader")
@@ -390,23 +412,30 @@ def replay(s, *, version=None, known_at=None, _transport=False):
     require(version is None or 0 <= version <= len(history), "version outside of snapshot")
     deadline = instant(known_at) if known_at is not None else None
     p = Ledger(s["level"])
+    writer = _SnapshotWriter(_write, s["format"], s["level"]) if _write is not None else None
     for c in history if version is None else history[:version]:
         req = c["request"]
         if deadline is not None and instant(req["published_at"]) > deadline:
             break
-        require(p.append(req) == c["receipt"], "missing or changed operation receipt")
+        ack, request_bytes, receipt_bytes = p._append(req)
+        require(ack == c["receipt"], "missing or changed operation receipt")
+        if writer is not None:
+            writer.entry(request_bytes, receipt_bytes)
+    if writer is not None:
+        writer.finish()
     return p
 
 
 def _checked_package(s):
     """Stamp one canonical snapshot after independently replaying every portable receipt."""
     s = canonical(s, "snapshot")
-    replay(s, _transport=True)
-    # Preserve the exact bytes that were hashed. Rewalking the full snapshot
-    # to place it in this fixed two-field envelope added no second validation.
-    raw = encode(s)
+    # Only freshly encoded, replay-verified pairs enter this private buffer.
+    # Do not re-encode the full history or expose any partially verified data.
+    buffer = BytesIO()
+    replay(s, _transport=True, _write=buffer.write)
+    raw = buffer.getvalue()
     fingerprint = sha(raw).encode("ascii")
-    return s, b'{"snapshot":' + raw + b',"sha256":"' + fingerprint + b'"}'
+    return s, b''.join((b'{"snapshot":', raw, b',"sha256":"', fingerprint, b'"}'))
 
 
 def package(s):

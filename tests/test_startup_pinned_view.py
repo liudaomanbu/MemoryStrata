@@ -15,12 +15,142 @@ from memorystrata.client import Client
 from memorystrata.git_bridge import _git, _pinned_commit
 from memorystrata.workspace import Workspace, default_config
 from test_access import DAY, record
+from test_workspace import task
 
 START = {"action":"start","day":DAY,"required":["channel"]}
 
 
 def canonical(value):
     return {k:v for k,v in value.items() if k != "snapshot"}
+
+
+@unittest.skipUnless(which("git"), "requires Git")
+class OrdinaryStartup(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(TemporaryDirectory())) / "vault"
+        w = Workspace.create(root, default_config("unit"))
+        w.owner("private", record("old", "blue", DAY), expected=0)
+        self.c = Client(Workspace(root), "unit")
+        self.addCleanup(self.c.close)
+        self.g = self.c.gate
+        # Exercise the large-archive path with a small, real Git fixture.
+        self.enterContext(patch.object(access, "MAX_VERIFIED_TREE_BYTES", 1))
+
+    def test_uncached_start_replays_once_but_rereads_archive_each_time(self):
+        with patch.object(self.g, "_archive", wraps=self.g._archive) as reads, \
+                patch.object(access, "read_snapshot", wraps=access.read_snapshot) as replay:
+            first = self.c.call(START)
+            second = self.c.call(START)
+        self.assertEqual(first["items"][0]["value"], "blue")
+        self.assertEqual(canonical(first), canonical(second))
+        self.assertNotEqual(first["snapshot"], second["snapshot"])
+        self.assertEqual(reads.call_count, 4)
+        self.assertEqual(replay.call_count, 2)
+        self.assertFalse(self.g._verified)
+        self.assertFalse(self.c.session.direct_reads)
+
+    def test_second_read_must_match_even_if_git_ref_was_unchanged(self):
+        original = self.g._archive
+        oid, raw = original("private")
+        # Extra tar padding parses to the same logical snapshot.
+        for limit in (1, len(raw) + 512):
+            with self.subTest(limit=limit), patch.object(access, "MAX_VERIFIED_TREE_BYTES", limit), \
+                    patch.object(self.g, "_archive", side_effect=[(oid, raw), (oid, raw + bytes(512))]):
+                self.assertEqual(self.c.call(START), {"status": "pending"})
+        self.assertFalse(self.c.session.snapshots)
+        self.assertFalse(self.c.session.pins)
+
+    def test_small_warm_start_keeps_normal_snapshot_rechecks(self):
+        with patch.object(access, "MAX_VERIFIED_TREE_BYTES", 1024 * 1024), \
+                patch.object(self.g, "_revalidate_request", side_effect=AssertionError("extra Git checks")), \
+                patch.object(self.g, "_archive", wraps=self.g._archive) as reads, \
+                patch.object(access, "read_snapshot", wraps=access.read_snapshot) as replay:
+            first = self.c.call(START)
+            second = self.c.call(START)
+        self.assertEqual(first["status"], "selected")
+        self.assertEqual(canonical(first), canonical(second))
+        self.assertEqual(reads.call_count, 4)
+        self.assertEqual(replay.call_count, 1)
+
+    def test_changed_recovery_floor_blocks_reuse(self):
+        recall = self.c.nav.recall
+
+        def raise_floor(*args, **kwargs):
+            self.g.floors["private"] = 100
+            return recall(*args, **kwargs)
+
+        with patch.object(self.c.nav, "recall", side_effect=raise_floor):
+            self.assertEqual(self.c.call(START), {"status": "pending"})
+        self.assertFalse(self.c.session.snapshots)
+
+    def test_grant_withdrawn_during_guidance_withholds_the_whole_slice(self):
+        guidance = self.c.w.guidance
+
+        def withdraw(*args, **kwargs):
+            result = guidance(*args, **kwargs)
+            self.assertEqual(result["status"], "ready")
+            self.g.authorize(self.c.session, "unit", "private", allow=False)
+            return result
+
+        for budget in (4096, 1):
+            with self.subTest(budget=budget), patch.object(self.c.w, "guidance", side_effect=withdraw):
+                self.g.authorize(self.c.session, "unit", "private", allow=True)
+                reply = self.c.call({"action": "start", "day": DAY, "budget": budget})
+                self.assertEqual(reply, {"status": "pending"})
+                self.assertFalse(self.c.session.snapshots)
+                self.assertEqual(self.c.session.taint, "public")
+                self.assertIsNone(self.c.session.active_scope)
+
+    def test_grant_withdrawn_after_task_scan_withholds_the_whole_slice(self):
+        store = self.g.stores["private"]
+        store.commit([task("begin", "active")], expected=store.read().version)
+        recall = self.c.nav.recall
+
+        def withdraw(*args, **kwargs):
+            self.g.authorize(self.c.session, "unit", "private", allow=False)
+            return recall(*args, **kwargs)
+
+        with patch.object(self.c.nav, "recall", side_effect=withdraw):
+            self.assertEqual(self.c.call({"action": "start", "day": DAY}), {"status": "pending"})
+        self.assertFalse(self.c.session.snapshots)
+        self.assertIsNone(self.c.session.active_scope)
+
+    def test_publication_during_thread_lookup_prevents_issuing_a_stale_snapshot(self):
+        store = self.g.stores["private"]
+        version = store.read().version
+
+        def publish(*args):
+            store.commit(record("new", "green", "2032-01-06"), expected=version)
+            return []
+
+        with patch.object(self.c.w, "_visible_threads_unlocked", side_effect=publish):
+            self.assertEqual(self.c.call(START), {"status": "pending"})
+        self.assertFalse(self.c.session.snapshots)
+        self.assertEqual(self.c.session.taint, "public")
+        self.assertEqual(self.c.call({**START, "day": "2032-01-06"})["items"][0]["value"], "green")
+
+
+@unittest.skipUnless(which("git"), "requires Git")
+class MixedStartup(unittest.TestCase):
+    def test_only_the_partition_at_the_limit_survives_between_starts(self):
+        root = Path(self.enterContext(TemporaryDirectory())) / "vault"
+        config = default_config("unit")
+        config["levels"] = ["public", "private"]
+        workspace = Workspace.create(root, config)
+        workspace.owner("private", record("known", "blue", DAY), expected=0)
+        client = Client(workspace, "unit")
+        self.addCleanup(client.close)
+        gate = client.gate
+        limit = len(gate._archive("public")[1])
+        self.assertGreater(len(gate._archive("private")[1]), limit)
+        with patch.object(access, "MAX_VERIFIED_TREE_BYTES", limit), \
+                patch.object(gate, "_archive", wraps=gate._archive) as reads, \
+                patch.object(access, "read_snapshot", wraps=access.read_snapshot) as replay:
+            for _ in range(2):
+                self.assertEqual(client.call(START)["items"][0]["value"], "blue")
+                self.assertEqual(set(gate._verified), {"public"})
+        self.assertEqual(Counter(c.args[0] for c in reads.call_args_list), {"public": 4, "private": 4})
+        self.assertEqual(Counter(c.args[0]["level"] for c in replay.call_args_list), {"public": 1, "private": 2})
 
 
 @unittest.skipUnless(which("git"), "requires Git")

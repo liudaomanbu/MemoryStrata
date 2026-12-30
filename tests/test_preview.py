@@ -14,6 +14,7 @@ import os
 import sqlite3
 import sys
 import unittest
+from unittest.mock import patch
 
 from memorystrata import demo, storage
 from memorystrata.git_bridge import export_git, import_git
@@ -54,6 +55,20 @@ class Preview(unittest.TestCase):
         self.assertIsNone(p.evidence("guess", 1)["record"]["confidence"])
         self.assertEqual(p.evidence("format", 1)["record"]["links"], [{"id": "b", "revision": 1}])
 
+    def test_packaging_reuses_only_replayed_pairs_in_canonical_order(self):
+        for n in (0, 1, 8):
+            snapshot = self.snapshot(n)
+            expected = encode({"snapshot": snapshot, "sha256": digest(snapshot)})
+            # Physical input order is not canonical. Empty history is omitted.
+            incoming = {"history": [{"receipt": dict(reversed(c["receipt"].items())),
+                                     "request": dict(reversed(c["request"].items()))}
+                                    for c in snapshot.get("history", [])],
+                        "level": snapshot["level"], "format": snapshot["format"]}
+            with self.subTest(n=n), patch("memorystrata.ledger.encode", wraps=encode) as encoded:
+                self.assertEqual(package(incoming), expected)
+                objects = [call.args[0] for call in encoded.call_args_list if type(call.args[0]) is dict]
+                self.assertEqual(objects, [v for c in snapshot.get("history", []) for v in c.values()])
+
     def test_sqlite_restore_and_fail_closed(self):
         initial = package(self.snapshot())
         storage.restore(self.db, initial)
@@ -62,6 +77,8 @@ class Preview(unittest.TestCase):
             storage.restore(self.db, initial)
         lost = deepcopy(self.snapshot())
         lost["history"][2]["receipt"]["affected"] = []
+        with self.assertRaisesRegex(Invalid, "receipt"):
+            package(lost)
         forged_outer = encode({"snapshot": lost, "sha256": digest(lost)})
         with self.assertRaisesRegex(Invalid, "receipt"):
             storage.restore(self.root / "lost.sqlite", forged_outer)
@@ -178,6 +195,16 @@ with storage.connection(sys.argv[1],write=True) as conn:
         self.assertEqual(encode(parsed), b'{"z":["a",1e+04,-0,900719925474099312345]}')
         for n,want in [(1e-6,"0.000001"),(1e-7,"1e-7"),(1e20,"100000000000000000000"),(1e21,"1e+21"),(-0.0,"-0")]:
             self.assertEqual(encode(n), want.encode())
+
+    def test_go_escapes_keys_values_and_preserves_literal_escapes(self):
+        data = {"<a&b>": [{"行\u2028尾": "\u2029&<>\\u0026\n\""}, Number("1e+04"), -0.0]}
+        expected = (r'{"\u003ca\u0026b\u003e":[{"行\u2028尾":"\u2029\u0026\u003c\u003e\\u0026\n\""},'
+                    r'1e+04,-0]}').encode()
+        self.assertEqual(encode(data), expected)
+        self.assertEqual(encode(decode(expected)), expected)
+        for invalid in ({"\ud800": 1}, [{"x": "\udfff"}], Number("3&4")):
+            with self.assertRaises(Invalid):
+                encode(invalid)
 
     def test_permutations(self):
         checked = 0
