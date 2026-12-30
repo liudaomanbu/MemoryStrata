@@ -314,6 +314,125 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual([book.raw[r]["device_id"] for r in rows], ["node-batch", "node-batch"])
         self.assertEqual(w.device_id, "node-batch")
 
+    def test_thread_generation_follows_explicit_focus_not_reopened_name(self):
+        from memorystrata.client import Client
+        from memorystrata.journal import parse, stable
+
+        w = self.w
+        w.owner("private", [task("round-old", "active", tid="alpha")], expected=0)
+        a = Client(w, "unit")
+        peer = Client(w, "unit")
+        other = Client(Workspace(w.root), "unit")
+        for c in (a, peer, other):
+            self.addCleanup(c.close)
+        first = a.call({"action": "handoff", "task": "alpha", "level": "private",
+                        "expected_generation": None})
+        self.assertEqual(first, {"status": "absent", "generation": "round-old", "version": None})
+        wrote = a.call({"action": "handoff", "task": "alpha", "level": "private",
+                        "expected_generation": first["generation"], "previous": first["version"],
+                        "content": handoff("verified ordinary step")})
+        self.assertEqual(wrote["status"], "ready")
+        lease = w.root / "runtime" / "threads" / (a.session.thread_id + ".json")
+        self.assertEqual(parse(lease.read_bytes())["generation"], "round-old")
+
+        def workspace_bytes():
+            return {p.relative_to(w.root): p.read_bytes()
+                    for p in w.root.rglob("*") if p.is_file()}
+
+        def check(observer, generation, counts):
+            before = workspace_bytes()
+            board = observer.call({"action": "board", "day": DAY, "level": "private"})
+            rows = observer.call({"action": "tasks", "day": DAY, "level": "private",
+                                  "task": "alpha", "include_runtime": True})
+            self.assertEqual(board["status"], "ready")
+            self.assertEqual(rows["status"], "ready")
+            card = next(r for r in board["tasks"] if r["task"] == "alpha")
+            self.assertEqual((card["generation"], card["active_threads"]), (generation, counts))
+            self.assertEqual((rows["items"][0]["generation"], rows["items"][0]["active_threads"]),
+                             (generation, counts))
+            self.assertEqual(workspace_bytes(), before)
+            return board
+
+        for observer in (peer, other):
+            check(observer, "round-old", [a.session.thread_id])
+        owner = Workspace(w.root)
+        owner.owner("private", [task("finished", "completed", "round-old", tid="alpha", confirm=True)],
+                    expected=1)
+        owner.owner("private", [task("round-new", "active", "finished", tid="alpha", reopen=True)],
+                    expected=2)
+        self.assertFalse(list((w.root / "work").iterdir()))
+        for observer in (peer, other):
+            board = check(observer, "round-new", [])
+            stale = next(t for t in board["threads"] if t["thread_id"] == a.session.thread_id)
+            self.assertEqual(stale["generation"], "round-old")
+        # Ordinary board refresh and a note update are not an explicit refocus.
+        a.call({"action": "board", "day": DAY, "level": "private"})
+        a.call({"action": "board", "day": DAY, "level": "private", "note": "waiting"})
+        self.assertEqual(parse(lease.read_bytes())["generation"], "round-old")
+        check(peer, "round-new", [])
+        check(other, "round-new", [])
+
+        # An ordinary incomplete synthetic lease is not evidence of the new
+        # generation. Read-only observation does not rewrite or repair it.
+        record = parse(lease.read_bytes())
+        del record["generation"]
+        lease.write_bytes(stable(record))
+        stale = next(t for t in check(other, "round-new", [])["threads"]
+                     if t["thread_id"] == a.session.thread_id)
+        self.assertIsNone(stale["generation"])
+        self.assertNotIn("generation", parse(lease.read_bytes()))
+
+        focused = a.call({"action": "board", "day": DAY, "level": "private", "task": "alpha"})
+        self.assertEqual(focused["self"]["generation"], "round-new")
+        for observer in (peer, other):
+            check(observer, "round-new", [a.session.thread_id])
+        cleared = a.call({"action": "board", "day": DAY, "clear_focus": True})
+        self.assertIsNone(cleared["self"]["generation"])
+        self.assertIsNone(cleared["self"]["task"])
+        self.assertFalse(lease.exists())
+        for observer in (peer, other):
+            check(observer, "round-new", [])
+
+    def test_focus_generation_does_not_cross_scope_or_level(self):
+        from memorystrata.client import Client
+        from memorystrata.journal import parse
+
+        # Both partitions are ordinary, explicitly authorized synthetic data.
+        cfg = default_config("unit")
+        cfg["levels"] = ["public", "private"]
+        cfg["scopes"] = {"unit": "public", "other": "private"}
+        cfg["profiles"]["local"]["scopes"] = ["unit", "other"]
+        w = Workspace.create(self.w.root.parent / "scoped", cfg)
+        w.owner("public", [task("open-one", "active", tid="alpha")], expected=0)
+        w.owner("private", [task("private-one", "active", tid="alpha"),
+                            task("other-one", "active", tid="alpha", scope="other")], expected=0)
+        a, b, peer = Client(w, "unit"), Client(w, "unit"), Client(Workspace(w.root), "unit")
+        other = Client(Workspace(w.root), "other")
+        for c in (a, b, peer, other):
+            self.addCleanup(c.close)
+        first = a.call({"action": "board", "day": DAY, "task": "alpha", "level": "public"})
+        self.assertEqual(first["self"]["generation"], "open-one")
+        second = b.call({"action": "board", "day": DAY, "task": "alpha", "level": "private"})
+        self.assertEqual(second["self"]["generation"], "private-one")
+        board = peer.call({"action": "board", "day": DAY})
+        self.assertEqual({x["level"]: x["active_threads"] for x in board["tasks"]},
+                         {"public": [a.session.thread_id], "private": [b.session.thread_id]})
+        self.assertEqual(other.call({"action": "board", "day": DAY})["tasks"][0]["active_threads"], [])
+        # A note-only change at another level must not inherit the old
+        # task identity. A same-name task isn't an implicit refocus.
+        switched = a.call({"action": "board", "day": DAY, "level": "private", "note": "checking"})
+        self.assertIsNone(switched["self"]["task"])
+        self.assertIsNone(switched["self"]["generation"])
+        scoped = w.touch_thread(b.session, "other", level="private", note="switching")
+        self.assertIsNone(scoped["task"])
+        self.assertIsNone(scoped["generation"])
+        self.assertEqual(other.call({"action": "board", "day": DAY})["tasks"][0]["active_threads"], [])
+        self.assertEqual({x["level"]: x["active_threads"]
+                          for x in peer.call({"action": "board", "day": DAY})["tasks"]},
+                         {"public": [], "private": []})
+        self.assertIsNone(parse((w.root / "runtime" / "threads" /
+                                (b.session.thread_id + ".json")).read_bytes())["generation"])
+
     def test_config_change_and_freeze(self):
         with self.assertRaises(FileExistsError):
             Workspace.create(self.w.root, self.w.config)

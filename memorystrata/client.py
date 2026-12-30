@@ -13,7 +13,7 @@ from .recall import Lexicon, Navigator
 from .security import DENIED, PENDING, highest, rank, screen
 from .tasks import status
 from .wire import Invalid, require, sha
-from .workspace import _UNSELECTED, locked
+from .workspace import _UNSELECTED, _threads_by_focus, locked
 
 SCHEMA = {
     "start": ("day", "required lines budget task task_mode",
@@ -390,9 +390,7 @@ class Client:
             require(type(include_all) is bool and type(include_runtime) is bool, "invalid task flags")
             by_task = {}
             if include_runtime:
-                for th in self.w._visible_threads_unlocked(s, scope, {level}):
-                    if th.get("task"):
-                        by_task.setdefault(th["task"], []).append(th["thread_id"])
+                by_task = _threads_by_focus(scope, self.w._visible_threads_unlocked(s, scope, {level}))
             items = []
             for (domain, tid), task in book.tasks.items():
                 if domain != scope or ("task" in a and tid != a["task"]):
@@ -413,7 +411,7 @@ class Client:
                         row["checkpoint"] = self.w._checkpoint_meta_unlocked(
                             s, level, scope, tid, task["generation"],
                         )
-                        row["active_threads"] = by_task.get(tid, [])
+                        row["active_threads"] = by_task.get((scope, level, tid, task["generation"]), [])
                     items.append(row)
         if not g._current(stamp) or not g._live(s, scope):
             return PENDING.copy()
