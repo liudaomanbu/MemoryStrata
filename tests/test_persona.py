@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from io import BytesIO
+import os
 from pathlib import Path
 import stat
 import subprocess
@@ -16,6 +17,109 @@ from memorystrata import persona
 from memorystrata.client import Client
 from memorystrata.wire import Invalid, Stale
 from memorystrata.workspace import Workspace, default_config
+
+
+def _run_noninteractive(*args, **kwargs):
+    """Keep the ordinary test Git/CLI subprocesses out of the Windows UI."""
+    if os.name == "nt":
+        kwargs["creationflags"] = kwargs.get("creationflags", 0) | subprocess.CREATE_NO_WINDOW
+    return subprocess.run(*args, **kwargs)
+
+
+class PersonaSubprocessTests(unittest.TestCase):
+    def setUp(self):
+        self.cdir = Path(self.enterContext(TemporaryDirectory())) / "cabin"
+        self.cdir.mkdir()
+        (self.cdir / ".git").mkdir()
+
+    def test_git_cabin_platform_preserves_exact_arguments(self):
+        environ = {"PATH": "synthetic-path", "TMP": "synthetic-temp", "IGNORED": "fixture"}
+        expected_env = {
+            "PATH": "synthetic-path", "TMP": "synthetic-temp",
+            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_ATTR_NOSYSTEM": "1", "GIT_NO_REPLACE_OBJECTS": "1",
+            "GIT_TERMINAL_PROMPT": "0",
+        }
+        resolved = str(self.cdir.resolve())
+        config = [
+            "git", "-c", "core.hooksPath=" + os.devnull,
+            "-c", "core.attributesFile=" + os.devnull,
+            "-c", "core.autocrlf=false", "-c", "core.safecrlf=false",
+            "-c", "commit.gpgsign=false", "-c", "user.name=MemoryStrata",
+            "-c", "user.email=synthetic@example.invalid",
+        ]
+        flag = 0x08000000
+        for platform in ("nt", "posix"):
+            for init, args in ((True, ("init", "--quiet")), (False, ("status", "--porcelain"))):
+                with self.subTest(platform=platform, init=init):
+                    expected_kwargs = dict(env=expected_env, capture_output=True, check=True,
+                                           timeout=60, cwd=resolved)
+                    if platform == "nt":
+                        expected_kwargs["creationflags"] = flag
+                    with (patch.object(persona, "os", SimpleNamespace(name=platform, environ=environ,
+                                                                        devnull=os.devnull)),
+                          patch.object(subprocess, "CREATE_NO_WINDOW", flag, create=True),
+                          patch.object(subprocess, "run", return_value=SimpleNamespace(stdout=b"fixture")) as run):
+                        self.assertEqual(persona._git_cabin(self.cdir, *args, init=init), b"fixture")
+                    run.assert_called_once_with(config + ([] if init else ["-C", resolved]) + list(args),
+                                                **expected_kwargs)
+
+    def test_test_subprocess_wrapper_keeps_git_and_cli_parameters(self):
+        flag = 0x08000000
+        for platform in ("nt", "posix"):
+            for command, kwargs in (
+                (["git", "status"], dict(capture_output=True, text=True, encoding="utf-8", check=True)),
+                ([sys.executable, "-m", "memorystrata"], dict(cwd=self.cdir, capture_output=True, timeout=30)),
+                ([sys.executable, "-m", "memorystrata"], dict(cwd=self.cdir, capture_output=True, timeout=60,
+                                                            creationflags=0x00000200)),
+            ):
+                with self.subTest(platform=platform, kwargs=kwargs):
+                    expected = dict(kwargs)
+                    if platform == "nt":
+                        expected["creationflags"] = expected.get("creationflags", 0) | flag
+                    response = SimpleNamespace(stdout=b"fixture")
+                    with (patch(f"{__name__}.os", SimpleNamespace(name=platform)),
+                          patch.object(subprocess, "CREATE_NO_WINDOW", flag, create=True),
+                          patch.object(subprocess, "run", return_value=response) as run):
+                        self.assertIs(_run_noninteractive(command, **kwargs), response)
+                    run.assert_called_once_with(command, **expected)
+
+    def test_successful_commit_then_failed_head_reply_is_not_retried(self):
+        # Only the process call sequence is simulated; no actual Git or cabin
+        # write, real interruption, or recovery operation is performed.
+        cabin = {"persona_id": "fixture", "level": "private", "self_core": "", "owner_wishes": "",
+                 "episodes": [], "recent_fluid": [], "consolidated_motifs": [], "carrier_log": []}
+        flag = 0x08000000
+        for platform in ("nt", "posix"):
+            for failure in (subprocess.CalledProcessError(1, ["git", "rev-parse"]),
+                            subprocess.TimeoutExpired(["git", "rev-parse"], 60)):
+                with self.subTest(platform=platform, failure=type(failure).__name__):
+                    with (patch.object(persona, "os", SimpleNamespace(name=platform, environ={},
+                                                                        devnull=os.devnull)),
+                          patch.object(persona, "_ensure_private_dir"),
+                          patch.object(persona, "_atomic_json"),
+                          patch.object(persona, "_atomic_bytes"),
+                          patch.object(subprocess, "CREATE_NO_WINDOW", flag, create=True),
+                          patch.object(subprocess, "run", side_effect=[SimpleNamespace(stdout=b""),
+                                                                       SimpleNamespace(stdout=b""),
+                                                                       failure]) as run):
+                        with self.assertRaisesRegex(Invalid, r"^persona Git operation failed: rev-parse$"):
+                            persona._persist_cabin_unlocked(self.cdir, cabin, commit_message="fixture")
+                    resolved = str(self.cdir.resolve())
+                    calls = run.call_args_list
+                    self.assertEqual(len(calls), 3)
+                    operations = [call.args[0][call.args[0].index("-C") + 2:] for call in calls]
+                    self.assertEqual(operations, [["add", "--", *persona._CABIN_VIEW_FILES],
+                                                  ["commit", "--quiet", "--allow-empty", "-m", "fixture"],
+                                                  ["rev-parse", "--verify", "HEAD"]])
+                    for call in calls:
+                        self.assertEqual(call.kwargs["cwd"], resolved)
+                        self.assertTrue(call.kwargs["check"])
+                        self.assertEqual(call.kwargs["timeout"], 60)
+                        if platform == "nt":
+                            self.assertEqual(call.kwargs["creationflags"], flag)
+                        else:
+                            self.assertNotIn("creationflags", call.kwargs)
 
 
 class PersonaCabinTests(unittest.TestCase):
@@ -118,7 +222,7 @@ class PersonaCabinTests(unittest.TestCase):
                     )
 
         # Git working tree inside the white-box cabin must remain 100% clean.
-        git_status = subprocess.run(
+        git_status = _run_noninteractive(
             ["git", "-C", str(cdir), "status", "--porcelain"],
             capture_output=True,
             text=True,
@@ -126,7 +230,7 @@ class PersonaCabinTests(unittest.TestCase):
             check=True,
         )
         self.assertEqual(git_status.stdout.strip(), "")
-        git_log = subprocess.run(
+        git_log = _run_noninteractive(
             ["git", "-C", str(cdir), "log", "--oneline"],
             capture_output=True,
             text=True,
@@ -935,7 +1039,7 @@ class PersonaCabinTests(unittest.TestCase):
         wishes_path.write_text("相处时直话直说，保持各自的棱角。\n", encoding="utf-8")
 
         def cli(*args: str) -> dict:
-            proc = subprocess.run(
+            proc = _run_noninteractive(
                 [sys.executable, "-m", "memorystrata", "persona", *args],
                 cwd=Path(__file__).resolve().parents[1],
                 capture_output=True,
@@ -2183,7 +2287,7 @@ class PersonaCabinTests(unittest.TestCase):
         cli_input.write_bytes(raw)
 
         def cli(*args):
-            proc = subprocess.run(
+            proc = _run_noninteractive(
                 [sys.executable, "-m", "memorystrata", "persona", *args,
                  "--home", str(self.home), "--id", "companion-a"],
                 cwd=Path(__file__).resolve().parents[1],
