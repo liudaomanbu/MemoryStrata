@@ -1,6 +1,6 @@
 # 密级与渠道根模型规范
 
-> **状态：已拍板正式根规范（2026-12-29 仓库所有者拍板定案，[#381](https://github.com/liudaomanbu/MemoryStrata/issues/381)）。** 本文定义 MemoryStrata 保密隔离、逻辑密级档位与三类接触渠道的统一根模型，并与[架构蓝图 v2.10.25](blueprint/architecture-blueprint-v2.10.25.md)（第四章轴 3、第五章边界五、第八章、第十二章）、[架构总纲](architecture.md)及 [access.md](access.md) 保持同步。
+> **状态：已拍板正式根规范（2026-12-29 仓库所有者拍板定案，[#381](https://github.com/liudaomanbu/MemoryStrata/issues/381)）。** 本文定义 MemoryStrata 保密隔离、逻辑密级档位与三类接触渠道的统一根模型，作为[安全根模型规范](security-model.md)（[#385](https://github.com/liudaomanbu/MemoryStrata/issues/385)）在保密（`ConfOK`）维度的核心实例，并与[架构蓝图 v2.10.25](blueprint/architecture-blueprint-v2.10.25.md)（第四章轴 3、第五章边界五、第八章、第十二章）、[架构总纲](architecture.md)及 [access.md](access.md) 保持同步。
 >
 > **代码基线诚实分层（防账实不符）**：截至 `main` 现行 `v1` 代码实现（`memorystrata/wire.py`、`security.py`、`workspace.py`、`access.py`、`persona.py`），运行时仍为固定四档词表（`public < private < sensitive < restricted`）、标量水位 `Broker` 与“每启用密级一个物理裸 Git 仓”。本文定义的五档可编辑预设、稳定 `tier_id`、逻辑档与物理保护区多对一解耦、完整路线匹配及策略 3 有限预授权派生均属**已获所有者拍板的目标根规范**，按 [AGENTS.md §3.10](../AGENTS.md) 待后续统一端到端落码替换，不将目标规范冒充当前已交付代码。
 
@@ -54,7 +54,7 @@
 
 ### 2.2 不属于“保密”的正交问题（严禁混入密级档位）
 
-“权限”一词在日常语境中常同时混指“数据能不能给某渠道看”与“AI 能不能干某件事”。根模型将以下四类非保密机制严格剥离，各自独立守门、正交叠加：
+“权限”一词在日常语境中常同时混指“数据能不能给某渠道看”与“AI 能不能干某件事”。根模型将以下四类非保密机制严格剥离，并由上位[安全根模型规范](security-model.md)（[#385](https://github.com/liudaomanbu/MemoryStrata/issues/385)，`HardOK ∧ LiveOK ∧ ConfOK ∧ EvidenceOK ∧ AuthorityOK`）统一承接完整性控制依赖（`K_i`）、内部 `1 + N` 主体归因（`OwnerTurnReceipt` 与外挂证明）、动作执行授权、外部供应链引入与局部失效恢复，各自独立守门、正交叠加：
 
 | 正交维度 | 职责归属 | 与保密根模型的接口边界 |
 | :--- | :--- | :--- |
