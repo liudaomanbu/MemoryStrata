@@ -226,6 +226,7 @@ def startup(client, day, *, required=(), lines=8, budget=4096, task=None, task_m
         found = client.nav.recall(s, scope, day, required=required, lines=1000, budget=1048576,
                                   _startup_view=(books, heads, proof),
                                   **{**navigation, "half_life": None})
+        recall_level = s.taint
     finally:
         s.taint = baseline
     visible_level_set = {lvl for lvl, _ in visible_books}
@@ -242,6 +243,20 @@ def startup(client, day, *, required=(), lines=8, budget=4096, task=None, task_m
         return PENDING.copy()
     if found["status"] == "budget_exceeded":
         return over_budget()
+    if found["status"] == "pending" and found.get("reason"):
+        # Recall marks verify_change as delivered. A precision notice
+        # has no value level or key, so locate its first dependency in
+        # recall order using the pinned books, without another replay.
+        if found["reason"] == "time_precision_required":
+            for anchor in sorted(required):
+                if g._resolve(s, books, scope, anchor, day)[0] == found:
+                    recall_level = highest(baseline, g._route(books, scope, anchor)[-1])
+                    break
+            else:
+                return PENDING.copy()
+        if not view_current():
+            return PENDING.copy()
+        s.taint = recall_level
     if found["status"] != "selected":
         return found
     if exact_task and not task_rows:
