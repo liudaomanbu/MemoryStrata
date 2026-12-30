@@ -15,6 +15,109 @@ def skill(name, body="普通合成技能说明。"):
     return f"---\nname: {name}\ndescription: 合成说明。\n---\n{body}\n"
 
 
+class HookRegistryPreflightTests(unittest.TestCase):
+    """Ordinary isolated registered routes; no actual listener or host event."""
+    def setUp(self):
+        from memorystrata.engine_service import register_binding
+        from memorystrata.workspace import Workspace, default_config
+        self.home = Path(self.enterContext(TemporaryDirectory())) / "vault"
+        self.workspace = Workspace.create(self.home, default_config("fixture-a"))
+        register_binding(self.home, binding_id="fixture-binding", host="codex",
+                         scope="fixture-a", auto_capture=True)
+
+    def _emit(self, frame, **changes):
+        from io import BytesIO
+        from types import SimpleNamespace
+        from memorystrata.engine_cli import run_cli
+        args = SimpleNamespace(**{
+            "command": "hook-emit", "host": "codex", "home": self.home,
+            "binding_id": "fixture-binding", "scope": "fixture-a", **changes,
+        })
+        output = BytesIO()
+        code = run_cli(args, stream=BytesIO(json.dumps(frame).encode("utf-8")), output=output)
+        self.assertEqual(output.getvalue().count(b"\n"), 1)
+        return code, json.loads(output.getvalue())
+
+    @staticmethod
+    def _input(turn="fixture-turn-a", text="Fictional normal input."):
+        return {"hook_event_name": "UserPromptSubmit", "session_id": "fictional-session",
+                "turn_id": turn, "prompt": text}
+
+    def test_registered_hook_preflight_busy_does_not_send(self):
+        from unittest.mock import patch
+        from memorystrata import engine_cli, engine_service
+        for reason in ("timeout", "busy"):
+            with (
+                self.subTest(reason=reason),
+                patch.object(engine_service, "_lock",
+                             side_effect=engine_service.EngineUnavailable(reason)),
+                patch.object(engine_cli, "_request") as send,
+            ):
+                self.assertEqual(self._emit(self._input()), (1, {"status": "busy"}))
+                send.assert_not_called()
+        self.assertTrue(engine_service.binding_registered(
+            self.home, "fixture-binding", host="codex", scope="fixture-a"))
+
+    def test_hook_absence_mismatch_and_unreadable_are_distinct(self):
+        from unittest.mock import patch
+        from memorystrata import engine_cli, engine_service
+        # Real ordinary metadata mismatch, never a business RPC.
+        with patch.object(engine_cli, "_request") as send:
+            absent = (1, {"status": "unavailable", "reason": "trusted_native_binding_required"})
+            self.assertEqual(self._emit(self._input(), binding_id="not-listed"), absent)
+            self.assertEqual(self._emit(self._input(), scope="other"), absent)
+            # Startup shape is shared by these ordinary synthetic dialects.
+            startup = {"hook_event_name": "SessionStart", "source": "startup",
+                       "session_id": "fictional-session"}
+            self.assertEqual(self._emit(startup, host="claude-code"), absent)
+            with patch.object(engine_service, "_registry", side_effect=OSError("fictional diagnostic")):
+                self.assertEqual(self._emit(self._input()),
+                                 (1, {"status": "unavailable", "reason": "engine_unavailable"}))
+            send.assert_not_called()
+
+    def test_hook_unknown_request_result_is_not_replayed(self):
+        from contextlib import nullcontext
+        from unittest.mock import Mock, patch
+        from memorystrata import engine_service
+        # Only a mocked request result is unknown: there is no transport or
+        # publication here, and the CLI cannot infer a receipt or retry.
+        client = Mock()
+        client.request.side_effect = engine_service.EngineUnavailable("timeout")
+        with patch.object(engine_service, "ensure_engine",
+                          return_value=nullcontext(client)) as connect:
+            self.assertEqual(self._emit(self._input()),
+                             (1, {"status": "unavailable", "reason": "engine_unavailable"}))
+            connect.assert_called_once_with(self.home, start=True)
+            client.request.assert_called_once()
+
+    def test_registered_hook_ordinary_turns_reach_serial_dispatch(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from memorystrata import engine_service
+        # Real trusted in-process dispatcher and Git publication. Substitute
+        # only the ordinary client transport; no listener and no concurrency.
+        _, digest = engine_service._program()
+        runtime = engine_service.EngineRuntime(self.home, program_digest=digest)
+        self.addCleanup(runtime.close)
+        client = SimpleNamespace(request=runtime.dispatch)
+        with patch.object(engine_service, "ensure_engine",
+                          side_effect=lambda *a, **kw: nullcontext(client)) as connect:
+            startup = {"hook_event_name": "SessionStart", "source": "startup",
+                       "session_id": "fictional-session"}
+            self.assertEqual(self._emit(startup)[0], 0)
+            first = self._input("fixture-turn-a", "Fictional first input.")
+            second = self._input("fixture-turn-b", "Fictional second input.")
+            for frame in (first, second, first):
+                self.assertEqual(self._emit(frame), (0, {"status": "received"}))
+            self.assertEqual(connect.call_count, 4)
+        book = self.workspace.broker.stores["private"].read()
+        self.assertEqual(sum(item["text"] == "Fictional first input."
+                             for item in book.raw.values()), 1)
+        self.assertEqual(sum(item["text"] == "Fictional second input."
+                             for item in book.raw.values()), 1)
+
+
 class EngineCLI(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

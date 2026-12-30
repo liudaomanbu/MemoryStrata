@@ -64,6 +64,52 @@ class EngineServiceTests(unittest.TestCase):
         self.assertEqual(unregister_binding(home, "Example.Binding:1"), {"status": "ready"})
         self.assertFalse(binding_registered(home, "Example.Binding:1"))
 
+    def test_binding_lookup_distinguishes_absence_from_busy(self):
+        # Real ordinary registration and normal successful table reads.
+        # Substitute only the lock result, never contend a real process lock.
+        home = self.workspace.root
+        register_binding(home, binding_id="ordinary", host="codex", scope="unit")
+        self.assertTrue(binding_registered(home, "ordinary", host="codex", scope="unit"))
+        self.assertFalse(binding_registered(home, "not-listed", host="codex", scope="unit"))
+        self.assertFalse(binding_registered(home, "ordinary", host="claude-code", scope="unit"))
+        self.assertFalse(binding_registered(home, "ordinary", host="codex", scope="other"))
+        for code in ("timeout", "busy"):
+            with (
+                self.subTest(code=code),
+                patch.object(engine_service, "_deadline", wraps=_deadline) as deadline,
+                patch.object(engine_service, "_lock",
+                             side_effect=engine_service.EngineUnavailable(code)) as lock,
+                patch.object(engine_service, "_registry") as read_registry,
+            ):
+                with self.assertRaises(engine_service.EngineUnavailable) as raised:
+                    binding_registered(home, "ordinary", host="codex", scope="unit")
+                self.assertEqual(raised.exception.code, code)
+                deadline.assert_called_once_with(10)
+                lock.assert_called_once()
+                read_registry.assert_not_called()
+        # A transient inability to read did not remove the registration.
+        self.assertTrue(binding_registered(home, "ordinary", host="codex", scope="unit"))
+
+    def test_binding_lookup_unreadable_is_fixed_unavailable(self):
+        from memorystrata.wire import Invalid
+        home = self.workspace.root
+        register_binding(home, binding_id="ordinary", host="codex", scope="unit")
+        # Ordinary in-memory failure observations; do not alter registry
+        # bytes, filesystem permissions or a real OS lock.
+        for error in (Invalid("fictional diagnostic"), OSError("fictional diagnostic"),
+                      KeyError("fictional diagnostic"), TypeError("fictional diagnostic")):
+            with (
+                self.subTest(error=type(error).__name__),
+                patch.object(engine_service, "_registry", side_effect=error) as read_registry,
+            ):
+                with self.assertRaises(engine_service.EngineUnavailable) as raised:
+                    binding_registered(home, "ordinary", host="codex", scope="unit")
+                self.assertEqual(raised.exception.code, "unavailable")
+                self.assertEqual(str(raised.exception), "unavailable")
+                self.assertTrue(raised.exception.__suppress_context__)
+                read_registry.assert_called_once()
+        self.assertTrue(binding_registered(home, "ordinary", host="codex", scope="unit"))
+
     def test_owned_ordinary_navigation_read_and_current_check(self):
         # Actual trusted in-process owner chooses the fictional registration;
         # this is NOT a native event receiver or self-signed EventProof.
