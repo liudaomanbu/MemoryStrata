@@ -33,6 +33,9 @@ engine_service
 DOCS = """
 access authority calibration intake journal manual-markdown persona project-api
 project-hooks project-trial recall recovery worker workspace
+health synthesis triage redaction
+semantic-sqlite local-ipc worktree-bind guidance-sync layer1-cache native-plugins
+harness-adapters rules-and-skills local-engine
 """.split()
 APP_FILES = ["LICENSE", "memorystrata/data/late-v3.json"] + [
     f"memorystrata/{module}.py" for module in MODULES]

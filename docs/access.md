@@ -78,13 +78,13 @@ boundary. A per-user ACL may not exclude a process running as that user.
 
 ### Approved target root model (pending unified `v2` code landing)
 
-The owner-approved Root Confidentiality Model ([confidentiality-model.md](confidentiality-model.md),
+The owner-approved Root Confidentiality Model ([confidentiality-model.md](https://github.com/liudaomanbu/MemoryStrata/blob/90df305973a26d3ad89504fb812a538f240bc1ef/docs/confidentiality-model.md),
 [#381](https://github.com/liudaomanbu/MemoryStrata/issues/381)) splits the two
 conflicting default behaviors inside old four-tier `private` under the
 same-tier consistency criterion, yielding 5 editable logical presets (`public`,
 `mentionable`, `private`, `sensitive`, `restricted`) backed by non-reusable
 `tier_id`s and decoupling three layers aligned 1-to-1 with
-[confidentiality-model.md §4.2](confidentiality-model.md): (1) pure `display`
+[confidentiality-model.md §4.2](https://github.com/liudaomanbu/MemoryStrata/blob/90df305973a26d3ad89504fb812a538f240bc1ef/docs/confidentiality-model.md): (1) pure `display`
 labels and UI order (renaming has zero permission, `policy_epoch`, permit, or
 repo side effects), (2) effective policy and protection constraints (`tier_id` +
 `effective_policy@epoch` + explicit `protection_profile` attributes), evaluating

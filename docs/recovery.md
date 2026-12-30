@@ -23,7 +23,7 @@ rolling back both the kit and the files, nor revoke uncontrolled copies.
    fresh 96-bit nonce per file. No plaintext fallback. Manifest inventory,
    dates and size remain visible to a storage administrator. Encrypt the
    backup volume independently for metadata privacy. Under the approved target
-   Root Confidentiality Model ([confidentiality-model.md](confidentiality-model.md)),
+   Root Confidentiality Model ([confidentiality-model.md](https://github.com/liudaomanbu/MemoryStrata/blob/90df305973a26d3ad89504fb812a538f240bc1ef/docs/confidentiality-model.md)),
    logical disclosure tiers (`tier_id`) map many-to-one onto physical protection
    partitions (`protection_profile`), serialized publication and consistent
    backup snapshots run per physical partition while preserving per-record
