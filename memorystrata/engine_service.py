@@ -17,7 +17,7 @@ from secrets import token_hex
 import stat
 import subprocess
 import sys
-from threading import Event
+from threading import Event, Thread
 from time import monotonic, sleep
 
 from . import harness_plugins, local_ipc
@@ -30,9 +30,11 @@ from .ledger import effective_time
 from .local_engine import LocalEngineCore, NaturalRetirement
 from .security import DENIED, PENDING, highest, rank, screen
 from .wire import Invalid, require, sha
+from .worker import NativeDigest
 from .workspace import Workspace, atomic, locked, profile_for
 
 FORMAT = "memorystrata.engine/1"
+REGISTRY_FORMAT = "memorystrata.engine-bindings/2"
 MAX_REGISTRY = 128
 MAX_CONFIG = 256 * 1024
 MAX_COMPACT_PENDING = 16
@@ -163,8 +165,8 @@ def _write(path, value):
 
 
 def _empty_registry():
-    return {"format": FORMAT, "bindings": {}, "mute_all": False, "muted_scopes": [],
-            "compact_pending": {}}
+    return {"format": REGISTRY_FORMAT, "bindings": {}, "mute_all": False, "muted_scopes": [],
+            "compact_pending": {}, "digests": {}}
 
 
 def _registry(directory):
@@ -172,8 +174,8 @@ def _registry(directory):
         value = _read(directory/"engine-bindings.json")
     except FileNotFoundError:
         return _empty_registry()
-    exact(value, "format bindings mute_all muted_scopes compact_pending")
-    require(value["format"] == FORMAT and type(value["bindings"]) is dict
+    exact(value, "format bindings mute_all muted_scopes compact_pending digests")
+    require(value["format"] == REGISTRY_FORMAT and type(value["bindings"]) is dict
             and len(value["bindings"]) <= MAX_REGISTRY and type(value["mute_all"]) is bool
             and type(value["muted_scopes"]) is list
             and len(value["muted_scopes"]) <= MAX_REGISTRY
@@ -185,6 +187,19 @@ def _registry(directory):
         require(rec["host"] in HOSTS and name(rec["scope"]) and type(rec["generation"]) is str and re.fullmatch(r"[0-9a-f]{32}", rec["generation"])
                 and type(rec["read_enabled"]) is bool and type(rec["auto_capture"]) is bool,
                 "invalid binding")
+    plans = value["digests"]
+    require(type(plans) is dict and plans.keys() <= value["bindings"].keys()
+            and sum(len(p["todo"]) for p in plans.values()) <= 256, "invalid digest grants")
+    for key, plan in plans.items():
+        exact(plan, "epoch authority remaining todo")
+        require(type(plan["epoch"]) is str and re.fullmatch("[0-9a-f]{32}", plan["epoch"])
+                and _HEX.fullmatch(plan["authority"]) and type(plan["remaining"]) is int
+                and 0 <= plan["remaining"] <= 64 and type(plan["todo"]) is dict
+                and len(plan["todo"]) <= 64 and all(re.fullmatch("r-[0-9a-f]{52}", r)
+                    and type(meta) is list and len(meta) == 3 and all(type(x) is str and _HEX.fullmatch(x)
+                    for x in meta[:2]) and (meta[2] is None or type(meta[2]) is str
+                    and re.fullmatch("[0-9a-f]{32}", meta[2]))
+                    for r, meta in plan["todo"].items()), "invalid digest grant")
     pending = value["compact_pending"]
     require(type(pending) is dict and pending.keys() <= value["bindings"].keys()
             and all(ids is None or (type(ids) is list and len(ids) <= MAX_COMPACT_PENDING
@@ -214,6 +229,7 @@ def register_binding(home, *, binding_id, host, scope, read_enabled=True, auto_c
         if prior is not None and {k: v for k, v in prior.items() if k != "generation"} == rec:
             return {"status": "ready"}
         require(prior is not None or len(registry["bindings"]) < MAX_REGISTRY, "binding capacity")
+        registry["digests"].pop(binding_id, None)
         registry["bindings"][binding_id] = {**rec, "generation": token_hex(16)}
         _write(directory/"engine-bindings.json", registry)
     return {"status": "ready"}
@@ -227,8 +243,38 @@ def unregister_binding(home, binding_id):
         registry = _registry(directory)
         if binding_id in registry["bindings"]:
             del registry["bindings"][binding_id]
+            registry["digests"].pop(binding_id, None)
             registry["compact_pending"].pop(binding_id, None)
             _write(directory/"engine-bindings.json", registry)
+    return {"status": "ready"}
+
+
+def configure_native_digest(home, binding_id, attempts):
+    """Local explicit control only, never exposed to the native or model RPC."""
+    require(type(attempts) is int and 0 <= attempts <= 64, "invalid attempt budget")
+    root, directory, _, _ = _private_home(home)
+    w = Workspace(root)
+    with _lock(directory/"engine-registry.lock", _deadline(10)):
+        state = _registry(directory)
+        rec = state["bindings"].get(binding_id)
+        require(rec and rec["auto_capture"], "not a capture binding")
+        if attempts:
+            require(not state["mute_all"] and rec["scope"] not in state["muted_scopes"]
+                    and w.scope_active(rec["scope"]), "inactive scope")
+            client = Client(w, rec["scope"], "digest")
+            try:
+                NativeDigest(client)  # exact profile/endpoint, no model call
+                authority = sha(stable(list(w.owner_authority(rec["scope"]))))
+            finally:
+                client.close()
+            prior = state["digests"].get(binding_id)
+            # Explicitly issued replacement budget, not a silent refill on wake.
+            todo = prior["todo"] if prior and prior["authority"] == authority else {}
+            state["digests"][binding_id] = {"epoch": token_hex(16), "authority": authority,
+                                             "remaining": attempts, "todo": todo}
+        else:
+            state["digests"].pop(binding_id, None)
+        _write(directory/"engine-bindings.json", state)
     return {"status": "ready"}
 
 
@@ -279,6 +325,8 @@ class EngineRuntime:
         self.program_digest = program_digest
         self.workspace = Workspace(root)
         self.core = LocalEngineCore(self.workspace, ttl=300)
+        self._digest_attempt = None
+        self._digest_sync_error = {}
         self._sessions = {}
         self._retired = {}
         self._retired_overflow = False
@@ -303,6 +351,8 @@ class EngineRuntime:
     def _refresh(self):
         prior = self._state
         self._state = _registry(self.runtime)
+        self._digest_sync_error = {k: e for k, e in self._digest_sync_error.items()
+                                   if self._state["digests"].get(k, {}).get("epoch") == e}
         self._last_revoked = False
         for pair, retired in list(self._retired.items()):
             key, native_id = pair
@@ -568,7 +618,10 @@ class EngineRuntime:
             return offer
         if not adapter.offer_current(offer, source=source):
             return {"status": "manual_required"}
-        ticket, reply = self.core.submit_capture(owned.token, offer.capture_id, offer.original, automatic=True)
+        self._admit_original(owned, offer)
+        context = "native-" + sha(stable([key, rec["generation"], native_id]))[:48]
+        ticket, reply = self.core.submit_capture(owned.token, offer.capture_id, offer.original,
+                                                 context=context, automatic=True)
         if ticket is None:
             return reply
         # Bounded serial publication only. The original authority alone may
@@ -579,6 +632,135 @@ class EngineRuntime:
                 return current
             self.core.tick()
         return self.core.result(owned.token, ticket)
+
+    def _admit_original(self, owned, offer):
+        key, rec = owned.binding_id, owned.record
+        plan = self._state["digests"].get(key)
+        if not self._digest_live(key, plan) or not plan["remaining"]:
+            return
+        # Save only a bounded routing intent BEFORE publication. No received
+        # status from this prediction: the worker must find an actual matching
+        # committed raw at this exact receipt under its own grant.
+        c = owned.client
+        with locked(c.w.lockfile), c.gate.lock:
+            level, rid, _ = c.gate._capture_fields(c.session, c.scope, offer.capture_id, offer.original,
+                                                   edition=c.session.profile.edition)
+            if level != "private" or c.gate._access(c.session, c.scope, level):
+                return
+            books, stamp = c.gate._snapshot()
+            if rid in books[level].raw or not c.gate._current(stamp):
+                return  # a replay must not re-admit another incarnation's original
+        if rid not in plan["todo"] and len(plan["todo"]) < 64 and sum(
+                len(p["todo"]) for p in self._state["digests"].values()) < 256:
+            # The last slot is the grant in which a transient failure was
+            # recorded; such an intent waits for a new explicit grant.
+            plan["todo"][rid] = [sha(offer.original.encode()), self._compact_key(owned.native_id), None]
+            self._save_digest()
+
+    def _save_digest(self):
+        _write(self.runtime/"engine-bindings.json", self._state)
+
+    def _digest_live(self, key, plan):
+        rec = self._state["bindings"].get(key)
+        return (plan is not None and rec and rec["auto_capture"] and not self._muted(rec)
+                and self._digest_sync_error.get(key) != plan["epoch"]
+                and not self._paused and not self.shutdown_requested and self.workspace.scope_active(rec["scope"])
+                and sha(stable(list(self.workspace.owner_authority(rec["scope"])))) == plan["authority"])
+
+    @staticmethod
+    def _digest_ready(plan):
+        return next(((rid, meta) for rid, meta in plan["todo"].items()
+                     if meta[2] != plan["epoch"]), None) if plan["remaining"] else None
+
+    def _digest_current(self, state, key, epoch, rid, meta):
+        plan, rec = state["digests"].get(key), state["bindings"].get(key)
+        markers = state["compact_pending"].get(key, [])
+        return (rec and plan and plan["epoch"] == epoch and plan["todo"].get(rid) == meta
+                and markers is not None and meta[1] not in markers and not self._paused
+                and not self.shutdown_requested and not state["mute_all"] and rec["scope"] not in state["muted_scopes"]
+                and self.workspace.scope_active(rec["scope"])
+                and sha(stable(list(self.workspace.owner_authority(rec["scope"])))) == plan["authority"])
+
+    @contextmanager
+    def _digest_send_guard(self, key, epoch, rid, meta):
+        # Serialize final-byte handoff with registration changes, then drop
+        # the guard BEFORE waiting for inference. Never take the core lock.
+        with _lock(self.runtime/"engine-registry.lock", _deadline(5)):
+            require(self._digest_current(_registry(self.runtime), key, epoch, rid, meta),
+                    "digest grant changed")
+            yield
+
+    def _digest_tick(self):
+        # Only the owner dispatcher may select work, debit or commit. A single
+        # bounded background thread returns data, never appends ledger events.
+        attempt = self._digest_attempt
+        if attempt is not None:
+            key, epoch, rid, meta, worker, fingerprint, thread, answer = attempt
+            if thread.is_alive():
+                return
+            self._digest_attempt = None
+            try:
+                plan = self._state["digests"].get(key)
+                if self._digest_current(self._state, key, epoch, rid, meta):
+                    committed = worker.commit_native(rid, meta[0], fingerprint, answer[0], epoch)
+                    if committed == "recorded":
+                        del plan["todo"][rid]
+                        self._save_digest()
+                    elif committed == "await_regrant":
+                        plan["todo"][rid] = [*meta[:2], epoch]
+                        self._save_digest()
+                    # Unconfirmed publication or a changed snapshot needs a
+                    # fresh evaluation, never the old decision. Retain the
+                    # same intent; only explicitly granted attempts apply.
+            finally:
+                worker.client.close()
+            return
+        for key, plan in self._state["digests"].items():
+            ready = self._digest_ready(plan)
+            if ready is None or not self._digest_live(key, plan):
+                continue
+            rid, meta = ready
+            epoch = plan["epoch"]
+            if not self._digest_current(self._state, key, epoch, rid, meta):
+                del plan["todo"][rid]
+                self._save_digest()
+                return
+            client = None
+            try:
+                client = Client(self.workspace, self._state["bindings"][key]["scope"], "digest")
+                worker = NativeDigest(client, send_guard=lambda: self._digest_send_guard(key, epoch, rid, meta))
+                prepared = worker.prepare(rid, meta[0])
+                if prepared is None:
+                    del plan["todo"][rid]  # never captured, settled, or no longer admitted
+                    self._save_digest()
+                    client.close()
+                    return
+                if worker.failed_in_grant(rid, prepared, epoch):
+                    # The Git event may have survived a stop before updating
+                    # the advisory registry; still wait for an explicit grant.
+                    plan["todo"][rid] = [*meta[:2], epoch]
+                    self._save_digest()
+                    client.close()
+                    return
+                plan["remaining"] -= 1  # crash cannot mint another attempt
+                self._save_digest()
+                answer = []
+                def evaluate():
+                    try:
+                        answer.append(worker.evaluate(rid, prepared))
+                    except Exception:
+                        answer.append({"outcome": "degraded", "claims": [], "reason": "processor_failed",
+                                       "retry": "after authorized processor recovery"})
+                thread = Thread(target=evaluate, name="native-digest", daemon=True)
+                self._digest_attempt = (key, epoch, rid, meta, worker, prepared[2], thread, answer)
+                thread.start()
+                return
+            except Exception:
+                self._digest_attempt = None
+                self._digest_sync_error[key] = epoch
+                if client is not None:
+                    client.close()
+                raise
 
     def _ordinary(self, body):
         exact(body, "op binding session request", "host scope")
@@ -619,6 +801,13 @@ class EngineRuntime:
                 (values.add if muted else values.discard)(scope)
                 require(len(values) <= MAX_REGISTRY, "too many scopes")
                 self._state["muted_scopes"] = sorted(values)
+            if muted:
+                # Mute invalidates outstanding grants, even if later unmuted.
+                # No draft replay; already published originals are untouched.
+                for key in list(self._state["digests"]):
+                    if scope is None or self._state["bindings"][key]["scope"] == scope:
+                        plan = self._state["digests"][key]
+                        plan.update(epoch=token_hex(16), todo={})
             _write(self.runtime/"engine-bindings.json", self._state)
             for owned in self._sessions.values():
                 self.core.mute_capture(owned.token, self._muted(owned.record))
@@ -626,6 +815,9 @@ class EngineRuntime:
         if action == "hold_workspace":
             exact(body, "op action")
             self._paused = True
+            for plan in self._state["digests"].values():
+                plan.update(epoch=token_hex(16), todo={})
+            self._save_digest()
             reply = self.core.hold_workspace()
             self._sessions.clear()
             self._retired.clear()
@@ -662,7 +854,9 @@ class EngineRuntime:
             pass
         return {"status": "ready", "program_digest": self.program_digest, "vault_scope": "private",
                 "published_commit_oid": oid, "active_sessions": state["active_sessions"],
-                "queue_depth": state["queue_depth"], "digest_pending": state["digest_pending"],
+                "queue_depth": state["queue_depth"], "digest_pending": bool(state["digest_pending"] or
+                    self._digest_attempt or any(self._digest_ready(p) and self._digest_live(k, p)
+                        for k, p in self._state["digests"].items())),
                 "capture_muted": self._state["mute_all"] or bool(self._state["muted_scopes"]),
                 "workspace_paused": self._paused or not self.workspace.active(), "revoked": self._last_revoked,
                 "work_paused": state["work_paused"] or bool(self._task_pauses),
@@ -692,7 +886,12 @@ class EngineRuntime:
     def tick(self):
         with _lock(self.runtime/"engine-registry.lock", _deadline(5)):
             self._refresh()
-            return self.core.tick()
+            reply = self.core.tick()
+            try:
+                self._digest_tick()
+            except (Invalid, OSError, KeyError, TypeError, ValueError):
+                return {"status": "pending", "reason": "digest_unavailable"}
+            return reply
 
     def may_stop(self, *, idle_seconds):
         with _lock(self.runtime/"engine-registry.lock", _deadline(5)):
@@ -700,11 +899,20 @@ class EngineRuntime:
             state = self.core.runtime_state()
             if state["cleanup_unconfirmed"]:
                 return False
+            if self._digest_attempt is not None:
+                return False
+            if not self.shutdown_requested and any(self._digest_ready(p) and self._digest_live(k, p)
+                    for k, p in self._state["digests"].items()):
+                return False
             if self.shutdown_requested:
                 return state["queue_depth"] == 0 and not state["digest_pending"]
             return self.core.idle_ready(idle_seconds)
 
     def close(self):
+        self.shutdown_requested = True
+        if self._digest_attempt is not None:
+            self._digest_attempt[4].client.close()
+            self._digest_attempt = None
         return self.core.close()
 
 

@@ -33,6 +33,582 @@ def owner_fact(workspace):
         expected=0)
 
 
+class NativeDigestTests(unittest.TestCase):
+    """Ordinary synthetic vault; substitute the model response, not the ledger."""
+    A = "自 2025-04-01 起，演示包离线时用青色标签，联网时除外，橙色仅为备选。"
+    B = "演示包的标签规则是什么？"
+    C = "自 2025-04-02 起，演示包离线时改用紫色标签，联网时除外。"
+    KEY = "demo.label"
+
+    def setUp(self):
+        from memorystrata.worker import LocalModel, target
+        self.home = Path(self.enterContext(TemporaryDirectory())) / "vault"
+        cfg = default_config("unit")
+        cfg["profiles"]["digest"] = {**cfg["profiles"]["local"], "model": "fixture",
+            "process": True, "collect": False, "raw_access": False, "loopback_port": 17700}
+        cfg["destinations"][target(17700)] = "private"
+        Workspace.create(self.home, cfg)
+        register_binding(self.home, binding_id="native-a", host="codex", scope="unit", auto_capture=True)
+        self.calls, self.answers, self.barrier = [], {}, None
+        def exchange(model, instruction, payload, shape, **opts):
+            raw = payload["current"]
+            self.calls.append(raw)
+            if self.barrier:
+                entering, release = self.barrier
+                entering.set()
+                if not release.wait(5):
+                    raise AssertionError("synthetic processor timed out")
+            if opts.get("max_tokens") == 48:
+                return {"verdict": "non_decision" if raw == self.B else "unresolved"}
+            if raw in self.answers:
+                return self.answers[raw]
+            if raw not in (self.A, self.C):
+                return {"outcome": "ok", "claims": []}
+            return {"outcome": "ok", "claims": [{"anchor": self.KEY, "kind": "state",
+                "fragment": raw, "value": raw, "qualifiers": ["离线时", "联网时除外"],
+                "effective_basis": "explicit_date", "when": raw[2:12]}]}
+        self.real_exchange = LocalModel._exchange
+        self.enterContext(patch.object(LocalModel, "_exchange", exchange))
+        self.restart()
+
+    def restart(self):
+        if hasattr(self, "rt"):
+            self.rt.close()
+        self.rt = EngineRuntime(self.home, program_digest="0"*64)
+        self.addCleanup(self.rt.close)
+
+    def event(self, sid, text=None, turn="turn-1"):
+        obj = {"hook_event_name": "SessionStart", "source": "startup"} if text is None else {
+            "hook_event_name": "UserPromptSubmit", "prompt": text, "turn_id": turn}
+        return self.rt.dispatch({"op": "session_start" if text is None else "capture", "day": "2025-04-03",
+            "binding": "native-a", "event": {**obj, "session_id": sid}})
+
+    def op(self, sid, op, **req):
+        return self.rt.dispatch({"op": op, "binding": "native-a", "session": sid, "request": req})
+
+    def read(self, key):
+        return self.op("b", "read", anchor=key, day="2025-04-03")
+
+    def finish(self):
+        self.rt.tick()
+        job = self.rt._digest_attempt
+        self.assertIsNotNone(job)
+        job[-2].join(5)
+        self.assertFalse(job[-2].is_alive())
+        self.rt.tick()
+
+    def book(self):
+        return self.rt.workspace.broker.stores["private"].read()
+
+    def grant(self, n):
+        return engine_service.configure_native_digest(self.home, "native-a", n)
+
+    def test_ordinary_end_to_end(self):
+        self.grant(4)
+        self.event("a")
+        rid = self.event("a", self.A)["receipt"]
+        self.assertEqual(self.event("a", self.A)["receipt"], rid)
+        self.restart()
+        self.finish()
+        book = self.book()
+        rows = [r for r in book.claims.values() if r["receipt"] == rid]
+        self.assertEqual([(r["anchor"], r["when"], r["value"]) for r in rows],
+                         [(self.KEY, "2025-04-01", self.A)])
+        self.assertEqual(self.calls, [self.A])
+        cid = rows[0]["id"]
+        from memorystrata.operator import operate
+        params = {"anchor": self.KEY, "when": "2025-04-01"}
+        ticket = operate(self.rt.workspace, "unit", {"action": "review", **params})["ticket"]
+        self.assertEqual(operate(self.rt.workspace, "unit", {"action": "decide", **params, "ticket": ticket,
+             "choose": cid, "reason": "independently checked fictional original"})["status"], "recorded")
+        navigation = self.event("b")
+        import json
+        anchors = [row["anchor"] for line in navigation["text"].splitlines() if "{" in line
+                   for row in [json.loads(line[line.index("{"):])] if "anchor" in row]
+        self.assertEqual(len(anchors), 1)
+        observed_key = anchors[0]
+        # B was not handed A's answer or a pin. Discover the key in the
+        # actual new-session navigation before doing the ordinary fresh read.
+        self.event("b", self.B)
+        self.assertEqual(self.read(observed_key)["status"], "pending")
+        self.finish()
+        current = self.read(observed_key)
+        self.assertEqual((current["status"], current["value"]), ("ready", self.A))
+        self.assertEqual(self.op("b","check", pin=current["pin"], day="2025-04-03")["status"], "ready")
+        self.event("b", self.C, "turn-2")
+        self.finish()
+        self.assertEqual(self.read(observed_key)["reason"], "verify_change")
+        self.assertNotEqual(self.op("b","check", pin=current["pin"], day="2025-04-03")["status"], "ready")
+        self.assertEqual(len(self.book().raw), 3)
+        r2 = self.event("b", self.B, "turn-3")["receipt"]
+        self.assertEqual(self.book().raw[r2]["text"], self.B)
+        self.assertEqual(len({r for r,raw in self.book().raw.items() if raw["text"] == self.B}), 2)
+        self.assertEqual(len(self.book().raw), 4)
+
+    def test_pending_processor_does_not_block_and_mute_discards_draft(self):
+        from threading import Event
+        self.grant(3)
+        self.event("a")
+        rid = self.event("a", self.A)["receipt"]
+        self.barrier = Event(), Event()
+        entered, release = self.barrier
+        self.rt.tick()
+        thread = self.rt._digest_attempt[-2]
+        try:
+            self.assertTrue(entered.wait(3))
+            self.assertEqual(self.rt.dispatch({"op": "status"})["status"], "ready")
+            self.assertEqual(self.op("a","read", anchor=self.KEY, day="2025-04-03")["status"], "pending")
+            mute = {"op":"control", "action":"mute_capture", "scope":"unit"}
+            self.assertEqual(self.rt.dispatch({**mute, "muted": True})["status"], "ready")
+            self.assertEqual(self.event("a", self.B, "muted")["reason"], "capture_muted")
+            self.rt.dispatch({**mute, "muted": False})
+        finally:
+            release.set()
+            thread.join(5)
+        self.rt.tick()
+        self.assertEqual(self.book().queue[rid]["status"], "received")
+        self.assertEqual(len(self.book().raw), 1)
+        self.assertFalse(self.book().claims)
+        self.rt.dispatch({"op":"control", "action":"hold_workspace"})
+        self.assertEqual(self.event("a", self.B, "paused")["status"], "denied")
+        self.assertNotEqual(self.op("a","read", anchor=self.KEY, day="2025-04-03")["status"], "ready")
+
+    def test_completed_proposal_rebind_or_changed_neighbor_cannot_write(self):
+        self.grant(2)
+        self.event("a")
+        rid = self.event("a", self.A)["receipt"]
+        self.rt.tick()
+        self.rt._digest_attempt[-2].join(5)
+        self.event("a", self.B, "next")
+        self.rt.tick()  # dispatcher sees new same-session neighbor
+        self.assertEqual(self.book().queue[rid]["status"], "received")
+        self.assertFalse(self.book().claims)
+        self.rt.tick()
+        self.rt._digest_attempt[-2].join(5)
+        unregister_binding(self.home, "native-a")
+        register_binding(self.home, binding_id="native-a", host="codex", scope="unit", auto_capture=True)
+        self.rt.tick()
+        self.assertFalse(self.book().claims)
+        self.restart()
+        self.grant(1)
+        self.rt.tick()
+        self.assertIsNone(self.rt._digest_attempt)
+        self.assertEqual(self.book().queue[rid]["status"], "received")
+
+    def test_processor_exception_retains_fixed_reason_and_paused_work_drops_result(self):
+        from memorystrata.worker import LocalModel
+        self.grant(2)
+        self.event("a")
+        rid = self.event("a", self.B)["receipt"]
+        with patch.object(LocalModel, "_exchange", side_effect=OSError("private fixture diagnostic")):
+            self.finish()
+        self.assertEqual(self.book().queue[rid]["status"], "degraded")
+        self.assertNotIn("private fixture diagnostic", str(self.book().queue[rid]))
+        next_rid = self.event("a", self.A, "turn-2")["receipt"]
+        self.rt.tick()
+        self.assertEqual(self.rt._digest_attempt[2], next_rid)
+        self.rt._digest_attempt[-2].join(5)
+        self.rt.dispatch({"op":"control", "action":"hold_workspace"})
+        self.rt.tick()
+        self.assertEqual(self.book().queue[next_rid]["status"], "received")
+
+    def test_unpublished_pending_retains_exact_receipt_and_remaining_budget(self):
+        self.grant(3)
+        self.event("a")
+        rid = self.event("a", self.A)["receipt"]
+        self.rt.tick()
+        job = self.rt._digest_attempt
+        job[-2].join(5)
+        # Legal Broker response without an appended event, not a real outage.
+        with patch.object(job[4].client.gate, "assess", return_value={"status": "pending"}):
+            self.rt.tick()
+        self.assertEqual(self.book().queue[rid]["status"], "received")
+        self.assertIn(rid, self.rt._state["digests"]["native-a"]["todo"])
+        self.assertEqual(self.rt._state["digests"]["native-a"]["remaining"], 2)
+        self.restart()
+        self.event("a")
+        self.assertEqual(self.event("a", self.A)["receipt"], rid)
+        self.finish()
+        self.assertEqual(self.calls, [self.A, self.A])
+        self.assertNotIn(rid, self.book().queue)
+        self.assertNotIn(rid, self.rt._state["digests"]["native-a"]["todo"])
+        self.assertEqual(self.rt._state["digests"]["native-a"]["remaining"], 1)
+        self.assertEqual(list(self.book().raw), [rid])
+        self.assertEqual(sum(e["op"] == "assess" and e["data"]["receipt"] == rid
+                             for e in self.book().events.values()), 1)
+        self.restart()
+        self.rt.tick()
+        self.assertIsNone(self.rt._digest_attempt)
+
+    def test_unpublished_denied_waits_for_explicit_new_budget(self):
+        self.grant(1)
+        self.event("a")
+        rid = self.event("a", self.A)["receipt"]
+        self.rt.tick()
+        job = self.rt._digest_attempt
+        job[-2].join(5)
+        with patch.object(job[4].client.gate, "assess", return_value={"status": "denied"}):
+            self.rt.tick()
+        self.assertEqual(self.book().queue[rid]["status"], "received")
+        self.restart()
+        self.event("a")
+        self.assertEqual(self.event("a", self.A)["receipt"], rid)
+        self.rt.tick()
+        self.assertIsNone(self.rt._digest_attempt)
+        self.assertEqual(self.calls, [self.A])
+        self.assertIn(rid, self.rt._state["digests"]["native-a"]["todo"])
+        self.assertEqual(self.rt._state["digests"]["native-a"]["remaining"], 0)
+        self.grant(1)
+        self.finish()
+        self.assertEqual(self.calls, [self.A, self.A])
+        self.assertNotIn(rid, self.book().queue)
+        self.assertEqual(list(self.book().raw), [rid])
+        self.assertEqual(sum(e["op"] == "assess" and e["data"]["receipt"] == rid
+                             for e in self.book().events.values()), 1)
+
+    def test_temporary_processor_failure_resumes_only_on_new_grant(self):
+        from unittest.mock import Mock
+        self.grant(3)
+        self.event("a")
+        rid = self.event("a", self.A)["receipt"]
+        conn = Mock()
+        conn.request.side_effect = ConnectionRefusedError("synthetic temporary failure")
+        self._http_attempt(conn)
+        self.assertEqual(self.book().queue[rid]["status"], "degraded")
+        self.assertIn(rid, self.rt._state["digests"]["native-a"]["todo"])
+        self.assertEqual(self.rt._state["digests"]["native-a"]["remaining"], 2)
+        self.restart()
+        self.event("a")
+        self.assertEqual(self.event("a", self.A)["receipt"], rid)
+        for _ in range(3):
+            self.rt.tick()
+        self.assertIsNone(self.rt._digest_attempt)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.rt._state["digests"]["native-a"]["remaining"], 2)
+        self.assertEqual(self.op("a", "read", anchor=self.KEY, day="2025-04-03")["status"], "pending")
+        self.grant(2)
+        self.finish()
+        self.assertEqual(self.calls, [self.A])
+        self.assertNotIn(rid, self.book().queue)
+        self.assertEqual(list(self.book().raw), [rid])
+        assessments = [e["data"]["outcome"] for e in self.book().events.values()
+                       if e["op"] == "assess" and e["data"]["receipt"] == rid]
+        self.assertEqual(sorted(assessments), ["degraded", "ok"])
+        self.assertEqual(self.rt._state["digests"]["native-a"]["remaining"], 1)
+
+    def test_recorded_failure_recovery_does_not_mistake_old_event_for_new_grant(self):
+        from memorystrata.worker import LocalModel, _LocalServiceUnavailable
+        self.grant(3)
+        self.event("a")
+        rid = self.event("a", self.A)["receipt"]
+        with patch.object(LocalModel, "_exchange", side_effect=_LocalServiceUnavailable("unavailable")):
+            self.rt.tick()
+            self.rt._digest_attempt[-2].join(5)
+        # Ordinary durability boundary: allow the authoritative event but
+        # omit its advisory registry update, with no physical fault injection.
+        with patch.object(self.rt, "_save_digest", return_value=None):
+            self.rt.tick()
+        self.assertEqual(self.book().queue[rid]["status"], "degraded")
+        self.restart()
+        self.rt.tick()
+        self.assertIsNone(self.rt._digest_attempt)
+        plan = self.rt._state["digests"]["native-a"]
+        self.assertEqual(plan["todo"][rid][2], plan["epoch"])
+        self.assertEqual(plan["remaining"], 2)
+        self.assertEqual(self.calls, [])
+        self.grant(2)
+        self.rt.tick()
+        job = self.rt._digest_attempt
+        job[-2].join(5)
+        with patch.object(job[4].client.gate, "assess", return_value={"status": "pending"}):
+            self.rt.tick()
+        self.assertEqual(self.book().queue[rid]["status"], "degraded")
+        self.restart()
+        self.finish()
+        self.assertEqual(self.calls, [self.A, self.A])
+        self.assertNotIn(rid, self.book().queue)
+        self.assertEqual(list(self.book().raw), [rid])
+        self.assertEqual(self.rt._state["digests"]["native-a"]["remaining"], 0)
+        self.assertEqual(sum(e["op"] == "assess" and e["data"]["receipt"] == rid
+                             for e in self.book().events.values()), 2)
+
+    def test_transient_recovery_cannot_revive_muted_rebound_or_held_intent(self):
+        from memorystrata.worker import LocalModel, _LocalServiceUnavailable
+        self.event("a")
+        for i, invalidate in enumerate(("mute", "rebind", "hold")):
+            self.grant(3)
+            self.event("a")
+            turn = "failing-" + str(i)
+            rid = self.event("a", self.A, turn)["receipt"]
+            with patch.object(LocalModel, "_exchange", side_effect=_LocalServiceUnavailable("synthetic failure")):
+                self.finish()
+            self.assertEqual(self.book().queue[rid]["status"], "degraded")
+            self.assertIn(rid, self.rt._state["digests"]["native-a"]["todo"])
+            if invalidate == "mute":
+                mute = {"op":"control", "action":"mute_capture", "scope":"unit"}
+                self.rt.dispatch({**mute,"muted":True})
+                self.rt.dispatch({**mute,"muted":False})
+            elif invalidate == "rebind":
+                unregister_binding(self.home, "native-a")
+                register_binding(self.home, binding_id="native-a", host="codex", scope="unit", auto_capture=True)
+            else:
+                self.rt.dispatch({"op":"control", "action":"hold_workspace"})
+                self.assertFalse(self.rt._state["digests"]["native-a"]["todo"])
+                break
+            self.restart()
+            self.grant(3)
+            self.event("a")
+            # No old registration is reconstructed by replay, even if the
+            # original canonical receipt remains independently recoverable.
+            self.event("a", self.A, turn)
+            self.rt.tick()
+            self.assertIsNone(self.rt._digest_attempt)
+            self.assertNotIn(rid, self.rt._state["digests"]["native-a"]["todo"])
+            self.assertEqual(self.book().queue[rid]["status"], "degraded")
+        self.assertEqual(self.calls, [])
+
+    def test_positive_authority_event_recovers_false_pending_ack(self):
+        self.grant(2)
+        self.event("a")
+        rid = self.event("a", self.A)["receipt"]
+        self.rt.tick()
+        job = self.rt._digest_attempt
+        job[-2].join(5)
+        assess = job[4].client.gate.assess
+        def lost_reply(*args, **kwargs):
+            self.assertEqual(assess(*args, **kwargs)["status"], "ok")
+            return {"status": "pending"}
+        with patch.object(job[4].client.gate, "assess", side_effect=lost_reply):
+            self.rt.tick()
+        self.assertNotIn(rid, self.book().queue)
+        self.assertNotIn(rid, self.rt._state["digests"]["native-a"]["todo"])
+        self.restart()
+        self.rt.tick()
+        self.assertIsNone(self.rt._digest_attempt)
+        self.assertEqual(self.calls, [self.A])
+
+    def _http_response(self, data):
+        from http.client import HTTPResponse
+        from io import BytesIO
+        from unittest.mock import Mock
+        sock = Mock()
+        sock.makefile.return_value = BytesIO(data)
+        response = HTTPResponse(sock)
+        response.begin()
+        return response
+
+    def _http_attempt(self, conn):
+        from memorystrata.worker import LocalModel
+        # Actual release check, HTTP exchange and parser. Only the connection
+        # is synthetic; never open a socket, alter ACLs or send a model call.
+        with patch.object(LocalModel, "_exchange", self.real_exchange), patch(
+                "memorystrata.worker.HTTPConnection", return_value=conn):
+            self.finish()
+        self.assertEqual(conn.request.call_count, 1)
+
+    def _valid_model_body(self):
+        import json
+        result = {"outcome": "ok", "claims": [{"anchor": self.KEY, "kind": "state",
+                  "fragment": self.A, "value": self.A, "qualifiers": ["离线时", "联网时除外"],
+                  "effective_basis": "explicit_date", "when": "2025-04-01"}]}
+        return json.dumps({"model": "fixture", "choices": [{"finish_reason": "stop",
+                   "message": {"role": "assistant", "content": json.dumps(result, ensure_ascii=False)}}]},
+                   ensure_ascii=False).encode("utf-8")
+
+    def _http_retry_case(self, failed_response, turn, *, chunked=False):
+        from unittest.mock import Mock
+        self.grant(2)
+        self.event("a")
+        rid = self.event("a", self.A, turn)["receipt"]
+        first = Mock()
+        if isinstance(failed_response, BaseException):
+            first.getresponse.side_effect = failed_response
+        else:
+            first.getresponse.return_value = failed_response
+        self._http_attempt(first)
+        self.assertEqual(self.book().queue[rid]["status"], "degraded")
+        self.assertEqual(self.book().queue[rid]["reason"], "native_processor_unavailable")
+        self.assertIn(rid, self.rt._state["digests"]["native-a"]["todo"])
+        self.assertEqual(self.rt._state["digests"]["native-a"]["remaining"], 1)
+        self.restart()
+        self.event("a")
+        self.assertEqual(self.event("a", self.A, turn)["receipt"], rid)
+        self.rt.tick()
+        self.assertIsNone(self.rt._digest_attempt)
+        self.assertEqual(self.rt._state["digests"]["native-a"]["remaining"], 1)
+        self.grant(1)
+        body = self._valid_model_body()
+        healthy = Mock()
+        if chunked:
+            data = (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                    + format(len(body), "x").encode() + b"\r\n" + body + b"\r\n0\r\n\r\n")
+        else:
+            data = (b"HTTP/1.1 200 OK\r\nContent-Length: " + str(len(body)).encode()
+                    + b"\r\n\r\n" + body)
+        healthy.getresponse.return_value = self._http_response(data)
+        self._http_attempt(healthy)
+        self.assertNotIn(rid, self.book().queue)
+        self.assertNotIn(rid, self.rt._state["digests"]["native-a"]["todo"])
+        self.assertEqual(self.rt._state["digests"]["native-a"]["remaining"], 0)
+        self.assertEqual([row["value"] for row in self.book().claims.values() if row["receipt"] == rid],
+                         [self.A])
+        self.assertEqual(sorted(e["data"]["outcome"] for e in self.book().events.values()
+                                if e["op"] == "assess" and e["data"]["receipt"] == rid),
+                         ["degraded", "ok"])
+
+    def test_truncated_chunked_body_waits_for_new_grant(self):
+        response = self._http_response(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n8\r\nshort")
+        self._http_retry_case(response, "chunk", chunked=True)
+
+    def test_truncated_content_length_cannot_settle_even_with_complete_json(self):
+        body = self._valid_model_body()
+        response = self._http_response(b"HTTP/1.1 200 OK\r\nContent-Length: "
+                + str(len(body)+10).encode() + b"\r\n\r\n" + body)
+        self._http_retry_case(response, "length")
+
+    def test_transient_http_statuses_and_network_errors_wait_for_regrant(self):
+        import errno
+        cases = [(str(code), self._http_response(b"HTTP/1.1 " + str(code).encode()
+                    + b" Temporary\r\nContent-Length: 0\r\n\r\n"))
+                 for code in (408, 429, 503)]
+        cases += [("timeout", TimeoutError("fixture wait")),
+                  ("network-unreachable", OSError(errno.ENETUNREACH, "fixture network"))]
+        for name, failure in cases:
+            with self.subTest(name=name):
+                self._http_retry_case(failure, name)
+
+    def test_http_rejection_and_complete_invalid_response_do_not_regrant(self):
+        import errno
+        from http.client import BadStatusLine
+        from unittest.mock import Mock
+        from memorystrata.worker import MAX_BODY
+        cases = [
+            ("403", self._http_response(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")),
+            ("json", self._http_response(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\noops")),
+            ("oversize", self._http_response(b"HTTP/1.1 200 OK\r\nContent-Length: "
+                    + str(MAX_BODY+1).encode() + b"\r\n\r\n")),
+            ("status", BadStatusLine("fixture not an HTTP response")),
+            ("io", OSError(errno.EIO, "fixture unrelated I/O")),
+        ]
+        for name, failure in cases:
+            with self.subTest(name=name):
+                self.grant(2)
+                self.event("a")
+                rid = self.event("a", self.A, "invalid-"+name)["receipt"]
+                conn = Mock()
+                if isinstance(failure, BaseException):
+                    conn.getresponse.side_effect = failure
+                else:
+                    conn.getresponse.return_value = failure
+                self._http_attempt(conn)
+                self.assertEqual(self.book().queue[rid]["status"], "degraded")
+                self.assertNotEqual(self.book().queue[rid]["reason"], "native_processor_unavailable")
+                self.assertNotIn(rid, self.rt._state["digests"]["native-a"]["todo"])
+                self.assertFalse(any(row["receipt"] == rid for row in self.book().claims.values()))
+                self.restart()
+                self.grant(1)
+                self.rt.tick()
+                self.assertIsNone(self.rt._digest_attempt)
+                self.assertEqual(self.rt._state["digests"]["native-a"]["remaining"], 1)
+        self.assertEqual(self.calls, [])
+
+    def test_permission_error_is_not_a_retryable_transport_failure(self):
+        import errno
+        from unittest.mock import Mock
+        self.grant(2)
+        self.event("a")
+        rid = self.event("a", self.A)["receipt"]
+        conn = Mock()
+        conn.request.side_effect = PermissionError(errno.EACCES, "synthetic refusal")
+        self._http_attempt(conn)
+        self.assertEqual(self.book().queue[rid]["status"], "degraded")
+        self.assertNotIn(rid, self.rt._state["digests"]["native-a"]["todo"])
+        self.assertNotIn("synthetic refusal", str(self.book().queue[rid]))
+        self.restart()
+        self.event("a")
+        self.assertEqual(self.event("a", self.A)["receipt"], rid)
+        self.grant(1)
+        self.rt.tick()
+        self.assertIsNone(self.rt._digest_attempt)
+        self.assertEqual(self.rt._state["digests"]["native-a"]["remaining"], 1)
+        self.assertEqual(self.calls, [])
+
+    def test_invalid_exchange_is_not_a_retryable_service_failure(self):
+        from memorystrata.worker import LocalModel
+        from memorystrata.wire import Invalid
+        self.grant(3)
+        self.event("a")
+        rid = self.event("a", self.A)["receipt"]
+        with patch.object(LocalModel, "_exchange", side_effect=Invalid("synthetic invalid response")):
+            self.finish()
+        self.assertEqual(self.book().queue[rid]["status"], "degraded")
+        self.assertNotIn(rid, self.rt._state["digests"]["native-a"]["todo"])
+        self.grant(2)
+        self.rt.tick()
+        self.assertIsNone(self.rt._digest_attempt)
+        self.assertEqual(self.calls, [])
+
+    def test_recorded_degradation_does_not_consume_another_attempt(self):
+        self.grant(3)
+        self.event("a")
+        rid = self.event("a", self.B)["receipt"]
+        self.answers[self.B] = {"outcome": "degraded", "claims": []}
+        self.finish()
+        self.assertEqual(self.book().queue[rid]["status"], "degraded")
+        self.assertEqual(len(self.calls), 1)
+        self.assertNotIn(rid, self.rt._state["digests"]["native-a"]["todo"])
+        self.restart()
+        self.event("a")
+        self.assertEqual(self.event("a", self.B)["receipt"], rid)
+        self.grant(2)
+        self.rt.tick()
+        self.assertIsNone(self.rt._digest_attempt)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.rt._state["digests"]["native-a"]["remaining"], 2)
+
+    def test_budget_spent_before_processing_not_reissued_on_restart(self):
+        self.grant(1)
+        self.event("a")
+        rid = self.event("a", self.A)["receipt"]
+        self.rt.tick()
+        self.rt._digest_attempt[-2].join(5)
+        self.restart()  # result was not yet published
+        self.event("a")
+        self.assertEqual(self.event("a", self.A)["receipt"], rid)
+        self.rt.tick()
+        self.assertEqual(self.calls, [self.A])
+        self.assertEqual(self.book().queue[rid]["status"], "received")
+        self.grant(1)  # explicit new budget, same published original
+        self.finish()
+        self.assertEqual(self.calls, [self.A,self.A])
+        self.assertEqual(list(self.book().raw), [rid])
+
+    def test_failed_empty_or_uninvoked_proposals_remain_pending(self):
+        self.grant(3)
+        self.event("a")
+        for i, original in enumerate((self.B, "普通合成输入", "`"*3+"\nexample\n"+"`"*3)):
+            self.answers[original] = {"outcome":"degraded", "claims": []} if i == 0 else {"malformed": True}
+            rid = self.event("a", original, "failed-"+str(i))["receipt"]
+            self.finish()
+            self.assertEqual(self.book().queue[rid]["status"], "degraded")
+            self.assertEqual(self.op("a","read", anchor=self.KEY, day="2025-04-03")["status"], "pending")
+        self.assertEqual(self.calls, [self.B, "普通合成输入"])
+
+    def test_no_budget_no_model_and_mixed_empty_not_settled(self):
+        self.event("a")
+        self.event("a", self.B)
+        self.rt.tick()
+        self.assertEqual(self.calls, [])
+        self.grant(1)
+        mixed = self.B + self.C
+        rid = self.event("a", mixed, "turn-2")["receipt"]
+        self.finish()
+        self.assertEqual(self.book().queue[rid]["status"], "degraded")
+        self.restart()
+        self.rt.tick()
+        self.assertEqual(self.calls, [mixed, mixed])
+        self.assertIn(rid, self.book().queue)
+
 class EngineServiceTests(unittest.TestCase):
     def setUp(self):
         folder = Path(self.enterContext(TemporaryDirectory())).resolve()

@@ -105,6 +105,10 @@ def register_cli(subparsers):
         action = _verb(actions, name, help_text)
         action.add_argument("--home", type=Path, required=True, help="explicit existing local vault")
         action.add_argument("--scope", help="optional capture-control scope")
+    digest = _verb(actions, "digest", "authorize finite attempts on newly captured originals of one binding")
+    digest.add_argument("--home", type=Path, required=True)
+    digest.add_argument("--binding-id", required=True)
+    digest.add_argument("--attempts", type=int, required=True, help="0 disables; at most 64 original assessments")
     hook = subparsers.add_parser("hook-emit", help="bounded explicitly bound native callback entry",
                                  allow_abbrev=False)
     hook.add_argument("--host", choices=harness_plugins.HOOKS, required=True)
@@ -299,6 +303,9 @@ def _engine_status(reply):
 def _engine(args):
     verb = args.engine_verb
     require(args.home.is_absolute(), "select an explicit local vault")
+    if verb == "digest":
+        from .engine_service import configure_native_digest
+        return configure_native_digest(args.home, args.binding_id, args.attempts)
     if verb in ("start", "status", "stop"):
         # This engine is one per vault; never silently turn a scoped stop
         # into a whole-vault stop.
@@ -427,11 +434,16 @@ def _hook(args, stream):
     # Only the service may renew a clean natural TTL on an authorized read;
     # a session_refresh_required response is returned without retry.
     reply = _request(args.home, body, start=True)
-    return _capture_reply(reply) if kind == "input" else _navigation_reply(args.host, kind, reply)
+    if kind == "input":
+        checked = _capture_reply(reply)
+        if checked["status"] == "received":
+            return harness_plugins.encode_capture_success(args.host)
+        return checked
+    return _navigation_reply(args.host, kind, reply)
 
 
-def run_cli(args, *, stream=None, output=None):
-    """Write one JSON result and return its process exit status."""
+def run_cli(args, *, stream=None, output=None, errors=None):
+    """Write the selected host dialect or an ordinary command JSON result."""
     stream = sys.stdin.buffer if stream is None else stream
     output = sys.stdout.buffer if output is None else output
     try:
@@ -447,7 +459,7 @@ def run_cli(args, *, stream=None, output=None):
             require(args.command == "hook-emit", "unknown engine command")
             result = _hook(args, stream)
         status = 0
-        if args.command in ("engine", "hook-emit", "plugin") and result.get("status") in _SERVICE_STATES:
+        if args.command in ("engine", "hook-emit", "plugin") and result is not None and result.get("status") in _SERVICE_STATES:
             # A queued item is not a committed receipt; it is a successful
             # admission only. Ignores and actual publications are distinct.
             if result["status"] not in ("queued", "ignored"):
@@ -464,5 +476,12 @@ def run_cli(args, *, stream=None, output=None):
         result, status = {"status": "error"}, 1
     # The original APIs' success shapes are JSON values. Failure messages
     # do not contain exception strings, raw input or filesystem paths.
+    if args.command == "hook-emit" and args.host == "codex":
+        if result is None or result == {} or result.get("status") in ("ready", "ignored"):
+            return 0
+        if "status" in result:
+            # Failure diagnostics are not injected; code 2 would block the turn.
+            (sys.stderr.buffer if errors is None else errors).write(encode(result) + b"\n")
+            return 1
     output.write(encode(result) + b"\n")
     return status

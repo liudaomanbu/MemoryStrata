@@ -74,3 +74,9 @@ python3 -I tools/accept_project.py --program dist/memorystrata.pyz
 ```
 
 标准包的 `MODULES` 仅追加本模块一行，可从包外目录导入并重复合成专项。专项使用自行创建的虚构帧、临时包和输出目录，不运行真实宿主、扫描转录、连接实际记忆库或调用模型；Node 可用时实际执行生成 JS 的纯 HMAC/交互确认/惰性端点拒绝，仍不连接管道。Node 缺失或创建合成符号链接不获准的特定环境用例明确跳过，不能记作能力已通过。真正原生插件包的安装注册、实际 host version 能力、实时双宿主原生入口、授权 UI、跨平台本机 IPC 和真实业务闭环均留待实际接线及独立验收。
+
+### 已登记项目的原生提交回调
+
+Codex CLI 0.178.0 的 [UserPromptSubmit 输出契约](https://github.com/openai/codex/blob/1009efd55b938f3e7c7e04d2ca19e4e54b2d389d/codex-rs/hooks/schema/generated/user-prompt-submit.command.output.schema.json)不接受顶层 `status`。中心返回已发布回执且不需要注入时，`hook-emit --host codex` 退出 0，stdout 为 **0 字节**。排队、未决、拒绝、忙或不可用均不算已落账：退出 1、stdout 为空，stderr 只给固定公开状态，不含原句、回执或路径；不用表示阻断本轮的退出码 2。若提交结果未知，先核原件，不盲重投。成功导航仍采用对应宿主的注入结构。
+
+同一项目只选一个收件入口，不同时注册旧 `hook.py` 和新 `hook-emit`。Codex Desktop 的 MCP 预览不是 CLI 回调；本实现不改全局配置，不把 `native_install_verified` 设为真。其他宿主保持各自已有入口，不冒称共享 Codex 方言。
