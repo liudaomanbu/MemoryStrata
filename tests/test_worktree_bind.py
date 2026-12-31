@@ -3,7 +3,7 @@ from argparse import ArgumentParser
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr
 from io import BytesIO, StringIO
-from pathlib import Path
+from pathlib import Path, PurePath
 from shutil import which
 import json
 import os
@@ -11,6 +11,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Barrier
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -21,6 +22,48 @@ from memorystrata.transport import serve
 from memorystrata.workspace import Workspace, default_config
 from memorystrata.wire import Invalid, Stale
 from test_workspace import handoff, task
+
+
+class GitInvocation(unittest.TestCase):
+    """Synthetic arguments only: never start Git or create a worktree."""
+
+    binary = PurePath("fixture-bin", "git")
+    cwd = PurePath("fixture-project")
+
+    def test_platform_arguments_and_output(self):
+        env = {"PATH": "fixture-path", "GIT_CONFIG_NOSYSTEM": "1",
+               "GIT_CONFIG_GLOBAL": "fixture-null", "GIT_CONFIG_SYSTEM": "fixture-null",
+               "GIT_ATTR_NOSYSTEM": "1", "GIT_NO_REPLACE_OBJECTS": "1",
+               "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0", "LC_ALL": "C"}
+        flag = 0x08000000
+        argv = [str(self.binary), "-C", str(self.cwd), "rev-parse", "--git-dir"]
+        for platform, extras in (("nt", {"creationflags": flag}), ("posix", {})):
+            with self.subTest(platform=platform):
+                local_os = SimpleNamespace(name=platform, devnull="fixture-null",
+                                           environ={"PATH": "fixture-path", "IGNORED": "fixture"})
+                with (patch.object(binding, "os", local_os),
+                      patch.object(subprocess, "CREATE_NO_WINDOW", flag, create=True),
+                      patch.object(subprocess, "run") as run):
+                    run.return_value.stdout = b"ok"
+                    self.assertEqual(binding._git(self.binary, self.cwd, *argv[3:]), b"ok")
+                    run.assert_called_once_with(argv, env=env, cwd=self.binary.parent,
+                                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                                timeout=15, check=True, **extras)
+
+    def test_output_limit(self):
+        with patch.object(binding, "MAX_GIT_OUTPUT", 2), patch.object(subprocess, "run") as run:
+            run.return_value.stdout = b"ok"
+            self.assertEqual(binding._git(self.binary, self.cwd, "version"), b"ok")
+            run.return_value.stdout = b"big"
+            with self.assertRaisesRegex(Invalid, "Git metadata too large"):
+                binding._git(self.binary, self.cwd, "version")
+
+    def test_nonzero_is_not_reinterpreted(self):
+        failure = subprocess.CalledProcessError(7, ["fixture-git"])
+        with patch.object(subprocess, "run", side_effect=failure), self.assertRaises(
+                subprocess.CalledProcessError) as caught:
+            binding._git(self.binary, self.cwd, "version")
+        self.assertIs(caught.exception, failure)
 
 
 @unittest.skipUnless(which("git"), "requires Git")
@@ -285,7 +328,7 @@ class WorktreeBind(unittest.TestCase):
         script = r'''
 import sys, json
 sys.path.insert(0, sys.argv[1])
-from pathlib import Path
+from pathlib import Path, PurePath
 from memorystrata import worktree_bind as b
 from memorystrata.workspace import Workspace
 assert str(b.__file__).startswith(sys.argv[1])
