@@ -45,7 +45,7 @@ guidance/
 
 `CanonicalGuidance(vault, scope=None)` 是 v4 布局的只读适配。其 `rules()`、`summaries(reserved=(), verified_model=None)`、`load(key, verified_model=None, resource=None)` 复用已有有限解析、公开级筛查和真实目录/文件核验；过滤前仅查对应的管理元数据，未通过筛查的选中正文不返回，引用也须来自当前正文。读侧失败保守返回空/None，**不是事实无记录或权限已授予**。
 
-现行 `skills_open.OpenGuidance` 仍固定读取 `.agents/skills/`，它不会直接读取本模块的 `guidance/.../skills/`。本模块不改该旧类、不增源端链接、不复制第二份源，也不使用私有链接绕过读侧检查；中心引擎或随后明确授权的窄单须选择真实受控布局的接线入口。
+现行 `skills_open.OpenGuidance` 默认从工作区映射根读取 `dot_agents`（`.agents/skills/`），亦支持显式配置 `layout="canonical"`（`skills/`）且两套布局不自动混读互搜，但它不会自动直读本模块总库内的 `guidance/.../skills/`。本模块不改该旧类、不增源端链接、不复制第二份源，也不使用私有链接绕过读侧检查；中心引擎或随后明确授权的窄单须选择真实受控布局的接线入口（不据此宣称中心引擎或真实宿主已接通多档模型动态投影）。
 
 ## 下游映射和冲突
 
