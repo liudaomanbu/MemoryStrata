@@ -2,6 +2,7 @@
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
+import os
 import posixpath
 import re
 import shutil
@@ -9,10 +10,18 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest import mock
 from urllib.parse import unquote, urlsplit
 from zipfile import ZipFile
 
 from tools.build_zipapp import APP_FILES, SUPPORT, ROOT, build
+
+
+def run_bundle_doctor(cwd):
+    # This is a short-lived, non-interactive child, not the engine launcher.
+    flags = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+    return subprocess.run([sys.executable, "-I", "memorystrata.pyz", "doctor"],
+                          cwd=cwd, capture_output=True, timeout=45, **flags)
 
 
 def markdown_prose(text):
@@ -133,6 +142,26 @@ class BundleMarkdownLinks(unittest.TestCase):
             ])
 
 
+class BundleDoctorArguments(unittest.TestCase):
+    def test_creationflags_only_on_windows(self):
+        cwd = Path("synthetic-bundle")
+        no_window = 0x08000000
+        for os_name, extra in (("nt", {"creationflags": no_window}), ("posix", {})):
+            with self.subTest(os_name=os_name):
+                with mock.patch.object(subprocess, "run") as run, mock.patch.object(
+                    subprocess, "CREATE_NO_WINDOW", no_window, create=True,
+                ):
+                    # Only exercise argument construction; never start a process
+                    # or construct platform-dependent paths under the mock.
+                    with mock.patch.object(os, "name", os_name):
+                        result = run_bundle_doctor(cwd)
+                    run.assert_called_once_with(
+                        [sys.executable, "-I", "memorystrata.pyz", "doctor"],
+                        cwd=cwd, capture_output=True, timeout=45, **extra,
+                    )
+                    self.assertIs(result, run.return_value)
+
+
 class Bundle(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(TemporaryDirectory()))
@@ -166,8 +195,7 @@ class Bundle(unittest.TestCase):
             for link in re.findall(r"\]\(([^)]+)\)", bundle.read("MemoryStrata/README.md").decode()):
                 self.assertIn(link, paths)
             bundle.extractall(self.out)
-        run = subprocess.run([sys.executable, "-I", "memorystrata.pyz", "doctor"],
-                             cwd=self.out/"MemoryStrata", capture_output=True, timeout=45)
+        run = run_bundle_doctor(self.out/"MemoryStrata")
         self.assertEqual(run.returncode, 0, run.stderr)
         with self.assertRaises(FileExistsError):
             build(trial, bundle=True, root=self.src)
