@@ -99,7 +99,7 @@ def _date_candidate(w, store, book, level, scope, data):
             "verified date and reason required")
     pending = book.claims.get(cid)
     require(pending and pending["key"] == (scope, anchor, "unknown")
-            and pending["kind"] in ("state", "pattern") and pending["direction"] == "for",
+            and pending["kind"] in ("state", "stop", "pattern") and pending["direction"] == "for",
             "select an undated standing proposal in this scope")
     raw = book.raw[pending["receipt"]]
     require(not raw.get("authority") and "attachment" not in raw, "owner text proposal required")
@@ -133,8 +133,10 @@ def _date_candidate(w, store, book, level, scope, data):
     capture = {"origin": "owner-date-review", "edition": "v1", "text": material, "targets": [anchor],
                "trace": raw.get("trace", pending["receipt"]), "timezone": book.zones[scope, anchor]}
     cited = {"id": proposal, "anchor": anchor, "when": when, "grade": "reported",
-             "kind": pending["kind"], "value": pending["value"],
+             "kind": pending["kind"],
              "fragment": material if exact_effective(when) else pending["fragment"]}
+    if pending["kind"] != "stop":
+        cited["value"] = pending["value"]
     assess = {"receipt": sourced, "outcome": "ok", "claims": [cited]}
     withdraw = {"actor": "owner", "claims": [cid], "reason": f"Effective date reviewed in {sourced}."}
     events = [_stamp(book, scope, eid, op, body) for eid, op, body in (

@@ -15,6 +15,7 @@ from .ledger import (EFFECTIVE_UTC_ZONES, ZONE, cites_effective, day, effective_
 from .wire import Invalid, encode, require
 
 POLICY = "project-v1"
+BASE_GRADES = ("direct", "reported", "inferred")
 
 
 class _ReviewPrefixes(dict):
@@ -95,9 +96,32 @@ def owner_date_claim_id(receipt):
     return "owner-date-" + sha256(encode(receipt)).hexdigest()[:44]
 
 
-def check_claim(c, raw):
+def _uses_channel(model, raw):
+    """Either known axis requires the complete channel, even for a standard grade."""
+    return model is not None and (raw.get("source") in model.groups or raw.get("reader") in model.groups)
+
+
+def _matches_channel(model, raw, grade):
+    """Check the original receipt against the operator's binding for this field."""
+    source = model.groups.get(raw.get("source"))
+    if not source or source["grade"] != grade:
+        return False
+    if model.mode == "joint":
+        return (source["axis"] == "joint" and "reader" not in raw
+                and source["version"] == raw.get("edition"))
+    reader = model.groups.get(raw.get("reader"))
+    return (source["axis"] == "source" and reader is not None and reader["axis"] == "reader"
+            and reader["grade"] == grade and reader["version"] == raw.get("edition"))
+
+
+def check_claim(c, raw, *, models=None, scope=None):
     exact(c, "id anchor when fragment grade", "value kind until direction replaces")
     require(all(name(c[k]) for k in ("id", "anchor", "grade")), "claim identity")
+    model = models.get((scope, c["anchor"])) if models else None
+    if _uses_channel(model, raw):
+        require(_matches_channel(model, raw, c["grade"]), "evidence channel mismatch")
+    else:
+        require(c["grade"] in BASE_GRADES, "unknown evidence grade")
     require(not raw["targets"] or c["anchor"] in raw["targets"], "outside receipt coverage")
     require(text(c["fragment"]) and c["fragment"] in raw["text"], "missing source span")
     when = c["when"]
@@ -460,16 +484,34 @@ class Book:
         require(("owner_review" in self.raw[rid]) == owner_review
                 and ("owner_source" in self.raw[rid]) == owner_date,
                 "owner-reserved intake cannot be processed by ordinary assessment")
-        self.scanned = max(self.scanned, queued["seq"])
-        if outcome == "partial":
-            return self._stage_partial(rid, claims, data)
         if outcome != "ok":
-            require(not claims and text(data.get("reason")) and text(data.get("retry")), "gap details")
-            self.queue[rid].update(status=outcome, reason=data["reason"], retry=data["retry"])
+            if outcome == "partial":
+                self._stage_partial(rid, claims, data)
+            else:
+                require(not claims and text(data.get("reason")) and text(data.get("retry")), "gap details")
+                queued.update(status=outcome, reason=data["reason"], retry=data["retry"])
+            self.scanned = max(self.scanned, queued["seq"])
             return set()
         require("partial_candidates" not in queued,
                 "a partially reviewed original needs separate field decisions")
         raw = self.raw[rid]
+        # Validate the whole batch before clearing the gap or indexing any claim.
+        prepared = {}
+        models = None if owner_review or owner_date else self.models
+        for proposal in claims:
+            check_claim(proposal, raw, models=models, scope=scope)
+            cid = proposal["id"]
+            require(cid not in self.claims and cid not in prepared, "duplicate claim identity")
+            key = scope, proposal["anchor"], proposal["when"]
+            # An undated reserved edit does not invent timezone information
+            # if the field's zone was not established when it was received.
+            zone = raw.get("timezone", self.zones.get(key[:2], "UTC") if owner_review else "UTC")
+            require(self.zones.get(key[:2], zone) == zone, "anchor timezone changed")
+            c = {"kind": "state", "direction": "for", **proposal, "key": key,
+                 "receipt": rid, "assessment": uid, "authority": raw.get("authority", False)}
+            prepared[cid] = c, zone
+
+        self.scanned = max(self.scanned, queued["seq"])
         del self.queue[rid]
         for anchor in raw["targets"] or [None]:
             idx = scope, anchor
@@ -477,17 +519,9 @@ class Book:
             if not self._pending_counts[idx]:
                 del self._pending_counts[idx]
         touched = set()
-        for proposal in claims:
-            check_claim(proposal, raw)
-            cid = proposal["id"]
-            require(cid not in self.claims, "duplicate claim identity")
-            key = scope, proposal["anchor"], proposal["when"]
-            # An undated reserved edit does not invent timezone information
-            # if the field's zone was not established when it was received.
-            zone = raw.get("timezone", self.zones.get(key[:2], "UTC") if owner_review else "UTC")
-            require(self.zones.setdefault(key[:2], zone) == zone, "anchor timezone changed")
-            c = {"kind": "state", "direction": "for", **proposal, "key": key,
-                 "receipt": rid, "assessment": uid, "authority": raw.get("authority", False)}
+        for cid, (c, zone) in prepared.items():
+            key = c["key"]
+            self.zones[key[:2]] = zone
             self.claims[cid] = c
             self.by_key[key].append(c)
             touched.add(key)
@@ -529,7 +563,6 @@ class Book:
         queued.update(status="partial", reason="partial_target_review",
                       retry="review each grounded field; keep other targets pending",
                       partial_candidates=sorted(previous+claims, key=lambda c: c["id"]))
-        return set()
 
     def _partial_resolution(self, scope, key, decision):
         pick = decision.get("partial_selection")
@@ -694,6 +727,22 @@ class Book:
                 "trace": raw.get("trace", claim["receipt"]),
                 "independent": raw.get("independent", False)}
 
+    def _channel_mismatch(self, model, claim):
+        raw = self.raw[claim["receipt"]]
+        return _uses_channel(model, raw) and not _matches_channel(model, raw, claim["grade"])
+
+    def _estimate(self, model, claims):
+        if model is None:
+            return {"probabilities": None, "qualified": [], "reason": "unmeasured"}
+        # A later policy can remeasure earlier evidence. The kernel cannot
+        # see the receipt edition and ignores the reader in joint mode.
+        observations = []
+        for claim in claims:
+            if self._channel_mismatch(model, claim):
+                return {"probabilities": None, "qualified": [], "reason": "incomparable_channel"}
+            observations.append(self.observation(claim))
+        return model.infer(observations)
+
     def settle(self, key):
         scope, anchor, when = key
         live, errors = self.active(key)
@@ -702,9 +751,7 @@ class Book:
         reviewed = set(decision.get("reviewed", []))
         manual = self.claims.get(decision.get("choose"))
         model = self.models.get(key[:2])
-        obs = [self.observation(c) for c in live]
-        estimate = model.infer(obs) if model else {
-            "probabilities": None, "qualified": [], "reason": "unmeasured"}
+        estimate = self._estimate(model, live)
         if estimate["probabilities"] is not None:
             # Avoid serialising platform-specific final bits from libm.
             estimate["probabilities"] = {k: round(v, 12) for k, v in estimate["probabilities"].items()}
@@ -742,8 +789,7 @@ class Book:
                 same = [c for c in positives if option(c) == option(neg) and option(c) not in rejected]
                 if not same:
                     continue
-                supported = model and neg.get("value") in model.infer(
-                    [self.observation(c) for c in same])["qualified"]
+                supported = neg.get("value") in self._estimate(model, same)["qualified"]
                 if supported or any(c["authority"] for c in same):
                     reasons.add("authority_denial")
             if len({option(c) for c in eligible}) > 1:
@@ -803,23 +849,18 @@ class Book:
             estimate = card["estimate"]
             for c in self.unreviewed(key):
                 if ((c.get("until") and day >= c["until"]) or
-                        (c["kind"] == "event" and day != key[2])):
+                        (c["kind"] == "event" and (undated or day != key[2]))):
                     continue
                 if not challenges(c, confirmed):
                     continue
-                if undated:
-                    # A standing contradiction without an effective date
-                    # cannot replace a historical answer or prove that it
-                    # is usable. Inferences or isolated point events do
-                    # not assert a new standing decision.
-                    if c["kind"] in ("state", "pattern") and (c["authority"]
-                            or c["grade"] in ("direct", "reported")):
+                # A later policy may contradict this particular grade.
+                # The slot estimate alone cannot identify which claim.
+                if c["grade"] == "inferred" and not c["authority"]:
+                    if self._channel_mismatch(self.models.get(key[:2]), c):
                         return True
                     continue
-                if c["authority"]:
+                if undated or c["authority"]:
                     return True
-                if c["grade"] not in ("direct", "reported"):
-                    continue
                 # A calibrated weak proposal is still just a proposal. An
                 # explicit change without comparable observations is unknown,
                 # not a low probability or a permission to silently proceed.
