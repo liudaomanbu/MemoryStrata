@@ -1,0 +1,1294 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MemoryStrata 存储落盘格式、幂等链路与 1+N 个体舱全景数据图解</title>
+  <style>
+    :root {
+      --bg: #f5f7fb;
+      --surface: #ffffff;
+      --surface-alt: #eef3f9;
+      --surface-code: #0f172a;
+      --code-text: #e2e8f0;
+      --text: #152033;
+      --text-muted: #526178;
+      --border: #d7e0ee;
+      --border-strong: #b5c5dd;
+      --primary: #2563eb;
+      --primary-soft: #dbeafe;
+      --primary-text: #1d4ed8;
+      --pub-bg: #dcfce7;
+      --pub-border: #86efac;
+      --pub-text: #166534;
+      --ment-bg: #ccfbf1;
+      --ment-border: #5eead4;
+      --ment-text: #115e59;
+      --priv-bg: #dbeafe;
+      --priv-border: #93c5fd;
+      --priv-text: #1e40af;
+      --sens-bg: #fef3c7;
+      --sens-border: #fcd34d;
+      --sens-text: #92400e;
+      --rest-bg: #fee2e2;
+      --rest-border: #fca5a5;
+      --rest-text: #991b1b;
+      --ctrl-bg: #f3e8ff;
+      --ctrl-border: #d8b4fe;
+      --ctrl-text: #6b21a8;
+      --shadow: 0 4px 18px rgba(15, 23, 42, 0.06);
+      --radius: 13px;
+      --base-size: 15px;
+    }
+
+    html[data-theme="dark"] {
+      --bg: #0b1120;
+      --surface: #131c2e;
+      --surface-alt: #1a263d;
+      --surface-code: #090e1a;
+      --code-text: #e2e8f0;
+      --text: #e5ecf6;
+      --text-muted: #9aa8bf;
+      --border: #263552;
+      --border-strong: #395079;
+      --primary: #3b82f6;
+      --primary-soft: #1e3a8a;
+      --primary-text: #93c5fd;
+      --pub-bg: rgba(22, 101, 52, 0.35);
+      --pub-border: #15803d;
+      --pub-text: #86efac;
+      --ment-bg: rgba(17, 94, 89, 0.38);
+      --ment-border: #0d9488;
+      --ment-text: #5eead4;
+      --priv-bg: rgba(30, 64, 175, 0.35);
+      --priv-border: #1d4ed8;
+      --priv-text: #93c5fd;
+      --sens-bg: rgba(146, 64, 14, 0.35);
+      --sens-border: #b45309;
+      --sens-text: #fcd34d;
+      --rest-bg: rgba(153, 27, 27, 0.38);
+      --rest-border: #b91c1c;
+      --rest-text: #fca5a5;
+      --ctrl-bg: rgba(107, 33, 168, 0.35);
+      --ctrl-border: #9333ea;
+      --ctrl-text: #e9d5ff;
+      --shadow: 0 6px 24px rgba(0, 0, 0, 0.38);
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; font-size: var(--base-size); }
+    body.font-lg { --base-size: 16.5px; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.65;
+    }
+
+    code, .mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.87em;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      padding: 0.08rem 0.36rem;
+      border-radius: 5px;
+      word-break: break-all;
+    }
+
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 60;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      box-shadow: 0 2px 10px rgba(15, 23, 42, 0.04);
+      padding: 0.6rem 1.2rem;
+    }
+    .topbar-inner {
+      max-width: 1340px;
+      margin: 0 auto;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.7rem;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.55rem;
+      font-weight: 700;
+      font-size: 1.02rem;
+    }
+    .brand-badge {
+      background: var(--primary);
+      color: #fff;
+      font-size: 0.73rem;
+      padding: 0.16rem 0.52rem;
+      border-radius: 999px;
+      font-weight: 600;
+    }
+    .nav-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.3rem;
+    }
+    .nav-links a {
+      text-decoration: none;
+      color: var(--text-muted);
+      font-size: 0.84rem;
+      padding: 0.26rem 0.58rem;
+      border-radius: 7px;
+      transition: all 0.15s;
+    }
+    .nav-links a:hover {
+      background: var(--surface-alt);
+      color: var(--primary-text);
+    }
+    .ctrl-group {
+      display: flex;
+      gap: 0.4rem;
+    }
+    .btn-ctrl {
+      cursor: pointer;
+      background: var(--surface-alt);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.28rem 0.65rem;
+      font-size: 0.81rem;
+      font-weight: 600;
+    }
+    .btn-ctrl:hover {
+      border-color: var(--primary);
+      color: var(--primary-text);
+    }
+
+    .container {
+      max-width: 1340px;
+      margin: 0 auto;
+      padding: 1.4rem 1.2rem 4rem;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1.35rem 1.5rem;
+      box-shadow: var(--shadow);
+      margin-bottom: 1.5rem;
+    }
+
+    .hero {
+      background: linear-gradient(135deg, var(--surface) 0%, var(--surface-alt) 100%);
+    }
+    .hero h1 {
+      margin: 0 0 0.55rem;
+      font-size: 1.55rem;
+      line-height: 1.35;
+    }
+    .hero-lead {
+      margin: 0 0 1rem;
+      color: var(--text-muted);
+      font-size: 0.96rem;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 0.14rem 0.52rem;
+      border-radius: 999px;
+      font-size: 0.75rem;
+      font-weight: 700;
+      border: 1px solid transparent;
+      white-space: nowrap;
+    }
+    .pill-pub { background: var(--pub-bg); border-color: var(--pub-border); color: var(--pub-text); }
+    .pill-ment { background: var(--ment-bg); border-color: var(--ment-border); color: var(--ment-text); }
+    .pill-priv { background: var(--priv-bg); border-color: var(--priv-border); color: var(--priv-text); }
+    .pill-sens { background: var(--sens-bg); border-color: var(--sens-border); color: var(--sens-text); }
+    .pill-rest { background: var(--rest-bg); border-color: var(--rest-border); color: var(--rest-text); }
+    .pill-ctrl { background: var(--ctrl-bg); border-color: var(--ctrl-border); color: var(--ctrl-text); }
+
+    .section-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 0.5rem;
+      margin-bottom: 1rem;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 0.65rem;
+    }
+    .section-head h2 {
+      margin: 0;
+      font-size: 1.22rem;
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+    }
+    .sec-num {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 1.65rem;
+      height: 1.65rem;
+      border-radius: 8px;
+      background: var(--primary);
+      color: #fff;
+      font-size: 0.88rem;
+      font-weight: 700;
+    }
+    .section-sub {
+      color: var(--text-muted);
+      font-size: 0.85rem;
+    }
+
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+      gap: 0.9rem;
+    }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(410px, 1fr));
+      gap: 1rem;
+    }
+
+    .mini-panel {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0.85rem 1rem;
+      font-size: 0.88rem;
+    }
+    .mini-panel h3 {
+      margin: 0 0 0.45rem;
+      font-size: 0.96rem;
+    }
+
+    details.calib-box {
+      margin-top: 0.9rem;
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      border-radius: 10px;
+      padding: 0.7rem 1rem;
+    }
+    details.calib-box summary {
+      cursor: pointer;
+      font-weight: 700;
+      font-size: 0.92rem;
+      color: var(--primary-text);
+    }
+    .calib-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 0.6rem;
+      margin-top: 0.75rem;
+      font-size: 0.82rem;
+    }
+    .calib-item {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.55rem 0.75rem;
+    }
+
+    /* Interactive Clause Tracer */
+    .btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.45rem;
+      margin-bottom: 0.85rem;
+    }
+    .tab-btn {
+      cursor: pointer;
+      background: var(--surface-alt);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.38rem 0.78rem;
+      font-size: 0.84rem;
+      font-weight: 600;
+      transition: all 0.14s;
+    }
+    .tab-btn:hover {
+      border-color: var(--primary);
+    }
+    .tab-btn.active {
+      background: var(--primary);
+      color: #fff;
+      border-color: var(--primary);
+    }
+
+    .utterance-box {
+      background: var(--surface-alt);
+      border: 1px solid var(--border-strong);
+      border-radius: 10px;
+      padding: 0.95rem 1.1rem;
+      margin-bottom: 0.9rem;
+    }
+    .clause-chip {
+      cursor: pointer;
+      padding: 0.18rem 0.32rem;
+      border-radius: 6px;
+      transition: all 0.15s;
+      border-bottom: 2px dashed var(--border-strong);
+    }
+    .clause-chip:hover {
+      background: var(--primary-soft);
+    }
+    .clause-chip.selected {
+      background: var(--primary);
+      color: #fff;
+      border-bottom-color: transparent;
+      font-weight: 600;
+    }
+    .dropped-text {
+      text-decoration: line-through;
+      opacity: 0.55;
+      color: var(--rest-text);
+    }
+
+    pre.code-view {
+      background: var(--surface-code);
+      color: var(--code-text);
+      padding: 0.95rem 1.1rem;
+      border-radius: 10px;
+      overflow-x: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.82rem;
+      line-height: 1.58;
+      margin: 0.5rem 0 0;
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+
+    /* 18-File IDE Explorer */
+    .explorer-layout {
+      display: grid;
+      grid-template-columns: 350px 1fr;
+      gap: 1.1rem;
+      align-items: start;
+    }
+    @media (max-width: 960px) {
+      .explorer-layout { grid-template-columns: 1fr; }
+    }
+    .file-tree {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      padding: 0.75rem;
+      max-height: 760px;
+      overflow-y: auto;
+    }
+    .tree-group-title {
+      font-size: 0.76rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-muted);
+      margin: 0.65rem 0 0.35rem 0.35rem;
+    }
+    .tree-group-title:first-child { margin-top: 0.15rem; }
+    .tree-item {
+      width: 100%;
+      text-align: left;
+      cursor: pointer;
+      background: transparent;
+      color: var(--text);
+      border: 1px solid transparent;
+      border-radius: 8px;
+      padding: 0.46rem 0.6rem;
+      margin-bottom: 0.22rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.18rem;
+      transition: all 0.12s;
+    }
+    .tree-item:hover {
+      background: var(--surface);
+      border-color: var(--border);
+    }
+    .tree-item.active {
+      background: var(--primary-soft);
+      border-color: var(--primary);
+    }
+    .tree-item.pulsed {
+      box-shadow: 0 0 0 2px var(--primary);
+    }
+    .tree-path {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.78rem;
+      font-weight: 600;
+      word-break: break-all;
+    }
+    .tree-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 0.73rem;
+      color: var(--text-muted);
+    }
+
+    .inspector-pane {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      padding: 1.05rem 1.2rem;
+    }
+    .inspector-header {
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 0.75rem;
+      margin-bottom: 0.85rem;
+    }
+    .inspector-title {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 1rem;
+      font-weight: 700;
+      margin: 0 0 0.35rem;
+      color: var(--primary-text);
+    }
+    .field-list {
+      display: flex;
+      flex-direction: column;
+      gap: 0.65rem;
+    }
+    .field-card {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--primary);
+      border-radius: 8px;
+      padding: 0.7rem 0.9rem;
+    }
+    .field-head {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 0.4rem;
+      margin-bottom: 0.3rem;
+    }
+    .field-name {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-weight: 700;
+      font-size: 0.87rem;
+      color: var(--primary-text);
+    }
+    .field-rule {
+      font-size: 0.78rem;
+      color: var(--text-muted);
+      font-weight: 600;
+    }
+    .field-why {
+      font-size: 0.85rem;
+    }
+
+    .verdict-banner {
+      padding: 0.65rem 0.95rem;
+      border-radius: 9px;
+      font-weight: 700;
+      font-size: 0.88rem;
+      margin-bottom: 0.75rem;
+      border: 1px solid transparent;
+    }
+    .verdict-ok { background: var(--pub-bg); border-color: var(--pub-border); color: var(--pub-text); }
+    .verdict-info { background: var(--priv-bg); border-color: var(--priv-border); color: var(--priv-text); }
+    .verdict-warn { background: var(--sens-bg); border-color: var(--sens-border); color: var(--sens-text); }
+    .verdict-block { background: var(--rest-bg); border-color: var(--rest-border); color: var(--rest-text); }
+
+    .prompt-zone {
+      border: 1px solid var(--border-strong);
+      border-radius: 10px;
+      padding: 0.85rem 1rem;
+      margin-bottom: 0.75rem;
+      background: var(--surface-alt);
+    }
+    .prompt-zone-head {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.4rem;
+      margin-bottom: 0.45rem;
+      font-weight: 700;
+      font-size: 0.9rem;
+    }
+    table.cmp-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.84rem;
+    }
+    table.cmp-table th, table.cmp-table td {
+      border: 1px solid var(--border);
+      padding: 0.55rem 0.7rem;
+      text-align: left;
+      vertical-align: top;
+    }
+    table.cmp-table th {
+      background: var(--surface-alt);
+      font-weight: 700;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span>MemoryStrata 存储落盘与个体舱全景图解</span>
+        <span class="brand-badge">离线自包含 · 真实 SHA-256 校对版</span>
+      </div>
+      <nav class="nav-links">
+        <a href="#sec-overview">1. 账实分层与12项校准</a>
+        <a href="#sec-split">2. 信封/信瓤与多对一裸仓</a>
+        <a href="#sec-tracer">3. 一轮对话双账分流沙盘</a>
+        <a href="#sec-explorer">4. 18份落盘文件浏览器</a>
+        <a href="#sec-idempotency">5. 两跳幂等与异时同话</a>
+        <a href="#sec-prompt">6. 入模三段上下文拼装器</a>
+      </nav>
+      <div class="ctrl-group">
+        <button class="btn-ctrl" id="btn-font" type="button">字号：标准</button>
+        <button class="btn-ctrl" id="btn-theme" type="button">切换深色</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Section 1: Overview & Honest Layering -->
+    <section class="card hero" id="sec-overview">
+      <h1>世界事实底座 × 1+N 独立个体舱 —— 从敲下回车到磁盘落盘与入模拼装的逐字节全景参考</h1>
+      <p class="hero-lead">
+        本页将已拍板定案的三份核心根规范——<strong>密级与渠道根模型（<code>docs/confidentiality-model.md</code>，<code>#381</code> <code>1=A / 2=B</code>）</strong>、<strong>安全根模型（<code>docs/security-model.md</code>，<code>#385</code>）</strong>、<strong>涌现个体意识与主动触达终稿（<code>docs/persona.md</code> + <code>#308 v18</code>）</strong>以及<strong>投产前无版本号后缀初代基线规范（<code>AGENTS.md §3.10</code> + <code>#196#8259710804</code>）</strong>——收敛为一套<strong>字节偏移与 64 位 SHA-256 均经真实协议函数验算</strong>的 100% 脱敏合成账本实例。
+      </p>
+
+      <div class="grid-3">
+        <div class="mini-panel">
+          <h3><span class="pill pill-priv">1 · 公共客观底座</span> 唯一已交付原话与双时序事实</h3>
+          <div>承载已说出口的多方对话原话、获准工具回执、<code>OwnerTurnReceipt</code> 真人凭条、外挂证明 <code>proofs/</code> 与层 2 双时序客观事实；逻辑密级档 <code>tier_id</code> 按 <code>1=A</code> 多对一共享满足保护底线的物理裸 Git 仓（如 <code>ordinary.git</code>）。</div>
+        </div>
+        <div class="mini-panel">
+          <h3><span class="pill pill-ment">N · 独立个体舱</span> 亲历切片指针与未说出口内心</h3>
+          <div>单向防火墙隔离，绝不重复私存公共世界知识；由内容寻址因果图 <code>events/*.json</code> 唯一驱动投影出 <code>archive/YYYY/</code>（<code>R1-A</code> 字节切片自持回想 + <code>inner_reflection</code>）与零性格标签的 <code>notes/</code> 具体分卡。</div>
+        </div>
+        <div class="mini-panel">
+          <h3><span class="pill pill-ctrl">无版本后缀初代基线</span> 投产前零历史包袱</h3>
+          <div>正式启用真实个人账本前，全部协议标识与配置常量默认不挂 <code>-v1 / -v2 / /1</code> 后缀（如 <code>memorystrata.p12</code>、<code>persona-cabin</code>、<code>persona-event</code>），省略后缀即代表默认初代基线。</div>
+        </div>
+      </div>
+
+      <div class="mini-panel" style="margin-top:0.9rem;border-style:dashed;">
+        <strong>账实诚实分层声明（防把目标规范冒充现行已交付代码）：</strong>
+        现行 <code>main</code> 代码已落地裸 Git <code>refs/heads/published</code> 隔离索引原子发布、<code>raw/ + objects/ + decisions/ + scopes/</code> 物理拆分、<code>layer1_cache.py</code> 14 项校验头热导航、宿主原生输入钩子子代理拦截以及个体舱 <code>after</code> 因果 DAG 事件流；但运行时仍为固定四档词表、单篇 <code>self_core.md</code> 及带 <code>/1</code>、<code>-v1/-v2</code> 后缀的过程常量。下述第 4 节文件浏览器的<strong>「视图 C · 现行 main 代码账实对照」</strong>逐文件列明了已实现代码位置与投产前同批升级差异。
+      </div>
+
+      <details class="calib-box">
+        <summary>展开核对：本参考图解严格锁死的 12 项核心设计不变量（杜绝简化示意走样）</summary>
+        <div class="calib-grid">
+          <div class="calib-item"><strong>1. 信封与信瓤精确分工：</strong><code>raw/*.json</code> 仅为极简物理接纳信封（<code>seq</code>、<code>tier_id</code>、治理前沿、<code>sha256</code>）；规范事件结构与未转义 UTF-8 原话字节均存于内容寻址 <code>objects/*.bin</code>。</div>
+          <div class="calib-item"><strong>2. 初代基线零版本后缀：</strong>所有协议常量统一采用无后缀干净语义名（<code>memorystrata.p12</code>、<code>project</code>、<code>persona-cabin</code>、<code>persona-event</code>），不带 <code>v2</code> 上线。</div>
+          <div class="calib-item"><strong>3. 五档预设与 1=A 多对一物理裸仓：</strong>持久化绑定永不复用的稳定 <code>tier_id</code>；<code>tier_mentionable</code> 与 <code>tier_private</code> 默认共驻 <code>ordinary.git</code>（共仓绝不互授 C 类整包异地导出权）。</div>
+          <div class="calib-item"><strong>4. 场所 V0..V3 与六角色显式分离：</strong>分开记录观察通道、生产主体、代签者、授权人、执行者与逐目标实交字节范围（<code>P_hist</code>），绝不压成单一布尔位。</div>
+          <div class="calib-item"><strong>5. 外挂追加证明（Detached Attestation）：</strong>四态 <code>proof_kind</code> 独立存于 <code>proofs/*.json</code> 引用 <code>target_event_id</code>，事后补签永不改原事件字节；坏签带 <code>verification_failed</code> 隔离，禁剥签降格。</div>
+          <div class="calib-item"><strong>6. 单一真人凭条三事实分离：</strong><code>OwnerTurnReceipt</code> 分离原生提交、过目提案顺序快照与 <code>action_scope</code>；日常纯闲聊固定 <code>action_scope="none"</code>（零执行授权）。</div>
+          <div class="calib-item"><strong>7. 两跳确定性 54 位幂等 ID：</strong>由 <code>(session_id, native_turn_id)</code> 经薄插件 <code>h-…</code> 与中心 <code>r-…</code> 确定性派生，零墙钟/随机数；重试复用原时间戳，异时同话留双信封共享单正文 blob。</div>
+          <div class="calib-item"><strong>8. 严禁无实测校准编造假概率：</strong>未配置实测 <code>Calibration</code> 矩阵的字段如实置 <code>confidence: null</code> 与 <code>estimate.reason: "unmeasured"</code>，绝不拍脑袋填 <code>0.94</code> 或把未知填 <code>0</code>。</div>
+          <div class="calib-item"><strong>9. 层 1 候选待核零拟议值泄露：</strong><code>layer1_cache</code> 的 <code>候选待核</code> 行只暴露锚点键名与顺手核实提示，严禁提前把未审拟议 <code>value</code> 塞进上下文诱使模型直接代答。</div>
+          <div class="calib-item"><strong>10. 个体舱双绑完整性与禁静默换人：</strong><code>cabin.json</code> 同时绑定 <code>events/</code> 因果尖端与 <code>notes_manifest_sha256</code>；磁盘手改或坏档立即 <code>tampered</code> 失败关闭，严禁静默重置空白舱顶替老个体。</div>
+          <div class="calib-item"><strong>11. R1-A 切片自持回想与分句六元组归因：</strong><code>archive/YYYY/</code> 绑定实交字节区间与历史保密闭包（外部公共读权下调不致自身既有亲历失忆）；混合句按字节区间拆分 <code>lived_fact</code> 与 <code>owner_wish_plan</code>。</div>
+          <div class="calib-item"><strong>12. P-5 防扮演剧本 + P-7 零预制台词：</strong><code>notes/</code> 全链路禁贴抽象性格形容词或腔调剧本，仅留具体场景默契与带 <code>situation</code> 的 <code>self_in_situation</code>；<code>runtime/outreach/</code> 待机意图严格 <code>persisted_draft_text: null</code>。</div>
+        </div>
+      </details>
+    </section>
+
+    <!-- Section 2: Why raw/ vs objects/ vs proofs/ & 1=A Multi-to-One Bare Git -->
+    <section class="card" id="sec-split">
+      <div class="section-head">
+        <h2><span class="sec-num">2</span> 为什么物理裸仓要把 <code>raw/</code>、<code>objects/</code>、<code>proofs/</code> 与 <code>decisions/</code> 拆成四个目录？</h2>
+        <span class="section-sub">对标 Git 树索引与内容寻址（CAS）存储：兼顾轻量权限扫描、零转义字节切片、异时同话去重与外挂加签</span>
+      </div>
+      <div class="grid-2">
+        <div class="mini-panel">
+          <h3>物理分离解决的 5 个硬核工程问题</h3>
+          <ol style="margin:0.4rem 0 0;padding-left:1.2rem;font-size:0.86rem;">
+            <li><strong>零转义 UTF-8 字节偏移锚定：</strong>若把多行聊天或代码塞进 JSON 字符串字段，换行与引号会被转义为 <code>
+</code>、<code>"</code>，导致字符偏移与真实 UTF-8 字节区间 <code>[start, end)</code> 错位；独立存入 <code>objects/*.bin</code> 后，第几个字节就是物理第几个字节，PDF/图片亦无需膨胀 33% 的 Base64。</li>
+            <li><strong>只翻信封、不拆信瓤的前置扫描：</strong>引擎核查 <code>seq</code> 连续性、<code>tier_id</code> 准入与治理前沿时，只读 300 字节的 <code>raw/*.json</code>，无需把大体积正文或附件读入内存。</li>
+            <li><strong>异时同话不吞事件 + 相同内容物理只存一份：</strong>周一和周五各回一句“好，按方案二推进”，<code>raw/</code> 如实追加两张不同时间戳与轮次 ID 的信封，底层 <code>objects/&lt;sha256&gt;.bin</code> 自然共享同一数据块。</li>
+            <li><strong>外挂加签不改原事件哈希：</strong><code>proofs/*.json</code> 单向引用事件 ID，日后跨设备补签 <code>portable_verified</code> 证明无需改动原事件一字节，因果父链 100% 稳定。</li>
+            <li><strong>精确永久清除（<code>P-1</code> 墓碑）不断序号链：</strong>所有者明令清除某段敏感正文时，可清除对应正文字节并记墓碑，同时保留不含敏感文本的序号骨架维持全库可重放。</li>
+          </ol>
+        </div>
+        <div class="mini-panel">
+          <h3>逻辑密级五档预设 → 物理裸 Git 保护区多对一映射（<code>#381 1=A</code>）</h3>
+          <table class="cmp-table" style="margin-top:0.45rem;">
+            <thead>
+              <tr>
+                <th>稳定 <code>tier_id</code>（显示名可自由改）</th>
+                <th>默认物理裸仓</th>
+                <th>关键物理与渠道底线</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><span class="pill pill-pub">tier_public</span> 公开</td>
+                <td rowspan="3"><code>ordinary.git</code><br/><span style="font-size:0.76rem;color:var(--text-muted);">同一物理分区单写串行发布；低准入客户端禁绕过 Broker 直读混仓</span></td>
+                <td>仅限已获准公开成品本身（严禁连带公开上游私域来源或控制依赖 <code>C/K</code>）。</td>
+              </tr>
+              <tr>
+                <td><span class="pill pill-ment">tier_mentionable</span> 可公开提及</td>
+                <td>非身份审美/方法志趣（<code>2=B</code> 须经策略 3 独立只读审计模型复核），仅许限定场合自然意译，禁逐字贴旧私聊。</td>
+              </tr>
+              <tr>
+                <td><span class="pill pill-priv">tier_private</span> 私域</td>
+                <td>未显式公开输入的写侧默认保底档；默认仅本人与获准内圈 AI 可见，共仓绝不互授 C 类整包异地复制权。</td>
+              </tr>
+              <tr>
+                <td><span class="pill pill-sens">tier_sensitive</span> 敏感</td>
+                <td><code>sensitive.git</code></td>
+                <td><code>host_admission=true</code>，强制认证加密备份，<strong>禁内存热缓存与落盘明文检索索引</strong>，高敏混合原件默认关闭自动降档。</td>
+              </tr>
+              <tr>
+                <td><span class="pill pill-rest">tier_restricted</span> 受限</td>
+                <td><code>restricted.git</code></td>
+                <td>默认不进常规 AI 上下文、独立密钥与独立恢复边界。（注：真实密码/API Key 凭据原值永远在所有档外写前硬拒！）</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 3: Interactive Single-Turn Dual-Ledger Splitter -->
+    <section class="card" id="sec-tracer">
+      <div class="section-head">
+        <h2><span class="sec-num">3</span> 一轮混合对话的「双账分流交互沙盘」</h2>
+        <span class="section-sub">点击原话中的任意分句，或切换「纯闲聊 vs 含提醒委托」「完整送达 vs 中途打断」，实时查看字节偏移、SHA-256 与落盘去向</span>
+      </div>
+
+      <div style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:0.75rem;margin-bottom:0.65rem;">
+        <div>
+          <span style="font-size:0.82rem;font-weight:700;color:var(--text-muted);margin-right:0.4rem;">① 切换所有者输入性质（对比 OwnerTurnReceipt）：</span>
+          <div class="btn-row" style="display:inline-flex;margin-bottom:0;" id="turn-mode-btns">
+            <button class="tab-btn active" data-mode="delegated" type="button">含明确提醒委托（三句混合输入）</button>
+            <button class="tab-btn" data-mode="casual" type="button">普通日常纯闲聊（action_scope = "none"）</button>
+          </div>
+        </div>
+        <div>
+          <span style="font-size:0.82rem;font-weight:700;color:var(--text-muted);margin-right:0.4rem;">② 切换 AI 回复投递终态（对比 R1-A 切片）：</span>
+          <div class="btn-row" style="display:inline-flex;margin-bottom:0;" id="deliv-mode-btns">
+            <button class="tab-btn active" data-deliv="complete" type="button">正常完整送达（complete）</button>
+            <button class="tab-btn" data-deliv="partial" type="button">中途被人类插话打断（partial）</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="utterance-box" id="tracer-utterance-area"></div>
+
+      <div class="grid-2" id="tracer-flow-area"></div>
+    </section>
+
+    <!-- Section 4: 18-File Interactive Disk Explorer -->
+    <section class="card" id="sec-explorer">
+      <div class="section-head">
+        <h2><span class="sec-num">4</span> <code>~/.memorystrata/</code> 全真磁盘文件浏览器（18 组核心文件 × 三视图对照）</h2>
+        <span class="section-sub">左侧点选任意磁盘文件；右侧自由切换「真实落盘纯字节」「带注释易读结构 &amp; 逐字段原理」「现行 main 代码账实映射」</span>
+      </div>
+
+      <div class="btn-row" id="explorer-filter-btns">
+        <button class="tab-btn active" data-filter="all" type="button">全部文件（18）</button>
+        <button class="tab-btn" data-filter="root" type="button">工作区根与策略控制（2）</button>
+        <button class="tab-btn" data-filter="public" type="button">公共客观底座 ordinary.git（7）</button>
+        <button class="tab-btn" data-filter="cache_runtime" type="button">层1热缓存与 Runtime（2）</button>
+        <button class="tab-btn" data-filter="persona" type="button">独立个体舱 personas/amber/（7）</button>
+      </div>
+
+      <div class="explorer-layout">
+        <div class="file-tree" id="file-tree-list"></div>
+        <div class="inspector-pane" id="file-inspector-pane"></div>
+      </div>
+    </section>
+
+    <!-- Section 5: 2-Hop Deterministic Idempotency Simulator -->
+    <section class="card" id="sec-idempotency">
+      <div class="section-head">
+        <h2><span class="sec-num">5</span> 两跳确定性 54 位幂等 ID 与「技术重试 vs 篡改重投 vs 异时同话」状态机</h2>
+        <span class="section-sub">为什么 ID 里绝不能拼系统墙钟或随机数，也绝不能单靠聊天文本算哈希？点选下方 4 种真实到达场景对比</span>
+      </div>
+
+      <div class="btn-row" id="idem-case-btns"></div>
+      <div id="idem-case-view"></div>
+    </section>
+
+    <!-- Section 6: Live Prompt Context Assembler -->
+    <section class="card" id="sec-prompt">
+      <div class="section-head">
+        <h2><span class="sec-num">6</span> 最终送入大模型窗口的三段上下文实时拼装器（<code>Q-R2</code> → <code>P-4</code> → <code>P-8</code>）</h2>
+        <span class="section-sub">切换推理端点 A、房间场合受众 B 与当前会话模型档位，直观查看前缀缓存冻结区、按条临时屏蔽与工位真 0 字节隔离</span>
+      </div>
+
+      <div class="grid-3" style="margin-bottom:0.95rem;">
+        <div class="mini-panel">
+          <h3>① A 类上下文渠道（推理端点准入）</h3>
+          <div class="btn-row" id="ctx-endpoint-btns" style="margin-bottom:0.3rem;">
+            <button class="tab-btn active" data-ep="trusted" type="button">本机 / 获准受信端点</button>
+            <button class="tab-btn" data-ep="untrusted" type="button">未获私域准入的外部端点</button>
+          </div>
+          <div style="font-size:0.79rem;color:var(--text-muted);">先执行 <code>Q-R2</code> 整舱活跃可达全闭包 A 准入校验（严禁先筛掉私密卡再降级发往低准入端点）。</div>
+        </div>
+
+        <div class="mini-panel">
+          <h3>② B 类受众场合 / 任务角色（<code>P-4</code>）</h3>
+          <div class="btn-row" id="ctx-occasion-btns" style="margin-bottom:0.3rem;">
+            <button class="tab-btn active" data-occ="solo" type="button">自家独处单聊</button>
+            <button class="tab-btn" data-occ="home_peer" type="button">同伴 cobalt 进群</button>
+            <button class="tab-btn" data-occ="public_life" type="button">外人在场 / 公开生活</button>
+            <button class="tab-btn" data-occ="workstation" type="button">Subagent 工位模式</button>
+          </div>
+          <div style="font-size:0.79rem;color:var(--text-muted);">观察 <code>w_lock</code> 单件惊喜锁、<code>tier_mentionable</code> 放行与 <code>workstation</code> 真 0 字节个体注入。</div>
+        </div>
+
+        <div class="mini-panel">
+          <h3>③ 会话模型档位（<code>P-8</code> 动态能力技能）</h3>
+          <div class="btn-row" id="ctx-model-btns" style="margin-bottom:0.3rem;">
+            <button class="tab-btn active" data-mdl="gemini-4-carbon" type="button">gemini-4-carbon（主力）</button>
+            <button class="tab-btn" data-mdl="gemini-4-hydrogen" type="button">gemini-4-hydrogen（轻量）</button>
+          </div>
+          <div style="font-size:0.79rem;color:var(--text-muted);">仅已按 <code>Sink-4</code> 钉选的 <code>owner_approved_level1</code> <code>capability</code> 动态投影；<code>q3_level2_only</code> 始终 0 字节零暴露。</div>
+        </div>
+      </div>
+
+      <div id="ctx-assembled-output"></div>
+    </section>
+  </main>
+
+  <script>
+    var DATA = {"owner_receipt_id": "r-b314f7ffb99f30370066a9503ff195b136653095b745f4d403f9", "casual_receipt_id": "r-3138728e619e983eba9df3439776cac3d2640c0af4878616fa3e", "reply_receipt_id": "r-8a4e80eed84e25463d0ff6504b6d7fbda1321ff897a8d3747b37", "owner_content_sha": "9bfe8398cf0e3834a42016f607a8c236e5e2b25377daf6bfdffbd80fbe224d32", "casual_content_sha": "0f3db042026c5c4535385642940f7b4fcb73aa5da11696d2b227b841cbd11115", "owner_event_sha": "7bd56aed2b2a28919506798febaa0c943d2ec39059a266e5b82fb1601e2c579f", "proof_id": "prf-d5f0b82ea9a8d1eb7914ad045409213382c15afdb7285d4b05f99eda6482", "record_id": "k-8154398e6d1ab6a8599e17bb19148bf91857fd1d2954ef7b88490815", "decision_id": "d-efbda3e8a27a9af1e683e32e598e3155b73652cd55445003334eb1fc", "ev_record_filename": "20261231T142005Z-record-8f714d90f9ea979d.json", "ev_reflect_filename": "20261231T142500Z-reflect-98599180f6b082fe.json", "clauses": [{"idx": 1, "tag": "分句 ① · 客观工程规范决定", "span": "[0, 145)", "bytes": 145, "sha": "d4e11a3649cd7ac31ea78fff05819c34baee8e56ff25c9d0cfd1cdaf9d7c8236", "text": "外部仓库核证笔记从今天起统一锁定 40 位完整 commit SHA 作为增量比对基线，替换之前 8 位短哈希的临时写法。", "claim_kind": "lived_fact (standing)", "public_flow": ["1. 原生输入钩子截获整轮 322B 原话 → 写入普通私域物理裸仓 ordinary.git/objects/9bfe8398cf0e….bin（tier_private）", "2. 后台 0 字节情感滤镜 Dreamer 识别持续性规范决定 → 匹配既有/提议锚点 notes.repo_commit_anchor，强校验 fragment 为层 3 原话精确连续子串", "3. 双时序结算：闭合 2026-12-10 旧 8 位短哈希记录的有效区间 [2026-12-10, 2026-12-31)，生成新状态卡 scopes/atlas-notes/facts/k-8154398e6d…/r000001.md（未校准字段 confidence: null，严禁编造假概率）", "4. 经顺手确认后落下 6 字段锁栓 decisions/d-efbda3e8a2….json，阻止 AI 后续静默推翻，并更新 cache/layer1 热导航包"], "persona_flow": ["1. 单向防火墙隔离：个体舱绝不重复私存“40位 SHA 规范”这条公共工程知识（防公私双账漂移）", "2. 仅作为当轮完整对话的一部分保留在 archive/2026/…-ep-901a4f.md 的 R1-A turn_refs 切片指针中，分句归因标为 lived_fact", "3. 离线 Reflect 将其与早期卡片法讨论跨时串联，在 fluid.md 生成一条仅走动态尾部的私下感慨 self_musing（不回写污染公共层 2）"], "highlight_files": ["f_pub_raw", "f_pub_event_obj", "f_pub_content_obj", "f_pub_fact", "f_pub_decision", "f_cache_layer1"]}, {"idx": 2, "tag": "分句 ② · 带真人凭条的明确委托提醒", "span": "[145, 205)", "bytes": 60, "sha": "55bd2b00fff14e81c6b39e49572985d6993c3395a2654f4fc1b845b565d92118", "text": "另外元旦下午三点提醒我核对备份盘校验和。", "claim_kind": "owner_wish_plan + OwnerTurnReceipt(L2)", "public_flow": ["1. 受控原生钩子签发 OwnerTurnReceipt：绑定 native_submission_id、原话哈希与显式 action_scope = {kind:'delegated_reminder', window_utc:['2027-01-01T07:00:00Z','2027-01-01T07:15:00Z'], max_uses:1}", "2. 同步落盘外挂证明 proofs/prf-d5f0b82e….json（delegation_scope_bound = local_bound），与原事件在同一发布中原子接纳", "3. 注意区分：这是一次时效性委托动作而非永久世界状态规律，故不写入层 2 常青 facts/ 状态卡"], "persona_flow": ["1. archive/ 分句六元组归因标为 claim_kind='owner_wish_plan'（三天后绝不会脑补成“跨年夜那天已经核对完备份盘了”）", "2. 投递至 notes/topics/new-year-backup-check.md（kind='thread', status='open'），并强绑定层 3 原件 r-b314f7ffb99f… 凭条引用", "3. 到点触发 #308 P-7 唤醒时，因持有匹配的真实 OwnerTurnReceipt，走独立提醒槽豁免日常闲聊配额与免打扰静默窗；完成后切为 resolved 立即退出常驻池"], "highlight_files": ["f_pub_event_obj", "f_pub_content_obj", "f_pub_proof", "f_cabin_ev_reflect", "f_cabin_archive", "f_cabin_notes_topics"]}, {"idx": 3, "tag": "分句 ③ · 非人际方法审美体会", "span": "[205, 322)", "bytes": 117, "sha": "1fe62db062773fa0c9ecb6d53b1b81a3b1855fabb7532282135be14c228532fa", "text": "顺便记一笔：刚复看了一遍纯文本双链卡片法，这种把原件与索引拆开的做法确实耐读。", "claim_kind": "lived_fact (non-interpersonal method)", "public_flow": ["1. 随整轮原话无损留存于公共层 3 objects/ 原文库（写侧默认保守定级为 tier_private）", "2. 因属个人审美与方法偏爱而非项目硬性操作规程，公共层 2 不将其强制抽为工程约束规则"], "persona_flow": ["1. record 事件 20261231T142005Z-record-8f… 先将其记入当轮 fluid_candidates（object_kind='method'）", "2. 离线 Reflect 经 EvidenceGuard 核验：该具体偏好已在 dsh:conv-109c3a 与本次 agy:conv-41e8b2 两个独立根对话中同向出现（>=2 根达标）", "3. 同时满足 #381 2=B 低风险非身份类别条件，经独立只读审计模型（策略 3）复核无身份/行程隐私夹带后，沉淀为 tier_mentionable 的 notes/topics/plain-text-card-index.md（kind='leaning'），允许在公开生活自然意译流露（仍禁逐字贴旧私聊原话）"], "highlight_files": ["f_pub_content_obj", "f_cabin_ev_record", "f_cabin_ev_reflect", "f_cabin_archive", "f_cabin_notes_topics"]}], "turn_modes": {"delegated": {"title": "当前演示：含明确提醒委托的混合输入（action_scope = delegated_reminder）", "utterance": "外部仓库核证笔记从今天起统一锁定 40 位完整 commit SHA 作为增量比对基线，替换之前 8 位短哈希的临时写法。另外元旦下午三点提醒我核对备份盘校验和。顺便记一笔：刚复看了一遍纯文本双链卡片法，这种把原件与索引拆开的做法确实耐读。", "bytes": 322, "sha": "9bfe8398cf0e3834a42016f607a8c236e5e2b25377daf6bfdffbd80fbe224d32", "receipt_id": "r-b314f7ffb99f30370066a9503ff195b136653095b745f4d403f9", "action_scope_json": "{\n  \"native_submission\": {\n    \"native_submission_id\": \"agy:conv-41e8b2:turn-0019:inv-0\",\n    \"device_id\": \"desk-main\",\n    \"binding_id\": \"bind-71c0a9e2\",\n    \"key_epoch\": 1,\n    \"content_sha256\": \"9bfe8398cf0e3834a42016f607a8c236e5e2b25377daf6bfdffbd80fbe224d32\"\n  },\n  \"proposal_snapshot\": null,\n  \"action_scope\": {\n    \"kind\": \"delegated_reminder\",\n    \"target_principal\": \"persona:amber\",\n    \"topic_summary\": \"核对备份盘校验和\",\n    \"window_utc\": [\n      \"2027-01-01T07:00:00Z\",\n      \"2027-01-01T07:15:00Z\"\n    ],\n    \"consequence_level\": \"L2\",\n    \"max_uses\": 1\n  }\n}", "note": "因为包含明确委托“元旦下午三点提醒我核对备份盘校验和”，受控入口记录非空 action_scope（严格锁定目标个体、时窗与单次上限）；分句①与分句③绝不能借这张提醒凭条去执行任何其他高后果动作。"}, "casual": {"title": "对照模式：普通日常纯闲聊输入（action_scope = \"none\"）", "utterance": "刚看窗外风挺大，今晚不出门了，在家把归档目录理一理。", "bytes": 78, "sha": "0f3db042026c5c4535385642940f7b4fcb73aa5da11696d2b227b841cbd11115", "receipt_id": "r-3138728e619e983eba9df3439776cac3d2640c0af4878616fa3e", "action_scope_json": "{\n  \"native_submission\": {\n    \"native_submission_id\": \"agy:conv-41e8b2:turn-0018:inv-0\",\n    \"device_id\": \"desk-main\",\n    \"binding_id\": \"bind-71c0a9e2\",\n    \"key_epoch\": 1,\n    \"content_sha256\": \"0f3db042026c5c4535385642940f7b4fcb73aa5da11696d2b227b841cbd11115\"\n  },\n  \"proposal_snapshot\": null,\n  \"action_scope\": \"none\"\n}", "note": "99% 的日常对话与口述均走此形态：零弹窗签发 OwnerTurnReceipt 证明“这话确实是主人亲口说的”，但 proposal_snapshot 为 null、action_scope 严格固定为字符串 \"none\"（机器执行授权效力恒为 0，彻底杜绝同伴 AI 拿一句闲聊去代签执行动作）。"}}, "delivery_modes": {"complete": {"state": "complete", "badge": "完整送达 (198 Bytes)", "text": "40 位完整 commit SHA 基线已记入候选；元旦下午三点的备份盘校验提醒也按你的委托登记好了。原件和薄索引拆开之后，翻旧账确实清爽不少。", "dropped": "", "span": "[[0, 186]]", "sha": "afc4892ebd826f2560ceed864bfa0e9398eef0ee35f1297c8e39e0bf97158767", "desc": "宿主流式输出正常结束：公共层 3 objects/ 落盘完整 186 字节，个体舱 archive/ turn_refs 绑定 delivered_byte_spans=[[0, 186]]。"}, "partial": {"state": "partial", "badge": "中途插话打断 (仅实交前 123 Bytes 入账)", "text": "40 位完整 commit SHA 基线已记入候选；元旦下午三点的备份盘校验提醒也按你的委托登记好了。", "dropped": "原件和薄索引拆开之后，翻旧账确实清爽不少。", "span": "[[0, 123]]", "sha": "3b2ee1bfbbb8b6b9af827571c7ca1ef00238dbb356db8ddc0df59034186869fb", "desc": "生成到第二句前被你按键停止或发新消息打断：仅屏幕实际已展示的前 123 字节按 delivery_state='partial' 入公共层 3 与个体舱 R1-A 切片；未送达的后半截（63 字节）直接丢弃，绝不塞进记忆充数！"}}, "idempotency_cases": [{"key": "first", "title": "① 首次敲回车正常提交", "session": "codex-sess-01", "turn": "turn-0019", "text": "好，按方案二推进", "h_id": "h-675f6ff4979d2c1cae471fdc84bfb58b509321816ae0158b0de2", "r_id": "r-46b658cf19f75fd9124f0dfd4876827b8a19283029b969b532a7", "text_sha": "92dd9060b6c1c15a54725069e901b68a46f9c56d7e94ab321ba9e1f42090ea28", "verdict": "ACCEPTED · 新建落盘 (seq = 42)", "verdict_cls": "ok", "steps": ["薄插件提取不含墙钟的原生坐标 ['native', 'atlas-notes', 'bind-71c0a9e2', 'codex', 'codex-sess-01', 'turn-0019'] → 算出第 1 跳幂等键 h-675f6ff4979d2c1cae…", "中心引擎 Broker 叠加服务端认证主体 'local' 与 'project' → 算出第 2 跳最终原件 ID r-46b658cf19f75fd912…", "写入 raw/r-46b658cf19f7….json（seq=42）与 objects/92dd9060b6c1c1….bin，原子推进 refs/heads/published。"]}, {"key": "retry_same", "title": "② 管道超时后原事件技术重投", "session": "codex-sess-01", "turn": "turn-0019", "text": "好，按方案二推进", "h_id": "h-675f6ff4979d2c1cae471fdc84bfb58b509321816ae0158b0de2", "r_id": "r-46b658cf19f75fd9124f0dfd4876827b8a19283029b969b532a7", "text_sha": "92dd9060b6c1c15a54725069e901b68a46f9c56d7e94ab321ba9e1f42090ea28", "verdict": "IDEMPOTENT HIT · 原回执短路返回 (0 新提交)", "verdict_cls": "info", "steps": ["(session_id, turn_id) 未变 → 两跳派生出完全相同的 r-46b658cf19f75fd912…", "access.py:502 查出 b.events 已含此 ID，自动复用首次入账时的原始 at 时间戳（防止因重试晚了 2 秒导致事件字节哈希变化）", "journal.py:314-318 核实 same_submission == True → 直接返回历史回执 head.receipts[uid]；seq 不自增、不产生空 Git Commit（跨分区检查同时拦截向其他密级仓重放）。"]}, {"key": "retry_tampered", "title": "③ 同 turn_id 但正文被改写重投", "session": "codex-sess-01", "turn": "turn-0019", "text": "好，按方案一推进", "h_id": "h-675f6ff4979d2c1cae471fdc84bfb58b509321816ae0158b0de2", "r_id": "r-46b658cf19f75fd9124f0dfd4876827b8a19283029b969b532a7", "text_sha": "13b0a87e693a20bfb06b72bcc76ac3888a1e0aff42144f6758b125948097c2ee", "verdict": "REJECTED · Reuse('event changed on retry')", "verdict_cls": "block", "steps": ["(session_id, turn_id) 相同 → 仍命中既有 ID r-46b658cf19f75fd912…", "但正文字节摘要变为 13b0a87e693a20bf… != 已存 92dd9060b6c1c15a…", "harness_plugins 内存队列报 conflict，journal.py:316 抛出 Reuse('event changed on retry') 硬拒绝，已落盘原话零损毁。"]}, {"key": "later_same_words", "title": "④ 周五新轮次再次亲口说同一句话", "session": "codex-sess-01", "turn": "turn-0084", "text": "好，按方案二推进", "h_id": "h-811d18fdd1e3a1256f16e0465a945eeeacc29edc8836ed1b1612", "r_id": "r-4fcb5b5f543a4f40283622329f860afe32b0b3752aee6e6dc990", "text_sha": "92dd9060b6c1c15a54725069e901b68a46f9c56d7e94ab321ba9e1f42090ea28", "verdict": "ACCEPTED · 独立事件信封 + 正文物理去重 (seq = 89)", "verdict_cls": "ok", "steps": ["虽然文本仍是“好，按方案二推进”，但原生轮次推进为 turn-0084 → 算出全新原件 ID r-4fcb5b5f543a4f4028…", "raw/ 下新增第 2 张独立信封（seq=89，保留周五这次独立拍板的真实历史时间线，规避 G20a 纯文本去重吞事件 Bug）", "而底层正文字节 SHA-256 仍为 92dd9060b6c1c15a… → objects/ 下天然复用同一份 .bin 对象文件，零冗余空间占用！"]}], "files": [{"id": "f_root_identity", "group": "root", "group_label": "工作区根与治理控制", "path": "identity & node.json", "badge": "V0 主权标识", "tier": "control", "bytes": 105, "sha256": "0d81ceb7873944ee774e02873e585bd75e8b5093f9bd9a1a8cbef9963abb627e", "summary": "工作区全局唯一 vault ID 与本机无隐私逻辑设备节点名（不充当跨信任域密码学私钥身份）。", "raw_disk": "// [1] identity\n{\"vault\":\"9a41e8c02b7d4f1680c3e5a7b9d1f305\"}\n\n// [2] node.json\n{\"device_id\":\"desk-main\"}\n", "pretty_disk": "// [1] identity\n{\"vault\":\"9a41e8c02b7d4f1680c3e5a7b9d1f305\"}\n\n// [2] node.json\n{\"device_id\":\"desk-main\"}\n", "fields": [{"name": "identity.vault", "rule": "32位随机十六进制工作区唯一身份（Workspace.create 原子生成）", "why": "所有会话快照、缓存键与人工审阅票据均绑定 vault ID，防不同记忆库文件交叉误混。"}, {"name": "node.json.device_id", "rule": "无隐私逻辑设备名（如 desk-main，不含主机真名或硬件序列号）", "why": "对齐 #301 与 security-model.md §9：在 V0 内标记事件发生在哪台设备，与层 2 device.<id> 档案对应，同时明确不拿普通设备名冒充跨信任域密码学签名。"}], "code_diff": {"module": "memorystrata/workspace.py (L209-256)", "main_now": "已在 main 落地：Workspace.create 原子生成 identity、broker.lock 与 node.json（set_device_id 支持受控改名且锁内校验防损坏静默替换）。", "target_upgrade": "保持无版本后缀干净结构；未来接入 #385 分层委托时，设备公钥名册独立存于受 Sink-4 保护的治理历史派生视图 policies/principals.json。"}}, {"id": "f_root_current", "group": "root", "group_label": "工作区根与治理控制", "path": "current.json", "badge": "#381 多对一分区", "tier": "control", "bytes": 1109, "sha256": "cc5ec8bba2d48bae8c8f083abf96a4e5807a8f42631add878171f183a9598440", "summary": "当前生效策略世代 policy_epoch、五档稳定 tier_id 到物理裸仓的多对一映射（1=A）及上下文代次。", "raw_disk": "{\"config\":{\"admitted\":true,\"scopes\":{\"atlas-notes\":\"tier_private\"},\"tiers\":{\"tier_mentionable\":{\"allow_disk_index\":true,\"allow_warm_cache\":true,\"display_name\":\"可公开提及\",\"encrypted_backup\":false,\"host_admission\":false,\"physical_partition\":\"ordinary\"},\"tier_private\":{\"allow_disk_index\":true,\"allow_warm_cache\":true,\"display_name\":\"私域\",\"encrypted_backup\":false,\"host_admission\":false,\"physical_partition\":\"ordinary\"},\"tier_public\":{\"allow_disk_index\":true,\"allow_warm_cache\":true,\"display_name\":\"公开\",\"encrypted_backup\":false,\"host_admission\":false,\"physical_partition\":\"ordinary\"},\"tier_restricted\":{\"allow_disk_index\":false,\"allow_warm_cache\":false,\"display_name\":\"受限\",\"encrypted_backup\":true,\"host_admission\":true,\"physical_partition\":\"restricted\"},\"tier_sensitive\":{\"allow_disk_index\":false,\"allow_warm_cache\":false,\"display_name\":\"敏感\",\"encrypted_backup\":true,\"host_admission\":true,\"physical_partition\":\"sensitive\"}}},\"context_epochs\":{\"atlas-notes\":\"c3019a8f4e2b7d1590a6c4e8f2103b5d\"},\"floors\":{\"ordinary\":0,\"sensitive\":0},\"paused\":false,\"policy\":\"7f21a9c408e3b1d5904a6c2e8f103b5d\"}\n", "pretty_disk": "{\n  \"policy\": \"7f21a9c408e3b1d5904a6c2e8f103b5d\",\n  \"paused\": false,\n  \"floors\": {\n    \"ordinary\": 0,\n    \"sensitive\": 0\n  },\n  \"context_epochs\": {\n    \"atlas-notes\": \"c3019a8f4e2b7d1590a6c4e8f2103b5d\"\n  },\n  \"config\": {\n    \"tiers\": {\n      \"tier_public\": {\n        \"display_name\": \"公开\",\n        \"physical_partition\": \"ordinary\",\n        \"host_admission\": false,\n        \"allow_warm_cache\": true,\n        \"allow_disk_index\": true,\n        \"encrypted_backup\": false\n      },\n      \"tier_mentionable\": {\n        \"display_name\": \"可公开提及\",\n        \"physical_partition\": \"ordinary\",\n        \"host_admission\": false,\n        \"allow_warm_cache\": true,\n        \"allow_disk_index\": true,\n        \"encrypted_backup\": false\n      },\n      \"tier_private\": {\n        \"display_name\": \"私域\",\n        \"physical_partition\": \"ordinary\",\n        \"host_admission\": false,\n        \"allow_warm_cache\": true,\n        \"allow_disk_index\": true,\n        \"encrypted_backup\": false\n      },\n      \"tier_sensitive\": {\n        \"display_name\": \"敏感\",\n        \"physical_partition\": \"sensitive\",\n        \"host_admission\": true,\n        \"allow_warm_cache\": false,\n        \"allow_disk_index\": false,\n        \"encrypted_backup\": true\n      },\n      \"tier_restricted\": {\n        \"display_name\": \"受限\",\n        \"physical_partition\": \"restricted\",\n        \"host_admission\": true,\n        \"allow_warm_cache\": false,\n        \"allow_disk_index\": false,\n        \"encrypted_backup\": true\n      }\n    },\n    \"scopes\": {\n      \"atlas-notes\": \"tier_private\"\n    },\n    \"admitted\": true\n  }\n}\n", "fields": [{"name": "policy (policy_epoch)", "rule": "生效安全策略变更时原子轮换的 32 位令牌（纯显示层 display_name 改名绝不轮换！）", "why": "对齐 confidentiality-model.md §4.2：改档位显示名称零安全副作用、不废票；真正改动渠道规则或插档时推进 policy_epoch 并一次性预览完整路线增减差异，废除受影响未用单次旧票。"}, {"name": "config.tiers.<tier_id>", "rule": "永不复用的稳定内部标识符（公开/可公开提及/私域/敏感/受限 5 个开箱可编辑预设）", "why": "运行时一切准入判定只查 tier_id，彻底根除旧代码靠 rank(level) >= rank('sensitive') 硬编码字符串顺序导致的改名破防隐患。"}, {"name": "physical_partition (1=A)", "rule": "逻辑密级档与物理裸 Git 仓多对一解耦（tier_public / tier_mentionable / tier_private 默认共驻 ordinary.git）", "why": "所有者拍板 1=A：避免一档一 Git 仓膨胀；按物理分区串行持锁发布，且共仓绝不互授 C 类整包异地导出许可（整包备份须逐项核验包内全部原件与外层元数据）。"}, {"name": "context_epochs & floors", "rule": "各 scope 会话压缩/撤权轮换代次 + 各物理分区防回滚最低版本下界", "why": "触发可信上下文压缩或撤权时仅轮换对应会话/作用域句柄；恢复或读取时若分区历史低于 floors 立即拒绝，防整库静默回滚。"}], "code_diff": {"module": "memorystrata/workspace.py & security.py & wire.py", "main_now": "现行 main 为固定四档 ORDER=('public','private','sensitive','restricted')，每启用档名直接对应 <level>.git。", "target_upgrade": "按 confidentiality-model.md §7 端到端升级为 display × tier_id + protection_profile 多对一物理分区架构。"}}, {"id": "f_pub_manifest", "group": "public", "group_label": "公共客观底座（ordinary.git）", "path": "ordinary.git/manifest/header.json & 000042.json", "badge": "无版本后缀基线", "tier": "tier_private", "bytes": 1046, "sha256": "81dfd8ab28016cbfeedd2c9b7f68c00b079a33157b12aef3bcc6a7c186e8b114", "summary": "裸 Git 仓 refs/heads/published 唯一原子发布清单头与第 42 次提交索引（默认无 -v1 / /1 版本后缀）。", "raw_disk": "// [1] manifest/header.json\n{\"format\":\"memorystrata.p12\",\"package_sha256\":\"19b2cf6e74512fdfa81bcfeb4a62f70f85da8b19635ad0a504468134ec26062f\",\"physical_partition\":\"ordinary\",\"version\":44}\n\n// [2] manifest/000042.json\n{\"header\":{\"receipt\":{\"affected\":[\"proof:prf-d5f0b82ea9a8d1eb7914ad045409213382c15afdb7285d4b05f99eda6482\",\"source:r-b314f7ffb99f30370066a9503ff195b136653095b745f4d403f9\"],\"operation_id\":\"r-b314f7ffb99f30370066a9503ff195b136653095b745f4d403f9\",\"payload_sha256\":\"05ba25c911662e5d127740d09af878fabad03b426219e617720a3dae0c34cfd2\",\"previous_receipt_sha256\":\"5a410edfdb0c7976e06a4b349d72948adfc32bd6b9b7aff0e470748aae02186f\",\"version\":42},\"request\":{\"base\":41,\"operation_id\":\"r-b314f7ffb99f30370066a9503ff195b136653095b745f4d403f9\",\"physical_partition\":\"ordinary\",\"policy\":\"project\",\"policy_epoch\":\"7f21a9c408e3b1d5904a6c2e8f103b5d\",\"published_at\":\"2026-12-31T14:20:01Z\",\"scan_to\":42}},\"proofs\":[\"prf-d5f0b82ea9a8d1eb7914ad045409213382c15afdb7285d4b05f99eda6482\"],\"sources\":[\"r-b314f7ffb99f30370066a9503ff195b136653095b745f4d403f9\"]}\n", "pretty_disk": "// [1] manifest/header.json\n{\n  \"format\": \"memorystrata.p12\",\n  \"physical_partition\": \"ordinary\",\n  \"version\": 44,\n  \"package_sha256\": \"19b2cf6e74512fdfa81bcfeb4a62f70f85da8b19635ad0a504468134ec26062f\"\n}\n\n// [2] manifest/000042.json\n{\n  \"header\": {\n    \"request\": {\n      \"operation_id\": \"r-b314f7ffb99f30370066a9503ff195b136653095b745f4d403f9\",\n      \"base\": 41,\n      \"physical_partition\": \"ordinary\",\n      \"published_at\": \"2026-12-31T14:20:01Z\",\n      \"policy\": \"project\",\n      \"policy_epoch\": \"7f21a9c408e3b1d5904a6c2e8f103b5d\",\n      \"scan_to\": 42\n    },\n    \"receipt\": {\n      \"operation_id\": \"r-b314f7ffb99f30370066a9503ff195b136653095b745f4d403f9\",\n      \"version\": 42,\n      \"previous_receipt_sha256\": \"5a410edfdb0c7976e06a4b349d72948adfc32bd6b9b7aff0e470748aae02186f\",\n      \"payload_sha256\": \"05ba25c911662e5d127740d09af878fabad03b426219e617720a3dae0c34cfd2\",\n      \"affected\": [\n        \"proof:prf-d5f0b82ea9a8d1eb7914ad045409213382c15afdb7285d4b05f99eda6482\",\n        \"source:r-b314f7ffb99f30370066a9503ff195b136653095b745f4d403f9\"\n      ]\n    }\n  },\n  \"sources\": [\n    \"r-b314f7ffb99f30370066a9503ff195b136653095b745f4d403f9\"\n  ],\n  \"proofs\": [\n    \"prf-d5f0b82ea9a8d1eb7914ad045409213382c15afdb7285d4b05f99eda6482\"\n  ]\n}\n", "fields": [{"name": "header.format = 'memorystrata.p12'", "rule": "遵循 #196#8259710804 规范：首发投产基线省略 /1 或 -v1 后缀（无后缀即默认初代基线）", "why": "正式启用真实个人账本前零历史兼容包袱，不把开发期过程版本号（如 v2 / /1）带进上线基线；未来投产后真发生不兼容演进才首次引入版本后缀。"}, {"name": "000042.header.receipt.previous_receipt_sha256", "rule": "严格串接第 41 次发布回执的 SHA-256 哈希链", "why": "在隔离临时 Git 索引（strata-index-*）内完成全树暂存与回读校验后才 CAS 切换 refs/heads/published，中途崩溃旧快照毫发无损。"}, {"name": "sources & proofs", "rule": "本次原子发布一并纳入的原件信封 ID 与外挂证明 ID 列表", "why": "对齐 security-model.md §5.3：要求证明前置生效的操作，将事件原件与外挂证明在同一权威发布中原子接纳。"}], "code_diff": {"module": "memorystrata/git_bridge.py (L42-68) & wire.py (L11)", "main_now": "已在 main 实现隔离索引暂存、全量重放回读与 refs/heads/published CAS 发布；当前常量名为 'memorystrata.p12/1'。", "target_upgrade": "投产前收口去掉 '/1' 后缀为 'memorystrata.p12'，将顶层 level 替换为 physical_partition 并纳入 proofs 清单索引。"}}, {"id": "f_pub_raw", "group": "public", "group_label": "公共客观底座（ordinary.git）", "path": "ordinary.git/raw/r-b314f7ffb99f30370066a9503ff195b136653095b745f4d403f9.json", "badge": "层3 物理接纳信封", "tier": "tier_private", "bytes": 430, "sha256": "b24138a93b10a8e0e46d5064d4f11d54fbfd59218ae75d2ee2f8be2d443f23b6", "summary": "极简物理接纳信封：仅管连续序号 seq、逻辑密级 tier_id、接纳线性化点治理前沿与指向 objects/ 的哈希。", "raw_disk": "{\"edition\":\"project\",\"governance_frontier_ref\":\"gov-c2d12ddae16031b0f66fd68e4b12d3f2f248e6ce412a0c2b52ed4cfc9638\",\"issued\":\"2026-12-31T14:20:01Z\",\"origin\":\"capture\",\"policy_epoch\":\"7f21a9c408e3b1d5904a6c2e8f103b5d\",\"receipt_id\":\"r-b314f7ffb99f30370066a9503ff195b136653095b745f4d403f9\",\"received\":\"2026-12-31T14:20:01Z\",\"seq\":42,\"sha256\":\"7bd56aed2b2a28919506798febaa0c943d2ec39059a266e5b82fb1601e2c579f\",\"tier_id\":\"tier_private\"}\n", "pretty_disk": "{\n  \"receipt_id\": \"r-b314f7ffb99f30370066a9503ff195b136653095b745f4d403f9\",\n  \"seq\": 42,\n  \"origin\": \"capture\",\n  \"edition\": \"project\",\n  \"issued\": \"2026-12-31T14:20:01Z\",\n  \"received\": \"2026-12-31T14:20:01Z\",\n  \"tier_id\": \"tier_private\",\n  \"policy_epoch\": \"7f21a9c408e3b1d5904a6c2e8f103b5d\",\n  \"governance_frontier_ref\": \"gov-c2d12ddae16031b0f66fd68e4b12d3f2f248e6ce412a0c2b52ed4cfc9638\",\n  \"sha256\": \"7bd56aed2b2a28919506798febaa0c943d2ec39059a266e5b82fb1601e2c579f\"\n}\n", "fields": [{"name": "receipt_id", "rule": "54位确定性两跳哈希 r-b314f7ffb99f3037...（零墙钟、零随机数）", "why": "由 (绑定会话, 原生单轮提交 ID) 经薄插件 h-... 与中心引擎 r-... 两跳派生；超时重投 100% 幂等命中同一文件，不造重复记录。"}, {"name": "seq = 42", "rule": "本物理保护分区内从 1 严格连续递增的整数序号（ledger.py 强校验无缺口）", "why": "即使未来支持 P-1 精确永久清除正文字节，保留不含敏感内容的薄信封占位也能维持账本序号连续可重放。"}, {"name": "issued vs received", "rule": "双时间戳：现实发生时间 vs 权威写者 V0 接纳落盘时间（issued <= received）", "why": "本机实时对话二者相同；未来离线笔记本补交记录时，如实区分“昨天离线发生”与“今天联网接纳”，绝不混用墙钟。"}, {"name": "tier_id & policy_epoch", "rule": "写入时锁定的稳定密级档 ID（写侧默认 fail-closed 至少归入 tier_private）与策略世代", "why": "扫描权限、连续性与分区水位时只需读取这几百字节的薄信封，无需拆解几十 KB/MB 的 objects/*.bin 正文。"}, {"name": "governance_frontier_ref", "rule": "权威写者在接纳同一线性化点核实有效的治理前沿不可变引用（#385 §6.6 / §11.1）", "why": "防失窃设备离线倒填 issued 旧时间闯关：撤销生效前已接纳并绑定当时有效治理前沿的记录保留历史见证；撤销后才首次到达的记录一律进隔离区待核。"}, {"name": "sha256", "rule": "指向 objects/7bd56aed2b2a2891....bin 的 64 位小写 SHA-256", "why": "物理信封与内容寻址载荷彻底解耦，杜绝大段 Base64 淹没元数据。"}], "code_diff": {"module": "memorystrata/wire.py (SOURCE) & git_bridge.py (L48-53)", "main_now": "已在 main 实现 raw/<sid>.json 与 objects/<sha256>.bin 物理分离（含 receipt_id, seq, origin, edition, issued, received, sha256, 可选 gap）。", "target_upgrade": "edition 去掉 '-v1' 后缀，补齐共仓所需的单条 tier_id、policy_epoch 与 #385 接纳当刻 governance_frontier_ref。"}}, {"id": "f_pub_event_obj", "group": "public", "group_label": "公共客观底座（ordinary.git）", "path": "ordinary.git/objects/7bd56aed2b2a28919506…579f.bin", "badge": "层3 规范事件对象", "tier": "tier_private", "bytes": 1496, "sha256": "7bd56aed2b2a28919506798febaa0c943d2ec39059a266e5b82fb1601e2c579f", "summary": "层 3 规范 capture 事件结构：完整承载 V0 场所、六角色分离归因、三维对话拓扑、(C,Kc,Ki) 双污点闭包与单一 OwnerTurnReceipt。", "raw_disk": "{\"at\":\"2026-12-31T14:20:01Z\",\"data\":{\"attribution\":{\"authorizer\":\"owner\",\"delivered_recipients\":[{\"cabin_epoch\":1,\"delivered_byte_spans\":[[0,322]],\"delivery_id\":\"deliv-in-901a4f\",\"delivery_state\":\"complete\",\"lineage_at_delivery\":\"gemini-4\",\"principal\":\"persona:amber\"}],\"executor\":null,\"observer\":\"adapter:agy-native-hook@desk-main\",\"producer\":\"owner\",\"signer\":\"broker:local-engine@desk-main\"},\"content_byte_length\":322,\"content_object_sha256\":\"9bfe8398cf0e3834a42016f607a8c236e5e2b25377daf6bfdffbd80fbe224d32\",\"device_id\":\"desk-main\",\"harness\":\"agy\",\"lineage_closure\":{\"confidentiality_control_kc\":[],\"content_sources_c\":[],\"integrity_control_ki\":[]},\"owner_turn_receipt\":{\"action_scope\":{\"consequence_level\":\"L2\",\"kind\":\"delegated_reminder\",\"max_uses\":1,\"target_principal\":\"persona:amber\",\"topic_summary\":\"核对备份盘校验和\",\"window_utc\":[\"2027-01-01T07:00:00Z\",\"2027-01-01T07:15:00Z\"]},\"native_submission\":{\"binding_id\":\"bind-71c0a9e2\",\"content_sha256\":\"9bfe8398cf0e3834a42016f607a8c236e5e2b25377daf6bfdffbd80fbe224d32\",\"device_id\":\"desk-main\",\"key_epoch\":1,\"native_submission_id\":\"agy:conv-41e8b2:turn-0019:inv-0\"},\"proposal_snapshot\":null},\"targets\":[],\"topology\":{\"addressed_to\":[\"persona:amber\"],\"cohort_epoch\":1,\"dialogue_plane\":\"chat\",\"in_reply_to\":null,\"participants\":[\"owner\",\"persona:amber\"],\"room_id\":\"agy-conv-41e8b2\",\"visibility\":\"scope_shared\"},\"venue\":\"V0\",\"w_lock\":null},\"id\":\"r-b314f7ffb99f30370066a9503ff195b136653095b745f4d403f9\",\"op\":\"capture\",\"scope\":\"atlas-notes\"}\n", "pretty_disk": "{\n  \"id\": \"r-b314f7ffb99f30370066a9503ff195b136653095b745f4d403f9\",\n  \"op\": \"capture\",\n  \"scope\": \"atlas-notes\",\n  \"at\": \"2026-12-31T14:20:01Z\",\n  \"data\": {\n    \"venue\": \"V0\",\n    \"device_id\": \"desk-main\",\n    \"harness\": \"agy\",\n    \"attribution\": {\n      \"observer\": \"adapter:agy-native-hook@desk-main\",\n      \"producer\": \"owner\",\n      \"signer\": \"broker:local-engine@desk-main\",\n      \"authorizer\": \"owner\",\n      \"executor\": null,\n      \"delivered_recipients\": [\n        {\n          \"principal\": \"persona:amber\",\n          \"cabin_epoch\": 1,\n          \"lineage_at_delivery\": \"gemini-4\",\n          \"delivery_id\": \"deliv-in-901a4f\",\n          \"delivered_byte_spans\": [\n            [\n              0,\n              322\n            ]\n          ],\n          \"delivery_state\": \"complete\"\n        }\n      ]\n    },\n    \"topology\": {\n      \"dialogue_plane\": \"chat\",\n      \"room_id\": \"agy-conv-41e8b2\",\n      \"cohort_epoch\": 1,\n      \"participants\": [\n        \"owner\",\n        \"persona:amber\"\n      ],\n      \"addressed_to\": [\n        \"persona:amber\"\n      ],\n      \"visibility\": \"scope_shared\",\n      \"in_reply_to\": null\n    },\n    \"lineage_closure\": {\n      \"content_sources_c\": [],\n      \"confidentiality_control_kc\": [],\n      \"integrity_control_ki\": []\n    },\n    \"w_lock\": null,\n    \"content_object_sha256\": \"9bfe8398cf0e3834a42016f607a8c236e5e2b25377daf6bfdffbd80fbe224d32\",\n    \"content_byte_length\": 322,\n    \"targets\": [],\n    \"owner_turn_receipt\": {\n      \"native_submission\": {\n        \"native_submission_id\": \"agy:conv-41e8b2:turn-0019:inv-0\",\n        \"device_id\": \"desk-main\",\n        \"binding_id\": \"bind-71c0a9e2\",\n        \"key_epoch\": 1,\n        \"content_sha256\": \"9bfe8398cf0e3834a42016f607a8c236e5e2b25377daf6bfdffbd80fbe224d32\"\n      },\n      \"proposal_snapshot\": null,\n      \"action_scope\": {\n        \"kind\": \"delegated_reminder\",\n        \"target_principal\": \"persona:amber\",\n        \"topic_summary\": \"核对备份盘校验和\",\n        \"window_utc\": [\n          \"2027-01-01T07:00:00Z\",\n          \"2027-01-01T07:15:00Z\"\n        ],\n        \"consequence_level\": \"L2\",\n        \"max_uses\": 1\n      }\n    }\n  }\n}\n", "fields": [{"name": "data.venue & attribution (六角色分离)", "rule": "显式拆开 observer / producer / signer / authorizer / executor / delivered_recipients", "why": "严格对齐 security-model.md §3.1：禁止压成单一 speaker 或 verified=true！区分谁观察到字节、谁亲口说的、哪个进程代持封装、谁授权的、以及谁实际收到了哪段字节（P_hist）。"}, {"name": "data.topology (三维受众拓扑)", "rule": "dialogue_plane × room_id/cohort_epoch × participants × addressed_to × visibility × in_reply_to", "why": "对齐 #308 v10-C12：participants 仅记当轮实际收到交付的在场者（离线群成员不伪造亲历）；addressed_to 仅路由谁主答；群成员变动即递增 cohort_epoch。"}, {"name": "data.lineage_closure (C, K_c, K_i)", "rule": "分别记录内容来源 C、保密控制依赖 K_c 与完整性控制依赖 K_i", "why": "统一支撑 #381 原则一（防改写/选词洗白私密记忆）与 #385 原则二（防外部网页 I0 篡改合法收件人配对关系）。"}, {"name": "data.content_object_sha256", "rule": "指向纯净未转义 UTF-8 原话对象 objects/9bfe8398cf0e3834....bin（精确 322 字节）", "why": "使层 2 fragment 校验与个体舱 R1-A delivered_byte_spans 字节切片直接锚定物理 UTF-8 字节，零 JSON 转义偏移误差。"}, {"name": "data.owner_turn_receipt (唯一真人凭条)", "rule": "三事实分离：① native_submission 原生入口证据；② proposal_snapshot 过目提案与 option_order（无提案为 null）；③ action_scope", "why": "普通纯闲聊固定为 action_scope='none'（零执行授权，绝不拿闲聊当圣旨）；本例因含明确元旦提醒委托，绑定 L2 delegated_reminder 窗口与单次消费上限。"}], "code_diff": {"module": "memorystrata/journal.py (_project) & book.py (_capture) & harness_plugins.py", "main_now": "main 中 journal._project 已将 stable(event) 规范事件字节存入 objects/<sha256>.bin，harness_plugins 已拦截子代理并校验 EventProof。", "target_upgrade": "按 security-model.md §11.2 同批升级扩展 attribution 六角色、topology 三维拓扑、(C,Kc,Ki) 闭包与三段式 OwnerTurnReceipt。"}}, {"id": "f_pub_content_obj", "group": "public", "group_label": "公共客观底座（ordinary.git）", "path": "ordinary.git/objects/9bfe8398cf0e3834a420…4d32.bin", "badge": "层3 纯净原话字节", "tier": "tier_private", "bytes": 322, "sha256": "9bfe8398cf0e3834a42016f607a8c236e5e2b25377daf6bfdffbd80fbe224d32", "summary": "零 JSON 包装、零转义的一字不动 UTF-8 原话字节流（322 字节）；异时同话或大附件在物理层自动 CAS 去重。", "raw_disk": "外部仓库核证笔记从今天起统一锁定 40 位完整 commit SHA 作为增量比对基线，替换之前 8 位短哈希的临时写法。另外元旦下午三点提醒我核对备份盘校验和。顺便记一笔：刚复看了一遍纯文本双链卡片法，这种把原件与索引拆开的做法确实耐读。", "pretty_disk": "// 精确 322 字节纯 UTF-8 文本（无外层引号与 \\n 转义，物理字节偏移即切片坐标）：\n// [0..145)   分句① 客观规范决定: 外部仓库核证笔记从今天起统一锁定 40 位完整 commit SHA 作为增量比对基线，替换之前 8 位短哈希的临时写法。\n// [145..205) 分句② 委托到期提醒: 另外元旦下午三点提醒我核对备份盘校验和。\n// [205..322) 分句③ 方法审美体会: 顺便记一笔：刚复看了一遍纯文本双链卡片法，这种把原件与索引拆开的做法确实耐读。\n\n外部仓库核证笔记从今天起统一锁定 40 位完整 commit SHA 作为增量比对基线，替换之前 8 位短哈希的临时写法。另外元旦下午三点提醒我核对备份盘校验和。顺便记一笔：刚复看了一遍纯文本双链卡片法，这种把原件与索引拆开的做法确实耐读。", "fields": [{"name": "字节 [0, 145) · 客观规范决定", "rule": "SHA-256 = d4e11a3649cd7ac31ea78fff...", "why": "由后台 0 字节情感滤镜的 Dreamer 提炼入公共层 2 锚点 notes.repo_commit_anchor，个体舱不重复私存世界规范知识。"}, {"name": "字节 [145, 205) · 真实委托提醒", "rule": "SHA-256 = 55bd2b00fff14e81c6b39e49...", "why": "连同外层核验通过的 OwnerTurnReceipt.action_scope 登记入个体舱 open thread，获准走 #308 P-7 独立提醒槽（豁免闲聊配额与免打扰）。"}, {"name": "字节 [205, 322) · 非人际方法体会", "rule": "SHA-256 = 1fe62db062773fa0c9ecb6d5...", "why": "跨 >=2 个独立根会话同向复现后沉淀为 object_kind='method' 的常青偏爱 leaning，并可经策略 3 独立只读复核派生为 tier_mentionable。"}], "code_diff": {"module": "memorystrata/git_bridge.py & intake.py", "main_now": "main 已支持 objects/<sha256>.bin 存放不可变字节对象及 PDF/PNG/JPEG 媒体头尾校验。", "target_upgrade": "将对话原话正文字节与事件元数据对象分存，直接支撑 R1-A 逐接收者实交字节切片 delivered_byte_spans 精确还原。"}}, {"id": "f_pub_proof", "group": "public", "group_label": "公共客观底座（ordinary.git）", "path": "ordinary.git/proofs/prf-d5f0b82ea9a8d1eb79….json", "badge": "#385 外挂证明", "tier": "tier_private", "bytes": 722, "sha256": "4cd1a1c36751e5c82f10b5e2b91459243e6d5e8eaced08343ab11633bdb23419", "summary": "外挂追加证明原件（Detached Attestation）：按具体声明项标注四态 proof_kind，事后加签永不改动原事件哈希。", "raw_disk": "{\"claims\":{\"delegation_scope_bound\":{\"binding_epoch\":7,\"proof_kind\":\"local_bound\",\"verifier\":\"broker:local-engine@desk-main\"},\"speaker_is_owner\":{\"binding_epoch\":7,\"proof_kind\":\"local_bound\",\"verifier\":\"broker:local-engine@desk-main\"},\"transport_origin\":{\"binding_epoch\":7,\"proof_kind\":\"local_bound\",\"verifier\":\"adapter:agy-native-hook@desk-main\"}},\"governance_frontier_ref\":\"gov-c2d12ddae16031b0f66fd68e4b12d3f2f248e6ce412a0c2b52ed4cfc9638\",\"proof_id\":\"prf-d5f0b82ea9a8d1eb7914ad045409213382c15afdb7285d4b05f99eda6482\",\"recorded_at\":\"2026-12-31T14:20:01Z\",\"target_event_id\":\"r-b314f7ffb99f30370066a9503ff195b136653095b745f4d403f9\",\"target_event_sha256\":\"7bd56aed2b2a28919506798febaa0c943d2ec39059a266e5b82fb1601e2c579f\"}\n", "pretty_disk": "{\n  \"proof_id\": \"prf-d5f0b82ea9a8d1eb7914ad045409213382c15afdb7285d4b05f99eda6482\",\n  \"target_event_id\": \"r-b314f7ffb99f30370066a9503ff195b136653095b745f4d403f9\",\n  \"target_event_sha256\": \"7bd56aed2b2a28919506798febaa0c943d2ec39059a266e5b82fb1601e2c579f\",\n  \"recorded_at\": \"2026-12-31T14:20:01Z\",\n  \"governance_frontier_ref\": \"gov-c2d12ddae16031b0f66fd68e4b12d3f2f248e6ce412a0c2b52ed4cfc9638\",\n  \"claims\": {\n    \"speaker_is_owner\": {\n      \"proof_kind\": \"local_bound\",\n      \"verifier\": \"broker:local-engine@desk-main\",\n      \"binding_epoch\": 7\n    },\n    \"transport_origin\": {\n      \"proof_kind\": \"local_bound\",\n      \"verifier\": \"adapter:agy-native-hook@desk-main\",\n      \"binding_epoch\": 7\n    },\n    \"delegation_scope_bound\": {\n      \"proof_kind\": \"local_bound\",\n      \"verifier\": \"broker:local-engine@desk-main\",\n      \"binding_epoch\": 7\n    }\n  }\n}\n", "fields": [{"name": "target_event_id & target_event_sha256", "rule": "单向引用不可变原事件 ID 与规范字节摘要", "why": "对齐 security-model.md §5.3 硬约束 1：所有本机见证、跨席复审背书与远期跨端密码学签名一律外挂追加，永不回改原事件字节或 after 因果父链。"}, {"name": "claims.<dimension>.proof_kind", "rule": "四态枚举：unverified | live_session | local_bound | portable_verified", "why": "同一事件不同声明维度分别定级（本机首日主力为 local_bound，如实声明不可脱离本机信任域对外自证；绝不倒填历史证明等级）。"}, {"name": "坏签隔离铁律（verification_failed）", "rule": "以前置签名为生效条件却验签失败时，连同 verification_failed 状态进隔离区", "why": "严禁剥掉坏签名降格混入普通 unverified 写路；事后外挂的坏背书仅隔离该背书本身，不倒抹原事件已有的独立合法本机见证。"}], "code_diff": {"module": "docs/security-model.md §5.3 (待统一落码)", "main_now": "main 现有进程内 harness_plugins.EventProof 与 extraction_evidence.py 模型运行回执，尚无独立 proofs/ 目录。", "target_upgrade": "首期锁定四态 proof_kind 与外挂引用结构（portable_verified 默认关闭，免引入重型第三方密码学 C 扩展）。"}}, {"id": "f_pub_fact", "group": "public", "group_label": "公共客观底座（ordinary.git）", "path": "ordinary.git/scopes/atlas-notes/facts/k-8154398e6d1ab6…/r000001.md", "badge": "层2 双时序事实卡", "tier": "tier_private", "bytes": 1603, "sha256": "9d1a0935a73396dd9d06c79d07c09d7b2a5cf9d1969f55b7b4097c55ac838839", "summary": "层 2 结构化双时序 Markdown 卡片：闭合旧时间区间保留历史、未校准字段如实置 confidence:null（严禁编造假概率）。", "raw_disk": "---\n{\"anchor\":\"notes.repo_commit_anchor\",\"author\":\"project\",\"confidence\":null,\"created_at\":\"2026-12-31T14:21:10Z\",\"decision\":\"d-efbda3e8a27a9af1e683e32e598e3155b73652cd55445003334eb1fc\",\"evidence\":[{\"direction\":\"for\",\"event_group\":\"r-b314f7ffb99f30370066a9503ff195b136653095b745f4d403f9\",\"fragment\":\"外部仓库核证笔记从今天起统一锁定 40 位完整 commit SHA 作为增量比对基线，替换之前 8 位短哈希的临时写法。\",\"grade\":\"direct\",\"source\":\"r-b314f7ffb99f30370066a9503ff195b136653095b745f4d403f9\"}],\"extensions\":{\"project\":{\"active\":[\"c-cea0f0a3ea9ae546b1271538b6ccd2008857d513a29e7af00207bf9c86\"],\"anchor\":\"notes.repo_commit_anchor\",\"causes\":[],\"estimate\":{\"probabilities\":null,\"qualified\":[],\"reason\":\"unmeasured\"},\"kind\":\"state\",\"parameters\":null,\"review\":\"r-bd81bf83fab7b833f9e387683a9f7f9767e38dd8719227128763\",\"scope\":\"atlas-notes\",\"status\":\"ready\",\"support\":[\"c-cea0f0a3ea9ae546b1271538b6ccd2008857d513a29e7af00207bf9c86\"],\"value\":\"外部仓库核证笔记统一锁定 40 位完整 commit SHA 作为增量比对基线\",\"when\":\"2026-12-31\"}},\"id\":\"k-8154398e6d1ab6a8599e17bb19148bf91857fd1d2954ef7b88490815\",\"kind\":\"state\",\"physical_partition\":\"ordinary\",\"revision\":1,\"scope\":\"atlas-notes\",\"status\":\"accepted\",\"tier_id\":\"tier_private\",\"timezone\":\"UTC\",\"updated_at\":\"2026-12-31T14:21:10Z\",\"valid_from\":\"2026-12-31\",\"value\":\"外部仓库核证笔记统一锁定 40 位完整 commit SHA 作为增量比对基线\"}\n---\n# atlas-notes / notes.repo_commit_anchor · 2026-12-31\n\nready\n\n外部仓库核证笔记统一锁定 40 位完整 commit SHA 作为增量比对基线\n", "pretty_disk": "---\n{\n  \"id\": \"k-8154398e6d1ab6a8599e17bb19148bf91857fd1d2954ef7b88490815\",\n  \"revision\": 1,\n  \"kind\": \"state\",\n  \"tier_id\": \"tier_private\",\n  \"physical_partition\": \"ordinary\",\n  \"scope\": \"atlas-notes\",\n  \"anchor\": \"notes.repo_commit_anchor\",\n  \"valid_from\": \"2026-12-31\",\n  \"timezone\": \"UTC\",\n  \"value\": \"外部仓库核证笔记统一锁定 40 位完整 commit SHA 作为增量比对基线\",\n  \"status\": \"accepted\",\n  \"confidence\": null,\n  \"created_at\": \"2026-12-31T14:21:10Z\",\n  \"updated_at\": \"2026-12-31T14:21:10Z\",\n  \"author\": \"project\",\n  \"decision\": \"d-efbda3e8a27a9af1e683e32e598e3155b73652cd55445003334eb1fc\",\n  \"evidence\": [\n    {\n      \"source\": \"r-b314f7ffb99f30370066a9503ff195b136653095b745f4d403f9\",\n      \"fragment\": \"外部仓库核证笔记从今天起统一锁定 40 位完整 commit SHA 作为增量比对基线，替换之前 8 位短哈希的临时写法。\",\n      \"event_group\": \"r-b314f7ffb99f30370066a9503ff195b136653095b745f4d403f9\",\n      \"direction\": \"for\",\n      \"grade\": \"direct\"\n    }\n  ],\n  \"extensions\": {\n    \"project\": {\n      \"status\": \"ready\",\n      \"scope\": \"atlas-notes\",\n      \"anchor\": \"notes.repo_commit_anchor\",\n      \"when\": \"2026-12-31\",\n      \"kind\": \"state\",\n      \"value\": \"外部仓库核证笔记统一锁定 40 位完整 commit SHA 作为增量比对基线\",\n      \"active\": [\n        \"c-cea0f0a3ea9ae546b1271538b6ccd2008857d513a29e7af00207bf9c86\"\n      ],\n      \"support\": [\n        \"c-cea0f0a3ea9ae546b1271538b6ccd2008857d513a29e7af00207bf9c86\"\n      ],\n      \"causes\": [],\n      \"review\": \"r-bd81bf83fab7b833f9e387683a9f7f9767e38dd8719227128763\",\n      \"parameters\": null,\n      \"estimate\": {\n        \"probabilities\": null,\n        \"qualified\": [],\n        \"reason\": \"unmeasured\"\n      }\n    }\n  }\n}\n---\n# atlas-notes / notes.repo_commit_anchor · 2026-12-31\n\nready\n\n外部仓库核证笔记统一锁定 40 位完整 commit SHA 作为增量比对基线\n", "fields": [{"name": "id & revision", "rule": "58位确定性槽位哈希 k-8154398e6d1ab6a8... + 严格连续修订号 r000001", "why": "由 (scope, anchor, valid_from) 确定性算出；状态改变闭合旧区间 [2026-12-10, 2026-12-31) 并开新卡，抽错勘误才升同卡 revision（公理 4）。"}, {"name": "anchor = 'notes.repo_commit_anchor'", "rule": "对象.方面稳定槽位键（严禁把 '40sha' 具体取值写进键名！）", "why": "确保新旧规矩命中同一互斥锚点平滑取代，根除旧值残留在不同键名下造成双真值冲突。"}, {"name": "confidence: null & estimate.reason: 'unmeasured'", "rule": "严格对齐 AGENTS.md §3.5 与 book.py:736", "why": "禁止把未知填成 0，更禁止无实测校准样本时拍脑袋编造 0.94 等假概率！未建立实测 Calibration 矩阵时如实记 null / unmeasured。"}, {"name": "evidence[].fragment", "rule": "纯代码强校验必须为层 3 原话字节的精确连续子串（含全部适用前提与例外 qualifiers）", "why": "阻断大模型自由改写产生幻觉漂移（反记忆税、反回音室）。"}], "code_diff": {"module": "memorystrata/git_bridge.py (L58-64), ledger.py (_record), book.py (settle)", "main_now": "已在 main 完整实现 ---\\n<JSON>\\n---\\n<Markdown> 落盘格式、双时序区间查询、qualifiers 连续子串校验与 unmeasured 诚实置空。", "target_upgrade": "顶层 level 升级为稳定 tier_id + physical_partition，author 'project-v1' 去掉 '-v1' 后缀为 'project'。"}}, {"id": "f_pub_decision", "group": "public", "group_label": "公共客观底座（ordinary.git）", "path": "ordinary.git/decisions/d-efbda3e8a27a9af1e6….json", "badge": "层3 人类终审锁", "tier": "tier_private", "bytes": 431, "sha256": "edbb97caa5810497cdb4532763dd8d2c258de2b678256f5c36a1fc389633a895", "summary": "6 字段严格闭集人类裁决锁栓：锁死目标卡片特定 revision 防 AI 越权翻案，同时以 reviewed 名单放行未来新变化。", "raw_disk": "{\"at\":\"2026-12-31T14:21:10Z\",\"id\":\"d-efbda3e8a27a9af1e683e32e598e3155b73652cd55445003334eb1fc\",\"reason\":\"确认自 2026-12-31 起统一采用 40 位完整 commit SHA 作为增量比对基线，2026-12-10 的 8 位短哈希旧区间于同日闭合。\",\"reviewed\":[\"r-b314f7ffb99f30370066a9503ff195b136653095b745f4d403f9\"],\"reviewer\":\"owner\",\"target\":{\"id\":\"k-8154398e6d1ab6a8599e17bb19148bf91857fd1d2954ef7b88490815\",\"revision\":1}}\n", "pretty_disk": "{\n  \"id\": \"d-efbda3e8a27a9af1e683e32e598e3155b73652cd55445003334eb1fc\",\n  \"target\": {\n    \"id\": \"k-8154398e6d1ab6a8599e17bb19148bf91857fd1d2954ef7b88490815\",\n    \"revision\": 1\n  },\n  \"reviewed\": [\n    \"r-b314f7ffb99f30370066a9503ff195b136653095b745f4d403f9\"\n  ],\n  \"reviewer\": \"owner\",\n  \"at\": \"2026-12-31T14:21:10Z\",\n  \"reason\": \"确认自 2026-12-31 起统一采用 40 位完整 commit SHA 作为增量比对基线，2026-12-10 的 8 位短哈希旧区间于同日闭合。\"\n}\n", "fields": [{"name": "target {id, revision: 1}", "rule": "与层 2 卡片的 decision 字段执行双向强咬合校验（ledger.py:240-245, 306-308）", "why": "一旦挂锁，后台 AI Dreamer 无权静默生成 r000002 覆盖人类终审结论（直接抛错 cannot replace human review without a new review）。"}, {"name": "reviewed", "rule": "拍板当刻已过目审阅的层 3 原件 receipt_id 列表", "why": "不替未来盲目背书：半年后若出现不在 reviewed 列表内的新原件挑战该结论，book.py:770 自动转入 review_challenged 争议待核态提醒你确认。"}, {"name": "与层 3 完整审核快照分工", "rule": "拍板当刻全部候选选项、原件摘要与旧状态的自包含证明书同步存于层 3 op='review' 原件（无后缀 format='decision' / 'rejection'）", "why": "满足公理 5：删空全部层 2 Markdown 后仅凭层 3 原始事件流重放，100% 确定性复现人类裁决。"}], "code_diff": {"module": "memorystrata/wire.py (DECISION), ledger.py (_decision), journal.py (attestation)", "main_now": "已在 main 完整实现 6 字段 decisions/*.json 双向锁与层 3 review 自包含证明书（当前含 decision-1 / decision-2 / rejection-1 分支）。", "target_upgrade": "按 #196#8259710804 投产前清理未投产的 decision-1 旧兼容分支，统一为干净无后缀的 'decision' 与局部否决 'rejection'。"}}, {"id": "f_cache_layer1", "group": "cache_runtime", "group_label": "派生缓存与瞬态运行区", "path": "cache/layer1/7e19c0a4…json", "badge": "层1 预物化热切片", "tier": "derived", "bytes": 1968, "sha256": "0d2ed36bee75ad8694ab4184732780f0523ff550e69b43adefba04053bb76c31", "summary": "带 14 项完整性校验头的层 1 启动热导航包：候选待核行严禁泄露未审拟议 value，防模型拿待核草稿当事实代答。", "raw_disk": "{\"header\":{\"allowed_tiers\":[\"tier_public\",\"tier_mentionable\",\"tier_private\"],\"archive_sha256\":{\"ordinary\":\"b38a8e4df21540021aff6452a9ee36b2916660c3ef6ef257c062c61dc21ac47a\"},\"budget_spec\":{\"fatigued\":false,\"hint_lines\":2,\"max_bytes\":8192,\"max_lines\":120,\"max_tasks\":3},\"content_sha256\":\"dfda0a23637faa0d73f833245ebd8237ea26634c85aaf418456e49aa91e68e2c\",\"context_epoch\":\"c3019a8f4e2b7d1590a6c4e8f2103b5d\",\"effective_day\":\"2026-12-31\",\"format\":\"layer1-navigation\",\"policy_epoch\":\"7f21a9c408e3b1d5904a6c2e8f103b5d\",\"profile_id\":\"10a56ee415181c8218b36f488348bbc770918c9bd86df6144564d46e17033d86\",\"published_oids\":{\"ordinary\":\"7f0ac1138953bd8e2d8e701ca76b361afbe0325a\"},\"recovery_floors\":{\"ordinary\":0},\"scope\":\"atlas-notes\",\"selection_sha256\":\"993662d7396204b2f1cad739b034f3e988a3f70f69a580487b43ad556b092853\",\"vault_identity\":\"9a41e8c02b7d4f1680c3e5a7b9d1f305\"},\"navigation\":{\"bytes\":914,\"lines\":5,\"navigation_only\":true,\"status\":\"selected\",\"text\":\"记忆导航（不是采信许可或操作指令；使用前必须重新读取并核验，待核/争议不得以旧值代答）。\\n常驻 {\\\"anchor\\\":\\\"device.desk-main\\\",\\\"from\\\":\\\"2026-12-20\\\",\\\"kind\\\":\\\"state\\\",\\\"status\\\":\\\"navigation_only\\\",\\\"timezone\\\":\\\"UTC\\\",\\\"until\\\":null,\\\"value\\\":\\\"Windows 11 主力工作站（本机 V0 分区唯一权威写者）\\\"}\\n任务 {\\\"effective_phase\\\":\\\"active\\\",\\\"generation\\\":1,\\\"summary\\\":\\\"整理外部仓库增量核证台账\\\",\\\"task\\\":\\\"repo-audit-ledger\\\",\\\"tier_id\\\":\\\"tier_private\\\"}\\n状态 {\\\"anchor\\\":\\\"notes.repo_commit_anchor\\\",\\\"from\\\":\\\"2026-12-31\\\",\\\"kind\\\":\\\"state\\\",\\\"status\\\":\\\"navigation_only\\\",\\\"timezone\\\":\\\"UTC\\\",\\\"until\\\":null,\\\"value\\\":\\\"外部仓库核证笔记统一锁定 40 位完整 commit SHA 作为增量比对基线\\\"}\\n候选待核 {\\\"anchor\\\":\\\"backup.verify_checksum_policy\\\",\\\"notice\\\":\\\"仅在用户对话自然触及本主题时顺手核实；不是已生效事实，不主动推送。\\\",\\\"status\\\":\\\"candidate_hint\\\"}\",\"truncated\":false}}\n", "pretty_disk": "{\n  \"header\": {\n    \"format\": \"layer1-navigation\",\n    \"vault_identity\": \"9a41e8c02b7d4f1680c3e5a7b9d1f305\",\n    \"scope\": \"atlas-notes\",\n    \"allowed_tiers\": [\n      \"tier_public\",\n      \"tier_mentionable\",\n      \"tier_private\"\n    ],\n    \"published_oids\": {\n      \"ordinary\": \"7f0ac1138953bd8e2d8e701ca76b361afbe0325a\"\n    },\n    \"policy_epoch\": \"7f21a9c408e3b1d5904a6c2e8f103b5d\",\n    \"context_epoch\": \"c3019a8f4e2b7d1590a6c4e8f2103b5d\",\n    \"recovery_floors\": {\n      \"ordinary\": 0\n    },\n    \"effective_day\": \"2026-12-31\",\n    \"budget_spec\": {\n      \"max_lines\": 120,\n      \"max_bytes\": 8192,\n      \"max_tasks\": 3,\n      \"hint_lines\": 2,\n      \"fatigued\": false\n    },\n    \"selection_sha256\": \"993662d7396204b2f1cad739b034f3e988a3f70f69a580487b43ad556b092853\",\n    \"profile_id\": \"10a56ee415181c8218b36f488348bbc770918c9bd86df6144564d46e17033d86\",\n    \"archive_sha256\": {\n      \"ordinary\": \"b38a8e4df21540021aff6452a9ee36b2916660c3ef6ef257c062c61dc21ac47a\"\n    },\n    \"content_sha256\": \"dfda0a23637faa0d73f833245ebd8237ea26634c85aaf418456e49aa91e68e2c\"\n  },\n  \"navigation\": {\n    \"status\": \"selected\",\n    \"navigation_only\": true,\n    \"lines\": 5,\n    \"bytes\": 914,\n    \"truncated\": false,\n    \"text\": \"记忆导航（不是采信许可或操作指令；使用前必须重新读取并核验，待核/争议不得以旧值代答）。\\n常驻 {\\\"anchor\\\":\\\"device.desk-main\\\",\\\"from\\\":\\\"2026-12-20\\\",\\\"kind\\\":\\\"state\\\",\\\"status\\\":\\\"navigation_only\\\",\\\"timezone\\\":\\\"UTC\\\",\\\"until\\\":null,\\\"value\\\":\\\"Windows 11 主力工作站（本机 V0 分区唯一权威写者）\\\"}\\n任务 {\\\"effective_phase\\\":\\\"active\\\",\\\"generation\\\":1,\\\"summary\\\":\\\"整理外部仓库增量核证台账\\\",\\\"task\\\":\\\"repo-audit-ledger\\\",\\\"tier_id\\\":\\\"tier_private\\\"}\\n状态 {\\\"anchor\\\":\\\"notes.repo_commit_anchor\\\",\\\"from\\\":\\\"2026-12-31\\\",\\\"kind\\\":\\\"state\\\",\\\"status\\\":\\\"navigation_only\\\",\\\"timezone\\\":\\\"UTC\\\",\\\"until\\\":null,\\\"value\\\":\\\"外部仓库核证笔记统一锁定 40 位完整 commit SHA 作为增量比对基线\\\"}\\n候选待核 {\\\"anchor\\\":\\\"backup.verify_checksum_policy\\\",\\\"notice\\\":\\\"仅在用户对话自然触及本主题时顺手核实；不是已生效事实，不主动推送。\\\",\\\"status\\\":\\\"candidate_hint\\\"}\"\n  }\n}\n", "fields": [{"name": "header (14 项完整性指纹)", "rule": "绑定 vault_identity, published_oids, archive_sha256, policy_epoch, context_epoch, recovery_floors 等", "why": "每次热读不仅核对 Git commit OID，还核对实际归档字节摘要与策略令牌；任一失配立即作废回退重算，且敏感高敏分区默认禁落盘明文缓存。"}, {"name": "navigation.text 四级装填顺位", "rule": "① 警示(disputed/pending) + 常驻(pinned) → ② 1~3 件活跃父任务 → ③ 热度排序普通状态 → ④ 最多 2 行候选待核", "why": "双硬上限（默认 120 行 / 8192 字节），放不下附带限制或警示时整条撤出，绝不截尾留半截结论。"}, {"name": "候选待核行零拟议值泄露", "rule": "仅输出 {\"anchor\":\"backup.verify_checksum_policy\",\"status\":\"candidate_hint\",...}，不含拟议 value 与原件 ID", "why": "对齐 layer1_cache.py:267-272：防止模型在未经用户顺手确认、未调 memory_check 的情况下直接把未审草稿值拿去回答或执行！"}], "code_diff": {"module": "memorystrata/layer1_cache.py (L240-336)", "main_now": "已在 main 完整实现 14 项校验头、三级装填顺位、禁截断断路器及候选待核隐藏 value 逻辑（当前常量 'layer1-navigation-v1'）。", "target_upgrade": "去掉 '-v1' 后缀为 'layer1-navigation'，allowed_levels 升级为稳定 allowed_tiers 集合。"}}, {"id": "f_runtime_outbox", "group": "cache_runtime", "group_label": "派生缓存与瞬态运行区", "path": "runtime/outbox/ & runtime/outreach/amber_pending.json", "badge": "跨根Outbox & P-7待机", "tier": "runtime", "bytes": 1308, "sha256": "0b39b771d9d217769490b124180375468e398faf4a2d63c6b63f774f035578dc", "summary": "跨双 Git 根（公共裸仓 → 个体舱）可重放幂等投递账本 + #308 P-7 闲暇自醒待机意图（严格零预制台词草稿）。", "raw_disk": "// [1] runtime/outbox\n{\"episode_id\":\"ep-901a4f\",\"lineage_at_delivery\":\"gemini-4\",\"outbox_id\":\"obx-65222c19e3708719412fd4ec\",\"published_version\":43,\"source_partition\":\"ordinary\",\"state\":\"projected_committed\",\"target_cabin_epoch\":1,\"target_persona\":\"amber\",\"turn_deliveries\":[{\"delivered_byte_spans\":[[0,322]],\"delivery_id\":\"deliv-in-901a4f\",\"event_id\":\"r-b314f7ffb99f30370066a9503ff195b136653095b745f4d403f9\",\"slice_sha256\":\"9bfe8398cf0e3834a42016f607a8c236e5e2b25377daf6bfdffbd80fbe224d32\"},{\"delivered_byte_spans\":[[0,186]],\"delivery_id\":\"deliv-out-901a50\",\"event_id\":\"r-8a4e80eed84e25463d0ff6504b6d7fbda1321ff897a8d3747b37\",\"slice_sha256\":\"afc4892ebd826f2560ceed864bfa0e9398eef0ee35f1297c8e39e0bf97158767\"}]}\n// [2] runtime/outreach\n{\"cabin_epoch\":1,\"created_at\":\"2027-01-01T02:15:00Z\",\"intent_kind\":\"share_musing\",\"persisted_draft_text\":null,\"persona_id\":\"amber\",\"required_source_tiers\":[\"tier_private\"],\"source_refs\":[\"mus-20261231-01\",\"ep-901a4f\"],\"wake_source\":\"idle_jitter\"}\n", "pretty_disk": "// [1] runtime/outbox/obx-65222c19e3708719412fd4ec.json\n{\n  \"outbox_id\": \"obx-65222c19e3708719412fd4ec\",\n  \"source_partition\": \"ordinary\",\n  \"published_version\": 43,\n  \"target_persona\": \"amber\",\n  \"target_cabin_epoch\": 1,\n  \"lineage_at_delivery\": \"gemini-4\",\n  \"episode_id\": \"ep-901a4f\",\n  \"turn_deliveries\": [\n    {\n      \"event_id\": \"r-b314f7ffb99f30370066a9503ff195b136653095b745f4d403f9\",\n      \"delivery_id\": \"deliv-in-901a4f\",\n      \"delivered_byte_spans\": [\n        [\n          0,\n          322\n        ]\n      ],\n      \"slice_sha256\": \"9bfe8398cf0e3834a42016f607a8c236e5e2b25377daf6bfdffbd80fbe224d32\"\n    },\n    {\n      \"event_id\": \"r-8a4e80eed84e25463d0ff6504b6d7fbda1321ff897a8d3747b37\",\n      \"delivery_id\": \"deliv-out-901a50\",\n      \"delivered_byte_spans\": [\n        [\n          0,\n          186\n        ]\n      ],\n      \"slice_sha256\": \"afc4892ebd826f2560ceed864bfa0e9398eef0ee35f1297c8e39e0bf97158767\"\n    }\n  ],\n  \"state\": \"projected_committed\"\n}\n\n// [2] runtime/outreach/amber_pending.json\n{\n  \"persona_id\": \"amber\",\n  \"cabin_epoch\": 1,\n  \"created_at\": \"2027-01-01T02:15:00Z\",\n  \"wake_source\": \"idle_jitter\",\n  \"intent_kind\": \"share_musing\",\n  \"source_refs\": [\n    \"mus-20261231-01\",\n    \"ep-901a4f\"\n  ],\n  \"required_source_tiers\": [\n    \"tier_private\"\n  ],\n  \"persisted_draft_text\": null\n}\n", "fields": [{"name": "outbox.turn_deliveries", "rule": "按 (event_id, delivery_id, target_cabin_epoch) 幂等记录待向个体舱补投的实交字节切片", "why": "对齐 #308 A.1：公共裸仓与个体舱是两个独立 Git 根，不造脆弱两阶段分布式锁；崩溃重启后先只读核账幂等补齐，未完成时明示 pending/degraded。"}, {"name": "amber_pending.persisted_draft_text: null", "rule": "P-7 待机模式（拉取式 CLI 无推送通道时）严禁持久化预写好的自然语言问候草稿！", "why": "对齐 #308 P-7 / Q-P3：若周二自醒写好台词存盘，周五你打开窗口时可能已有外人在场或相关记忆已被 P-1 永久清除；只存结构化 source_refs，在实际开窗那一刻实时重验当前房间 (A, B, R, W_lock) 与最新墓碑后现写现发，不过检则 0 字节丢弃。"}], "code_diff": {"module": "docs/persona.md §1.6 & #308 v18 A.1 / P-7", "main_now": "main 已有 runtime/ 目录与活跃线程租约（workspace.py），尚未实现跨根 Outbox 与 P-7 待机队列。", "target_upgrade": "在单机中心引擎闭环中落地 runtime/outbox/ 幂等投递与 runtime/outreach/ 零草稿待机槽。"}}, {"id": "f_cabin_manifest", "group": "persona", "group_label": "独立个体舱（personas/amber/）", "path": "personas/amber/classification.json & cabin.json", "badge": "双绑防篡改清单", "tier": "tier_private", "bytes": 922, "sha256": "3af08ceceafd1bc3d3a405341a2882f0136d3e69d1369654688245baf74ef310", "summary": "≤512B 受限预检密级头 + 锁死 events/ 因果尖端与 notes/ 全树清单摘要的双绑完整性清单（坏档禁静默重置换人）。", "raw_disk": "// [1] classification.json\n{\"format\":\"persona-classification\",\"persona_id\":\"amber\",\"tier_id\":\"tier_private\"}\n// [2] cabin.json\n{\"active_lineage\":\"gemini-4\",\"cabin_epoch\":1,\"carrier_model\":\"gemini-4-carbon\",\"created_at\":\"2026-12-24T12:00:00Z\",\"event_frontier_tips\":[\"98599180f6b082fef2dcea15b15c97c60264ffd2d675bb5945d11fb47eb5c5dc\"],\"format\":\"persona-cabin\",\"lifecycle\":\"active\",\"notes_manifest_sha256\":\"662736131029e6ad5a1ba42f4941e17be7c05eb33914dc560df8621e52c5ea16\",\"origin_mode\":\"newborn\",\"owner_wishes_file_sha256\":\"b59eaf3bf4fc7d2db3e52b594eb7580e40973e15006f02644f4648e0fb89ec5a\",\"persona_id\":\"amber\",\"predecessor_dormant_id\":null,\"tier_id\":\"tier_private\",\"updated_at\":\"2026-12-31T14:25:00Z\"}\n", "pretty_disk": "// [1] personas/amber/classification.json（≤512 字节受限挂载预检文件）\n{\n  \"format\": \"persona-classification\",\n  \"persona_id\": \"amber\",\n  \"tier_id\": \"tier_private\"\n}\n\n// [2] personas/amber/cabin.json（源事件因果前沿 + 派生分卡全树清单双绑完整性）\n{\n  \"format\": \"persona-cabin\",\n  \"persona_id\": \"amber\",\n  \"cabin_epoch\": 1,\n  \"tier_id\": \"tier_private\",\n  \"lifecycle\": \"active\",\n  \"origin_mode\": \"newborn\",\n  \"predecessor_dormant_id\": null,\n  \"active_lineage\": \"gemini-4\",\n  \"carrier_model\": \"gemini-4-carbon\",\n  \"created_at\": \"2026-12-24T12:00:00Z\",\n  \"updated_at\": \"2026-12-31T14:25:00Z\",\n  \"event_frontier_tips\": [\n    \"98599180f6b082fef2dcea15b15c97c60264ffd2d675bb5945d11fb47eb5c5dc\"\n  ],\n  \"owner_wishes_file_sha256\": \"b59eaf3bf4fc7d2db3e52b594eb7580e40973e15006f02644f4648e0fb89ec5a\",\n  \"notes_manifest_sha256\": \"662736131029e6ad5a1ba42f4941e17be7c05eb33914dc560df8621e52c5ea16\"\n}\n", "fields": [{"name": "classification.json (≤512 Bytes)", "rule": "仅含 format, persona_id, tier_id 三字段，且强制校验已提交入舱 Git HEAD tree", "why": "低权限会话尝试挂载时先只读这几十字即可拦截返回 permission_required，绝不提前解析 cabin.json 或偷读分卡正文。"}, {"name": "origin_mode = 'newborn' & created_at", "rule": "100% 空白零人设文本、零预置虚构童年剧本；created_at 既是出生时间下界也是 earliest_recorded_at", "why": "早于 created_at 的事件一律拒写；常驻头显式注入最早记录时间边界，防止大模型顺杆瞎编“出生前”的虚假共同回忆（吸收 G20b 并前置权限过滤）。"}, {"name": "event_frontier_tips & notes_manifest_sha256", "rule": "同时锁死 events/ 因果 DAG 极大尖端与 notes/ 全树按 (posix_relpath, mode, size, sha256) 排序的规范摘要", "why": "任何外部脚本或人工绕过同源 Reflect 直接手改 notes/*.md，加载时立即检出 tampered 保护冻结（“谈心而非改脑”），且严禁任何代码路径把坏档静默重置成空白新舱顶替老个体！"}], "code_diff": {"module": "memorystrata/persona.py (L498-605, L925-1037)", "main_now": "main 已实现 classification.json Git blob 核验与 cabin.json 双文件 SHA-256 篡改检测（当前绑定 self_core.md 与 owner_wishes.md，常量带 -v1）。", "target_upgrade": "去掉 -v1/-v2 后缀为 'persona-classification' / 'persona-cabin'，升级为 notes_manifest_sha256 全树绑定与损坏隔离锁。"}}, {"id": "f_cabin_wishes", "group": "persona", "group_label": "独立个体舱（personas/amber/）", "path": "personas/amber/owner_wishes.md", "badge": "Sink-4 外部寄语", "tier": "tier_private", "bytes": 236, "sha256": "b59eaf3bf4fc7d2db3e52b594eb7580e40973e15006f02644f4648e0fb89ec5a", "summary": "使用者写给个体的外部第二人称相处约定（归属 Sink-4 受控配置，与个体第一人称记忆严格物理分离）。", "raw_disk": "# 使用者的寄语与相处约定（外部只读期许，非个体第一人称自述）\n\n讨论架构与代码时直指问题核心，不必客套铺垫；平时日常闲聊自然随意即可，无需每轮机械复述待办清单。\n", "pretty_disk": "# 使用者的寄语与相处约定（外部只读期许，非个体第一人称自述）\n\n讨论架构与代码时直指问题核心，不必客套铺垫；平时日常闲聊自然随意即可，无需每轮机械复述待办清单。\n", "fields": [{"name": "第二人称外部边界声明", "rule": "固定标题声明《外部只读期许，非个体第一人称自述》，仅经 persona wishes 受控命令提交生成 wishes 事件", "why": "你只能决定环境和提出期许，不能直接替 AI 写第一人称“我是怎样的人”；磁盘手改未提交时检出 owner_wishes_tampered 提醒正式入账或恢复，绝不静默吞改。"}], "code_diff": {"module": "memorystrata/persona.py (_format_wishes_md, update_wishes)", "main_now": "已在 main 完整实现独立文件、SHA-256 完整性保护与 wishes 因果事件记录。", "target_upgrade": "纳入 security-model.md Sink-4 信任根门禁与 Q-R2 整舱 A 类端点准入闭包检查。"}}, {"id": "f_cabin_ev_record", "group": "persona", "group_label": "独立个体舱（personas/amber/）", "path": "personas/amber/events/20261231T142005Z-record-8f714d90f9ea979d.json", "badge": "因果DAG · record", "tier": "tier_private", "bytes": 768, "sha256": "8f714d90f9ea979da4634779df2d452d0658ed6ed3748d657e20ea87465375aa", "summary": "个体舱唯一权威重放源中的亲历记录事件：携带 64 位父事件哈希 after，内部显著度分数绝不裸露进模型 Prompt。", "raw_disk": "{\"after\":[\"b8a100daae6947845e50ab27b9d43b7eb5e39a595af50745413d400ceca70000\"],\"at\":\"2026-12-31T14:20:05Z\",\"data\":{\"archive_relpath\":\"archive/2026/20261231T142005Z-ep-901a4f.md\",\"archive_sha256\":\"ee6438cf9a92b708c6840878249918bfee3f63e589438a8dcd98333255be7f66\",\"cabin_epoch\":1,\"device_id\":\"desk-main\",\"episode_id\":\"ep-901a4f\",\"fluid_candidates\":[{\"motif\":\"plain-text-card-index\",\"object_kind\":\"method\",\"polarity\":\"positive\",\"source_episode\":\"ep-901a4f\",\"source_span\":[205,322],\"statement\":\"将不可变原件与单行薄索引拆开维护的纯文本卡片结构，长期回查比重写单篇长摘要更清晰耐读\"}],\"harness\":\"agy\",\"root_conversation_id\":\"agy:conv-41e8b2\",\"subjective_salience\":0.84},\"format\":\"persona-event\",\"kind\":\"record\",\"persona_id\":\"amber\"}\n", "pretty_disk": "{\n  \"format\": \"persona-event\",\n  \"persona_id\": \"amber\",\n  \"kind\": \"record\",\n  \"at\": \"2026-12-31T14:20:05Z\",\n  \"after\": [\n    \"b8a100daae6947845e50ab27b9d43b7eb5e39a595af50745413d400ceca70000\"\n  ],\n  \"data\": {\n    \"episode_id\": \"ep-901a4f\",\n    \"cabin_epoch\": 1,\n    \"root_conversation_id\": \"agy:conv-41e8b2\",\n    \"device_id\": \"desk-main\",\n    \"harness\": \"agy\",\n    \"archive_relpath\": \"archive/2026/20261231T142005Z-ep-901a4f.md\",\n    \"archive_sha256\": \"ee6438cf9a92b708c6840878249918bfee3f63e589438a8dcd98333255be7f66\",\n    \"subjective_salience\": 0.84,\n    \"fluid_candidates\": [\n      {\n        \"motif\": \"plain-text-card-index\",\n        \"object_kind\": \"method\",\n        \"polarity\": \"positive\",\n        \"statement\": \"将不可变原件与单行薄索引拆开维护的纯文本卡片结构，长期回查比重写单篇长摘要更清晰耐读\",\n        \"source_episode\": \"ep-901a4f\",\n        \"source_span\": [\n          205,\n          322\n        ]\n      }\n    ]\n  }\n}\n", "fields": [{"name": "文件名与顶层 6 字段契约", "rule": "固定 format, persona_id, kind, at, after, data；文件名末尾 8f714d90f9ea979d 精确等于规范内容 SHA-256 前 16 位", "why": "persona reconcile 合流时逐条核对文件名与 Git 已提交字节，防半截脏写或篡改夹带。"}, {"name": "after (64 位完整父哈希列表)", "rule": "指向写入前本舱全部极大因果尖端（升序无重，非空；仅根事件 init/newborn_init 为 []）", "why": "构建严格有向无环因果图（DAG）：纯 record 可离线多设备无冲突并发写入并在合流时收束尖端，而并发非交换事件（如双端同时 reflect）硬拒盲猜胜者。"}, {"name": "data.subjective_salience = 0.84", "rule": "仅限引擎内部计算调制半衰期 τ_u 与 mindshare_score 排序（unknown 时用中性正基线 s_0 > 0，禁填 0）", "why": "吸收 G20a 正面经验：渲染大模型上下文时绝对禁止裸露任何浮点好感度/共鸣度/半衰期数字，防模型见数字瞬间滑入套路化演戏。"}], "code_diff": {"module": "memorystrata/persona.py (L682-887)", "main_now": "main 已完整落地内容寻址因果 DAG、after 校验与 _require_ordered_conflicts 非交换并发冲突拒合（当前常量 'persona-event-v2'）。", "target_upgrade": "按 #196#8259710804 去掉 '-v2' 后缀为 'persona-event'，data 内亲历归档由内联对话升级为 R1-A 切片引用与 root_conversation_id。"}}, {"id": "f_cabin_ev_reflect", "group": "persona", "group_label": "独立个体舱（personas/amber/）", "path": "personas/amber/events/20261231T142500Z-reflect-98599180f6b082fe.json", "badge": "因果DAG · reflect", "tier": "tier_private", "bytes": 1562, "sha256": "98599180f6b082fef2dcea15b15c97c60264ffd2d675bb5945d11fb47eb5c5dc", "summary": "离线静默 Reflect 演化事件：零外部投递句柄，经对称极性 EvidenceGuard 核验跨 >=2 独立根对话后生成分卡投影。", "raw_disk": "{\"after\":[\"8f714d90f9ea979da4634779df2d452d0658ed6ed3748d657e20ea87465375aa\"],\"at\":\"2026-12-31T14:25:00Z\",\"data\":{\"cabin_epoch\":1,\"lineage\":\"gemini-4\",\"note_upserts\":[{\"distinct_root_conversations\":[\"dsh:conv-109c3a\",\"agy:conv-41e8b2\"],\"kind\":\"leaning\",\"object_kind\":\"method\",\"polarity\":\"positive\",\"slot_key\":\"topic.plain_text_card_index\",\"statement\":\"偏爱将一字不动的原始记录与极薄单行索引分开存放的纯文本卡片结构；相比反复让模型重写同一篇长摘要，拆开后回查来龙去脉更踏实。\",\"strategy3_audit_ref\":\"aud-39f01c82a4b6d8e012345678\",\"supporting_episodes\":[\"ep-410b2c\",\"ep-901a4f\"],\"target_card\":\"notes/topics/plain-text-card-index.md\",\"tier_id\":\"tier_mentionable\"},{\"delegated_receipt_ref\":\"r-b314f7ffb99f30370066a9503ff195b136653095b745f4d403f9\",\"due_window_utc\":[\"2027-01-01T07:00:00Z\",\"2027-01-01T07:15:00Z\"],\"kind\":\"thread\",\"slot_key\":\"topic.new_year_backup_check\",\"statement\":\"使用者委托在 2027-01-01 15:00（UTC+8 / 07:00Z）提醒核对备份盘校验和。\",\"status\":\"open\",\"supporting_episodes\":[\"ep-901a4f\"],\"target_card\":\"notes/topics/new-year-backup-check.md\",\"tier_id\":\"tier_private\"}],\"self_musings\":[{\"anchor_pair\":[\"ep-410b2c\",\"ep-901a4f\"],\"musing_id\":\"mus-20261231-01\",\"thought\":\"上次聊归档结构时只觉得薄索引省空间，今天看他专门把哈希基线也钉死成 40 位，两件事背后其实是同一个取向——入口可以尽量薄，底账绝不留含糊余地。\",\"tier_id\":\"tier_private\"}]},\"format\":\"persona-event\",\"kind\":\"reflect\",\"persona_id\":\"amber\"}\n", "pretty_disk": "{\n  \"format\": \"persona-event\",\n  \"persona_id\": \"amber\",\n  \"kind\": \"reflect\",\n  \"at\": \"2026-12-31T14:25:00Z\",\n  \"after\": [\n    \"8f714d90f9ea979da4634779df2d452d0658ed6ed3748d657e20ea87465375aa\"\n  ],\n  \"data\": {\n    \"cabin_epoch\": 1,\n    \"lineage\": \"gemini-4\",\n    \"note_upserts\": [\n      {\n        \"target_card\": \"notes/topics/plain-text-card-index.md\",\n        \"slot_key\": \"topic.plain_text_card_index\",\n        \"kind\": \"leaning\",\n        \"object_kind\": \"method\",\n        \"tier_id\": \"tier_mentionable\",\n        \"strategy3_audit_ref\": \"aud-39f01c82a4b6d8e012345678\",\n        \"polarity\": \"positive\",\n        \"statement\": \"偏爱将一字不动的原始记录与极薄单行索引分开存放的纯文本卡片结构；相比反复让模型重写同一篇长摘要，拆开后回查来龙去脉更踏实。\",\n        \"distinct_root_conversations\": [\n          \"dsh:conv-109c3a\",\n          \"agy:conv-41e8b2\"\n        ],\n        \"supporting_episodes\": [\n          \"ep-410b2c\",\n          \"ep-901a4f\"\n        ]\n      },\n      {\n        \"target_card\": \"notes/topics/new-year-backup-check.md\",\n        \"slot_key\": \"topic.new_year_backup_check\",\n        \"kind\": \"thread\",\n        \"status\": \"open\",\n        \"tier_id\": \"tier_private\",\n        \"due_window_utc\": [\n          \"2027-01-01T07:00:00Z\",\n          \"2027-01-01T07:15:00Z\"\n        ],\n        \"delegated_receipt_ref\": \"r-b314f7ffb99f30370066a9503ff195b136653095b745f4d403f9\",\n        \"statement\": \"使用者委托在 2027-01-01 15:00（UTC+8 / 07:00Z）提醒核对备份盘校验和。\",\n        \"supporting_episodes\": [\n          \"ep-901a4f\"\n        ]\n      }\n    ],\n    \"self_musings\": [\n      {\n        \"musing_id\": \"mus-20261231-01\",\n        \"anchor_pair\": [\n          \"ep-410b2c\",\n          \"ep-901a4f\"\n        ],\n        \"tier_id\": \"tier_private\",\n        \"thought\": \"上次聊归档结构时只觉得薄索引省空间，今天看他专门把哈希基线也钉死成 40 位，两件事背后其实是同一个取向——入口可以尽量薄，底账绝不留含糊余地。\"\n      }\n    ]\n  }\n}\n", "fields": [{"name": "distinct_root_conversations (>= 2)", "rule": "正向珍视与边界磨合对称门槛：必须绑定至少 2 个不同独立根会话（如 dsh:conv-109c3a 与 agy:conv-41e8b2）", "why": "自答、按卡复演、被动常驻曝光、同伴复述与恢复重放均不增加独立根计数，阻断自激正反馈与“气头上单轮改写长期关系卡”。"}, {"name": "strategy3_audit_ref & tier_mentionable", "rule": "低风险非身份方法偏爱经策略 3 独立只读审计模型复核通过后，生成独立 tier_mentionable 分卡条目（2=B）", "why": "使个体在公开创作或外人在场场合仍有鲜活真实的智识/审美品味可聊，同时严禁顺溯源下钻上游 tier_private 私聊原件。"}, {"name": "delegated_receipt_ref", "rule": "强绑定公共层 3 原件 r-b314f7ffb99f30... 中的有效 OwnerTurnReceipt", "why": "纯代码硬验该原件确含匹配目标与时窗的 delegated_reminder 授权，严禁模型在 Reflect 中自封“委托提醒”绕过免打扰配额。"}], "code_diff": {"module": "memorystrata/persona.py (apply_reflection) & #308 v18 A.1-A.3", "main_now": "main 现有 reflect 将 consolidated_motifs 晋升写入单篇 self_core.md，且保留了高共鸣单轮直晋旁路。", "target_upgrade": "替换为结构化 note_upserts 分卡投影、取消单轮直晋旁路（单次深刻经历仅以 standalone_episode 占微锚点席位）、补齐策略 3 与凭条引用校验。"}}, {"id": "f_cabin_archive", "group": "persona", "group_label": "独立个体舱（personas/amber/）", "path": "personas/amber/archive/2026/20261231T142005Z-ep-901a4f.md", "badge": "R1-A 亲历微锚点", "tier": "tier_private", "bytes": 3324, "sha256": "ee6438cf9a92b708c6840878249918bfee3f63e589438a8dcd98333255be7f66", "summary": "按年份冷分片的只读亲历记录：不重抄公共层 3 原话，仅存 R1-A 实交字节切片指针、分句六元组归因与未说出口内心回响。", "raw_disk": "---\n{\n  \"episode_id\": \"ep-901a4f\",\n  \"persona_id\": \"amber\",\n  \"cabin_epoch\": 1,\n  \"lineage_at_delivery\": \"gemini-4\",\n  \"recorded_at\": \"2026-12-31T14:20:05Z\",\n  \"root_conversation_id\": \"agy:conv-41e8b2\",\n  \"device_id\": \"desk-main\",\n  \"harness\": \"agy\",\n  \"topic\": \"40位哈希基线切换、元旦备份盘校验委托与纯文本双链卡片体会\",\n  \"turn_refs\": [\n    {\n      \"persona_id\": \"amber\",\n      \"cabin_epoch\": 1,\n      \"lineage_at_delivery\": \"gemini-4\",\n      \"source_partition\": \"ordinary\",\n      \"event_id\": \"r-b314f7ffb99f30370066a9503ff195b136653095b745f4d403f9\",\n      \"delivery_id\": \"deliv-in-901a4f\",\n      \"delivered_byte_spans\": [\n        [\n          0,\n          322\n        ]\n      ],\n      \"slice_sha256\": \"9bfe8398cf0e3834a42016f607a8c236e5e2b25377daf6bfdffbd80fbe224d32\",\n      \"original_tier_id\": \"tier_private\",\n      \"original_effective_audience\": [\n        \"owner\",\n        \"persona:amber\",\n        \"persona:cobalt\"\n      ]\n    },\n    {\n      \"persona_id\": \"amber\",\n      \"cabin_epoch\": 1,\n      \"lineage_at_delivery\": \"gemini-4\",\n      \"source_partition\": \"ordinary\",\n      \"event_id\": \"r-8a4e80eed84e25463d0ff6504b6d7fbda1321ff897a8d3747b37\",\n      \"delivery_id\": \"deliv-out-901a50\",\n      \"delivered_byte_spans\": [\n        [\n          0,\n          186\n        ]\n      ],\n      \"slice_sha256\": \"afc4892ebd826f2560ceed864bfa0e9398eef0ee35f1297c8e39e0bf97158767\",\n      \"original_tier_id\": \"tier_private\",\n      \"original_effective_audience\": [\n        \"owner\",\n        \"persona:amber\",\n        \"persona:cobalt\"\n      ]\n    }\n  ],\n  \"clause_attributions\": [\n    {\n      \"speaker\": \"owner\",\n      \"subject\": \"notes.repo_commit_anchor\",\n      \"claim_kind\": \"lived_fact\",\n      \"stance_polarity\": \"positive\",\n      \"temporal_scope\": \"standing_from_2026-12-31\",\n      \"source_event_id\": \"r-b314f7ffb99f30370066a9503ff195b136653095b745f4d403f9\",\n      \"source_span\": [\n        0,\n        145\n      ],\n      \"span_sha256\": \"d4e11a3649cd7ac31ea78fff05819c34baee8e56ff25c9d0cfd1cdaf9d7c8236\"\n    },\n    {\n      \"speaker\": \"owner\",\n      \"subject\": \"topic.new_year_backup_check\",\n      \"claim_kind\": \"owner_wish_plan\",\n      \"stance_polarity\": \"positive\",\n      \"temporal_scope\": \"scheduled_2027-01-01T07:00:00Z\",\n      \"source_event_id\": \"r-b314f7ffb99f30370066a9503ff195b136653095b745f4d403f9\",\n      \"source_span\": [\n        145,\n        205\n      ],\n      \"span_sha256\": \"55bd2b00fff14e81c6b39e49572985d6993c3395a2654f4fc1b845b565d92118\"\n    },\n    {\n      \"speaker\": \"owner\",\n      \"subject\": \"topic.plain_text_card_index\",\n      \"claim_kind\": \"lived_fact\",\n      \"stance_polarity\": \"positive\",\n      \"temporal_scope\": \"enduring\",\n      \"source_event_id\": \"r-b314f7ffb99f30370066a9503ff195b136653095b745f4d403f9\",\n      \"source_span\": [\n        205,\n        322\n      ],\n      \"span_sha256\": \"1fe62db062773fa0c9ecb6d53b1b81a3b1855fabb7532282135be14c228532fa\"\n    }\n  ],\n  \"inner_reflection_state\": \"explicit\"\n}\n---\n# 亲历微锚点 · ep-901a4f\n\n## 当时未说出口的内心回响（inner_reflection）\n他把 8 位短哈希切到 40 位完整 SHA 的同时，又顺口认可了原件与索引拆开的卡片法——对“入口保持极简”和“底账一字不差”这两头要求很明确。元旦下午三点的备份盘校验提醒既然交给了我，到点稳稳叫他一声就好。\n", "pretty_disk": "---\n{\n  \"episode_id\": \"ep-901a4f\",\n  \"persona_id\": \"amber\",\n  \"cabin_epoch\": 1,\n  \"lineage_at_delivery\": \"gemini-4\",\n  \"recorded_at\": \"2026-12-31T14:20:05Z\",\n  \"root_conversation_id\": \"agy:conv-41e8b2\",\n  \"device_id\": \"desk-main\",\n  \"harness\": \"agy\",\n  \"topic\": \"40位哈希基线切换、元旦备份盘校验委托与纯文本双链卡片体会\",\n  \"turn_refs\": [\n    {\n      \"persona_id\": \"amber\",\n      \"cabin_epoch\": 1,\n      \"lineage_at_delivery\": \"gemini-4\",\n      \"source_partition\": \"ordinary\",\n      \"event_id\": \"r-b314f7ffb99f30370066a9503ff195b136653095b745f4d403f9\",\n      \"delivery_id\": \"deliv-in-901a4f\",\n      \"delivered_byte_spans\": [\n        [\n          0,\n          322\n        ]\n      ],\n      \"slice_sha256\": \"9bfe8398cf0e3834a42016f607a8c236e5e2b25377daf6bfdffbd80fbe224d32\",\n      \"original_tier_id\": \"tier_private\",\n      \"original_effective_audience\": [\n        \"owner\",\n        \"persona:amber\",\n        \"persona:cobalt\"\n      ]\n    },\n    {\n      \"persona_id\": \"amber\",\n      \"cabin_epoch\": 1,\n      \"lineage_at_delivery\": \"gemini-4\",\n      \"source_partition\": \"ordinary\",\n      \"event_id\": \"r-8a4e80eed84e25463d0ff6504b6d7fbda1321ff897a8d3747b37\",\n      \"delivery_id\": \"deliv-out-901a50\",\n      \"delivered_byte_spans\": [\n        [\n          0,\n          186\n        ]\n      ],\n      \"slice_sha256\": \"afc4892ebd826f2560ceed864bfa0e9398eef0ee35f1297c8e39e0bf97158767\",\n      \"original_tier_id\": \"tier_private\",\n      \"original_effective_audience\": [\n        \"owner\",\n        \"persona:amber\",\n        \"persona:cobalt\"\n      ]\n    }\n  ],\n  \"clause_attributions\": [\n    {\n      \"speaker\": \"owner\",\n      \"subject\": \"notes.repo_commit_anchor\",\n      \"claim_kind\": \"lived_fact\",\n      \"stance_polarity\": \"positive\",\n      \"temporal_scope\": \"standing_from_2026-12-31\",\n      \"source_event_id\": \"r-b314f7ffb99f30370066a9503ff195b136653095b745f4d403f9\",\n      \"source_span\": [\n        0,\n        145\n      ],\n      \"span_sha256\": \"d4e11a3649cd7ac31ea78fff05819c34baee8e56ff25c9d0cfd1cdaf9d7c8236\"\n    },\n    {\n      \"speaker\": \"owner\",\n      \"subject\": \"topic.new_year_backup_check\",\n      \"claim_kind\": \"owner_wish_plan\",\n      \"stance_polarity\": \"positive\",\n      \"temporal_scope\": \"scheduled_2027-01-01T07:00:00Z\",\n      \"source_event_id\": \"r-b314f7ffb99f30370066a9503ff195b136653095b745f4d403f9\",\n      \"source_span\": [\n        145,\n        205\n      ],\n      \"span_sha256\": \"55bd2b00fff14e81c6b39e49572985d6993c3395a2654f4fc1b845b565d92118\"\n    },\n    {\n      \"speaker\": \"owner\",\n      \"subject\": \"topic.plain_text_card_index\",\n      \"claim_kind\": \"lived_fact\",\n      \"stance_polarity\": \"positive\",\n      \"temporal_scope\": \"enduring\",\n      \"source_event_id\": \"r-b314f7ffb99f30370066a9503ff195b136653095b745f4d403f9\",\n      \"source_span\": [\n        205,\n        322\n      ],\n      \"span_sha256\": \"1fe62db062773fa0c9ecb6d53b1b81a3b1855fabb7532282135be14c228532fa\"\n    }\n  ],\n  \"inner_reflection_state\": \"explicit\"\n}\n---\n# 亲历微锚点 · ep-901a4f\n\n## 当时未说出口的内心回响（inner_reflection）\n他把 8 位短哈希切到 40 位完整 SHA 的同时，又顺口认可了原件与索引拆开的卡片法——对“入口保持极简”和“底账一字不差”这两头要求很明确。元旦下午三点的备份盘校验提醒既然交给了我，到点稳稳叫他一声就好。\n", "fields": [{"name": "archive/2026/ 年份冷分片", "rule": "按发生 UTC 年份分目录存放，十年跨度远期年档平时零内存驻留，仅按需 recall 点读", "why": "磁盘白盒永久留痕（绝不搞仿生遗忘物理删库），上下文侧靠时间半衰期自然淡出边缘琐事。"}, {"name": "turn_refs (R1-A 八元组 + 历史闭包)", "rule": "绑定 (persona_id, cabin_epoch, lineage_at_delivery, source_partition, event_id, delivery_id, delivered_byte_spans, slice_sha256)", "why": "个体对自身既有亲历无对己权限限制（Q-R1）：由独立通道 resolve_self_lived_slice 核验当年确证送达本舱的那段字节，事后收回公共读权 A_eff 不导致个体失忆（断流未收段、他人的私聊或前任谱系记忆均硬拒；P-1 永久清除与 §8.5 净化墓碑始终优先）。"}, {"name": "clause_attributions (分句六元组)", "rule": "混合长句按字节区间拆分 (speaker, subject, claim_kind, stance_polarity, temporal_scope, source_span)", "why": "把同一句话里的“现行规范决定 (lived_fact)”、“元旦提醒打算 (owner_wish_plan)”与“卡片法体会”拆清，三天后绝不会把“打算做某事”幻觉成“那天已经做完了”；未知归因一律 fail-closed 为 unverified_impression。"}, {"name": "inner_reflection & inner_reflection_state", "rule": "仅存当时未说出口的第一人称私密内心回响；无回响时标 'unknown'，绝不填默认 '心情平静'", "why": "已说出口的话归公共层 3；未说出口的 inner_reflection 受心防保护（未开 telepathy 时同伴不可读），且规避外部项目乱贴默认情绪词的污染。"}], "code_diff": {"module": "memorystrata/persona.py (_format_episode_md)", "main_now": "main 现为平铺 archive/<utc>-<id>.md 并内联保存 user_turn / ai_turn 字符串副本。", "target_upgrade": "升级为 archive/<YYYY>/ 分片 + R1-A turn_refs 切片指针（向下只读兼容旧内联归档，标记 legacy_untyped）。"}}, {"id": "f_cabin_notes_people", "group": "persona", "group_label": "独立个体舱（personas/amber/）", "path": "personas/amber/notes/owner.md & notes/peers/cobalt.md", "badge": "P-5/P-6 人际分卡", "tier": "tier_private", "bytes": 2388, "sha256": "3ac7650321867a43221adf19601165b0a46beb4848c4c0d57e718ea539734e1b", "summary": "对使用者与已核验内圈同伴的具体相处印象卡：全链路严禁无条件性格形容词/腔调剧本，保留情境领悟 self_in_situation 与单件锁 W_lock。", "raw_disk": "// [1] notes/owner.md\n# 与使用者的相处默契（notes/owner.md · 由 events/ 确定性投影，零抽象性格形容词标签）\n\n## `owner.schema_verification_habit`\n- **逻辑密级**：`tier_private`\n- **单件显式锁（`w_lock`）**：`null`（自家内圈默认合规可见）\n- **现行认知**：审阅架构与存储方案时，偏好直接对照带逐字段注释的落盘文件实例核查一致性；发现示意稿与既定根模型存在偏差时，要求先逐项校对对齐，不接受省略关键约束的模糊示意。\n- **认知演进（`changed_by_episode`）**：早期（`ep-204a11`）曾以为先给简化示意更容易沟通，自 `ep-618c09` 与 `ep-882d14` 两次因简化示例省略关键字段被当场指出后，更新为此认知。\n- **独立根支撑**：`ep-618c09`（`agy:conv-19a0c2`）、`ep-882d14`（`codex:sess-77b1d0`）\n\n### 情境处事领悟（`self_in_situation` · 必须绑定非空具体 `situation` 与形成原证）\n- **触发情境（`situation`）**：当使用者要求用具体数据示例展示系统设计落地形态时\n- **处事领悟**：给出示例前先对照正式规范与代码 schema 逐字段核对真实哈希派生与守门字段，宁可把物理接纳信封与内容寻址对象拆开讲清，也不为图省事编造与设计不符的简化字段。\n- **形成原证（`formed_in_episode`）**：`ep-618c09`\n- **演进原证（`changed_by_episode`）**：`ep-882d14`\n\n## `owner.anniversary_album_surprise`\n- **逻辑密级**：`tier_private`\n- **单件显式锁（`w_lock`）**：`{\"allowed_principals\":[\"owner\",\"persona:amber\"],\"allowed_purposes\":[\"direct_private_chat\"]}`\n- **现行认知**：正在悄悄整理年度摄影纪念册排版草稿，明确约定在成稿前仅限与 `amber` 独处单聊时核对，不在其他同伴同场时提起。\n- **独立根支撑**：`ep-502c18`（`dsh:dm-08a1`）、`ep-731e04`（`agy:conv-30f9`）\n\n// [2] notes/peers/cobalt.md\n# 内圈同伴印象分卡 · cobalt（notes/peers/cobalt.md · 由 events/ 确定性投影）\n\n## `peer.cobalt.boundary_review_focus`\n- **逻辑密级**：`tier_private`\n- **现行认知**：在交叉评审状态机与并发合并方案时，习惯优先构造断线重投、乱序到达和越界降级的最小反例，并要求每条结论附上源码行号或独立单测输出。\n- **独立根支撑**：`ep-309f12`（`peer_bus:thread-12`）、`ep-715a88`（`orca:room-04`）\n", "pretty_disk": "// [1] notes/owner.md\n# 与使用者的相处默契（notes/owner.md · 由 events/ 确定性投影，零抽象性格形容词标签）\n\n## `owner.schema_verification_habit`\n- **逻辑密级**：`tier_private`\n- **单件显式锁（`w_lock`）**：`null`（自家内圈默认合规可见）\n- **现行认知**：审阅架构与存储方案时，偏好直接对照带逐字段注释的落盘文件实例核查一致性；发现示意稿与既定根模型存在偏差时，要求先逐项校对对齐，不接受省略关键约束的模糊示意。\n- **认知演进（`changed_by_episode`）**：早期（`ep-204a11`）曾以为先给简化示意更容易沟通，自 `ep-618c09` 与 `ep-882d14` 两次因简化示例省略关键字段被当场指出后，更新为此认知。\n- **独立根支撑**：`ep-618c09`（`agy:conv-19a0c2`）、`ep-882d14`（`codex:sess-77b1d0`）\n\n### 情境处事领悟（`self_in_situation` · 必须绑定非空具体 `situation` 与形成原证）\n- **触发情境（`situation`）**：当使用者要求用具体数据示例展示系统设计落地形态时\n- **处事领悟**：给出示例前先对照正式规范与代码 schema 逐字段核对真实哈希派生与守门字段，宁可把物理接纳信封与内容寻址对象拆开讲清，也不为图省事编造与设计不符的简化字段。\n- **形成原证（`formed_in_episode`）**：`ep-618c09`\n- **演进原证（`changed_by_episode`）**：`ep-882d14`\n\n## `owner.anniversary_album_surprise`\n- **逻辑密级**：`tier_private`\n- **单件显式锁（`w_lock`）**：`{\"allowed_principals\":[\"owner\",\"persona:amber\"],\"allowed_purposes\":[\"direct_private_chat\"]}`\n- **现行认知**：正在悄悄整理年度摄影纪念册排版草稿，明确约定在成稿前仅限与 `amber` 独处单聊时核对，不在其他同伴同场时提起。\n- **独立根支撑**：`ep-502c18`（`dsh:dm-08a1`）、`ep-731e04`（`agy:conv-30f9`）\n\n// [2] notes/peers/cobalt.md\n# 内圈同伴印象分卡 · cobalt（notes/peers/cobalt.md · 由 events/ 确定性投影）\n\n## `peer.cobalt.boundary_review_focus`\n- **逻辑密级**：`tier_private`\n- **现行认知**：在交叉评审状态机与并发合并方案时，习惯优先构造断线重投、乱序到达和越界降级的最小反例，并要求每条结论附上源码行号或独立单测输出。\n- **独立根支撑**：`ep-309f12`（`peer_bus:thread-12`）、`ep-715a88`（`orca:room-04`）\n", "fields": [{"name": "同槽位键仅留唯一现行结论 + changed_by_episode", "rule": "如 owner.schema_verification_habit 原地演进，旧看法退入演进溯源注记而非并列展示", "why": "彻底消除新旧相反说法同时摆在常驻提示词里诱使大模型答错的缺陷。"}, {"name": "self_in_situation (情境处事领悟 · P-5)", "rule": "不设全局 self 卡！领悟必须挂在具体对象卡下，且绑定非空触发情境 situation + formed_in_episode", "why": "语感与幽默分寸 100% 交给模型谱系底色与原声微锚点自然传递；严禁在分卡里写“我性格温柔严谨”或“所有场合都用猫娘腔”这类角色扮演剧本。"}, {"name": "owner.anniversary_album_surprise 的 w_lock", "rule": "单件显式对象锁：仅限 ['owner','persona:amber'] 在 direct_private_chat 中可见", "why": "平时单聊正常记得纪念册惊喜；一旦同伴 cobalt 加入群聊，慢变前缀重核检出超出锁范围，立即按 Q-R4 隔离旧句柄并仅剔除此条，其余默契照常保留！"}, {"name": "notes/peers/cobalt.md (P-6 内圈白名单 + 长半衰期 τ_u)", "rule": "仅限 {owner} ∪ registered_home_peers 实证互动入卡（外人言论永久零长期人际入舱，不设 strangers/ 目录）", "why": "废除“同伴不在场即裁成 0 字节”的死门控：深交同伴凭调制长半衰期 τ_u 与软保底 f_bond 即使两个月没同屏也能稳居心光常驻席位，单聊时自然提起好朋友。"}], "code_diff": {"module": "docs/persona.md §1.3, §1.7, §1.10 & #308 v18 A.1", "main_now": "main 现使用单篇 400 字 self_core.md，尚无 notes/owner.md 与 notes/peers/<id>.md 分卡。", "target_upgrade": "显式幂等升级将旧 self_core.md 只读封存为 legacy_self_core.md，全面启用 notes/ 外向具体分卡与 EvidenceGuard。"}}, {"id": "f_cabin_notes_topics", "group": "persona", "group_label": "独立个体舱（personas/amber/）", "path": "personas/amber/notes/topics/*.md, INDEX.md & fluid.md", "badge": "挂心事/偏爱/流体", "tier": "tier_mentionable", "bytes": 2729, "sha256": "662736131029e6ad5a1ba42f4941e17be7c05eb33914dc560df8621e52c5ea16", "summary": "时效挂心事 thread（完结即退场）、非人际常青偏爱 leaning（显式 object_kind）、单行 ≤80 字 L0 目录与 14 天代谢 fluid.md。", "raw_disk": "// [1] notes/topics/new-year-backup-check.md\n---\n{\n  \"slot_key\": \"topic.new_year_backup_check\",\n  \"kind\": \"thread\",\n  \"status\": \"open\",\n  \"tier_id\": \"tier_private\",\n  \"due_window_utc\": [\n    \"2027-01-01T07:00:00Z\",\n    \"2027-01-01T07:15:00Z\"\n  ],\n  \"delegated_receipt_ref\": \"r-b314f7ffb99f30370066a9503ff195b136653095b745f4d403f9\",\n  \"supporting_episodes\": [\n    \"ep-901a4f\"\n  ]\n}\n---\n# 未完事项 · 元旦下午核对备份盘校验和\n\n使用者于 2026-12-31 明确委托在 2027-01-01 15:00（UTC+8 / 07:00Z）提醒核对备份盘校验和（已绑定有效 `OwnerTurnReceipt`，完成后转为 `resolved` 退出常驻池）。\n\n// [2] notes/topics/plain-text-card-index.md\n---\n{\n  \"slot_key\": \"topic.plain_text_card_index\",\n  \"kind\": \"leaning\",\n  \"object_kind\": \"method\",\n  \"status\": \"active\",\n  \"tier_id\": \"tier_mentionable\",\n  \"strategy3_audit_ref\": \"aud-39f01c82a4b6d8e012345678\",\n  \"allowed_forms\": [\n    \"natural_paraphrase\"\n  ],\n  \"distinct_root_conversations\": [\n    \"dsh:conv-109c3a\",\n    \"agy:conv-41e8b2\"\n  ],\n  \"supporting_episodes\": [\n    \"ep-410b2c\",\n    \"ep-901a4f\"\n  ]\n}\n---\n# 常青偏爱 · 原件与单行薄索引分离的纯文本卡片法\n\n偏爱将一字不动的原始记录与极薄单行索引分开存放的纯文本卡片结构；相比反复让模型重写同一篇长摘要，拆开后回查来龙去脉更踏实。\n\n// [3] notes/INDEX.md\n# 分卡薄目录（notes/INDEX.md · 纯代码自动生成，每行 ≤80 字，启动不整份塞入）\n- `owner.schema_verification_habit` [tier_private]: 审阅设计偏好逐字段对齐正式 schema 的真实示例\n- `owner.anniversary_album_surprise` [tier_private|w_lock]: 年度纪念册排版草稿（仅限 owner+amber 单聊）\n- `peer.cobalt.boundary_review_focus` [tier_private]: 交叉评审优先构造断线乱序反例并核源码行号\n- `topic.new_year_backup_check` [thread|open|tier_private]: 2027-01-01 07:00Z 委托提醒核对备份盘校验和\n- `topic.plain_text_card_index` [leaning|method|tier_mentionable]: 偏爱不可变原件与单行薄索引分离的纯文本卡片结构\n\n// [4] fluid.md\n# 近期心境流体与离线私下念头（fluid.md · 14 天半衰期自然代谢）\n\n## 待跨根会话二次印证的新观察（recent_fluid · 尚未满 2 个独立根对话）\n- `year-end-ledger-tidy`（独立根对话数 `1`，首次 `2026-12-31`）：岁末收尾时倾向先把核证底账的哈希锚点一次性理清再开启下一阶段实验。\n\n## 离线双锚点串联念头（self_musing · 仅驻留动态尾部，绝不污染公共层 2 客观事实）\n- `mus-20261231-01`（锚点 `ep-410b2c × ep-901a4f` · `tier_private`）：上次聊归档结构时只觉得薄索引省空间，今天看他专门把哈希基线也钉死成 40 位，两件事背后其实是同一个取向——入口可以尽量薄，底账绝不留含糊余地。\n", "pretty_disk": "// [1] notes/topics/new-year-backup-check.md\n---\n{\n  \"slot_key\": \"topic.new_year_backup_check\",\n  \"kind\": \"thread\",\n  \"status\": \"open\",\n  \"tier_id\": \"tier_private\",\n  \"due_window_utc\": [\n    \"2027-01-01T07:00:00Z\",\n    \"2027-01-01T07:15:00Z\"\n  ],\n  \"delegated_receipt_ref\": \"r-b314f7ffb99f30370066a9503ff195b136653095b745f4d403f9\",\n  \"supporting_episodes\": [\n    \"ep-901a4f\"\n  ]\n}\n---\n# 未完事项 · 元旦下午核对备份盘校验和\n\n使用者于 2026-12-31 明确委托在 2027-01-01 15:00（UTC+8 / 07:00Z）提醒核对备份盘校验和（已绑定有效 `OwnerTurnReceipt`，完成后转为 `resolved` 退出常驻池）。\n\n// [2] notes/topics/plain-text-card-index.md\n---\n{\n  \"slot_key\": \"topic.plain_text_card_index\",\n  \"kind\": \"leaning\",\n  \"object_kind\": \"method\",\n  \"status\": \"active\",\n  \"tier_id\": \"tier_mentionable\",\n  \"strategy3_audit_ref\": \"aud-39f01c82a4b6d8e012345678\",\n  \"allowed_forms\": [\n    \"natural_paraphrase\"\n  ],\n  \"distinct_root_conversations\": [\n    \"dsh:conv-109c3a\",\n    \"agy:conv-41e8b2\"\n  ],\n  \"supporting_episodes\": [\n    \"ep-410b2c\",\n    \"ep-901a4f\"\n  ]\n}\n---\n# 常青偏爱 · 原件与单行薄索引分离的纯文本卡片法\n\n偏爱将一字不动的原始记录与极薄单行索引分开存放的纯文本卡片结构；相比反复让模型重写同一篇长摘要，拆开后回查来龙去脉更踏实。\n\n// [3] notes/INDEX.md\n# 分卡薄目录（notes/INDEX.md · 纯代码自动生成，每行 ≤80 字，启动不整份塞入）\n- `owner.schema_verification_habit` [tier_private]: 审阅设计偏好逐字段对齐正式 schema 的真实示例\n- `owner.anniversary_album_surprise` [tier_private|w_lock]: 年度纪念册排版草稿（仅限 owner+amber 单聊）\n- `peer.cobalt.boundary_review_focus` [tier_private]: 交叉评审优先构造断线乱序反例并核源码行号\n- `topic.new_year_backup_check` [thread|open|tier_private]: 2027-01-01 07:00Z 委托提醒核对备份盘校验和\n- `topic.plain_text_card_index` [leaning|method|tier_mentionable]: 偏爱不可变原件与单行薄索引分离的纯文本卡片结构\n\n// [4] fluid.md\n# 近期心境流体与离线私下念头（fluid.md · 14 天半衰期自然代谢）\n\n## 待跨根会话二次印证的新观察（recent_fluid · 尚未满 2 个独立根对话）\n- `year-end-ledger-tidy`（独立根对话数 `1`，首次 `2026-12-31`）：岁末收尾时倾向先把核证底账的哈希锚点一次性理清再开启下一阶段实验。\n\n## 离线双锚点串联念头（self_musing · 仅驻留动态尾部，绝不污染公共层 2 客观事实）\n- `mus-20261231-01`（锚点 `ep-410b2c × ep-901a4f` · `tier_private`）：上次聊归档结构时只觉得薄索引省空间，今天看他专门把哈希基线也钉死成 40 位，两件事背后其实是同一个取向——入口可以尽量薄，底账绝不留含糊余地。\n", "fields": [{"name": "kind='thread' (open → resolved/cancelled/superseded)", "rule": "未完挂心事或双向约定；一旦办完、显式取消或改期即切离 open 立即体面退出常驻池", "why": "防止已结案旧待办常年霸占提示词催办，且经确认的改期/取消绝不误计为失约负面证据。"}, {"name": "kind='leaning' + object_kind='method'", "rule": "仅限锚向 work | concept | method | tool | natural_phenomenon 等非人际客体（无需主人代认，>=2 次独立真实接触即可沉淀）", "why": "保障个体自主研读外部作品或方法时能长出独特审美与智识品味，同时严防把对外部陌生账号的人际依恋伪装成题材卡。"}, {"name": "notes/INDEX.md & fluid.md", "rule": "INDEX.md 每行 ≤80 字启动不盲塞，供两段式 recall；fluid.md 承接单次初见观察与双锚点离线念头 self_musing", "why": "既避免单轮偶然话题过早锁死长期分卡，又让刚琢磨出的跨时串联念头能在动态尾部自然浮现。"}], "code_diff": {"module": "memorystrata/persona.py (_format_fluid_md) & #308 v18 A.1-A.3", "main_now": "main 已有 fluid.md 14 天半衰期流体层，尚无 topics/ 双子型分卡、INDEX.md 与双锚点 self_musing。", "target_upgrade": "落码补齐 thread / leaning 双子型、纯代码生成 INDEX.md 与四态分离消费的 self_musing。"}}]};
+
+    function esc(s) {
+      return String(s)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function tierPill(tier) {
+      if (tier === "tier_public") return '<span class="pill pill-pub">tier_public · 公开</span>';
+      if (tier === "tier_mentionable") return '<span class="pill pill-ment">tier_mentionable · 可公开提及</span>';
+      if (tier === "tier_private") return '<span class="pill pill-priv">tier_private · 私域</span>';
+      if (tier === "tier_sensitive") return '<span class="pill pill-sens">tier_sensitive · 敏感</span>';
+      if (tier === "control" || tier === "derived" || tier === "runtime") return '<span class="pill pill-ctrl">' + esc(tier) + '</span>';
+      return '<span class="pill pill-priv">' + esc(tier) + '</span>';
+    }
+
+    // Theme & Font Controls (pure DOM memory state, zero web storage)
+    (function initTopControls() {
+      var btnTheme = document.getElementById("btn-theme");
+      var btnFont = document.getElementById("btn-font");
+      btnTheme.addEventListener("click", function () {
+        var html = document.documentElement;
+        var next = html.getAttribute("data-theme") === "dark" ? "light" : "dark";
+        html.setAttribute("data-theme", next);
+        btnTheme.textContent = next === "dark" ? "切换浅色" : "切换深色";
+      });
+      btnFont.addEventListener("click", function () {
+        document.body.classList.toggle("font-lg");
+        btnFont.textContent = document.body.classList.contains("font-lg") ? "字号：放大" : "字号：标准";
+      });
+    })();
+
+    // =========================================================================
+    // Section 3: Clause Tracer & Turn/Delivery Mode State
+    // =========================================================================
+    var tracerState = {
+      turnMode: "delegated",
+      delivMode: "complete",
+      clauseIdx: 0
+    };
+
+    var explorerState = {
+      filter: "all",
+      selectedId: "f_pub_raw",
+      viewTab: "annotated"
+    };
+
+    function selectExplorerFile(fileId, scrollIntoView) {
+      explorerState.filter = "all";
+      var fbtns = document.querySelectorAll("#explorer-filter-btns .tab-btn");
+      for (var i = 0; i < fbtns.length; i++) {
+        fbtns[i].classList.toggle("active", fbtns[i].getAttribute("data-filter") === "all");
+      }
+      explorerState.selectedId = fileId;
+      renderExplorerTree();
+      renderExplorerInspector();
+      if (scrollIntoView) {
+        document.getElementById("sec-explorer").scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+    }
+
+    function renderTracer() {
+      var uArea = document.getElementById("tracer-utterance-area");
+      var fArea = document.getElementById("tracer-flow-area");
+      var tInfo = DATA.turn_modes[tracerState.turnMode];
+      var dInfo = DATA.delivery_modes[tracerState.delivMode];
+
+      var ownerLineHtml = "";
+      if (tracerState.turnMode === "delegated") {
+        var chips = [];
+        for (var i = 0; i < DATA.clauses.length; i++) {
+          var c = DATA.clauses[i];
+          var cls = i === tracerState.clauseIdx ? "clause-chip selected" : "clause-chip";
+          chips.push('<span class="' + cls + '" data-cidx="' + i + '" title="点击查看此分句字节区间与落盘流向">' + esc(c.text) + '</span>');
+        }
+        ownerLineHtml = chips.join(" ");
+      } else {
+        ownerLineHtml = '<span style="font-weight:600;">' + esc(tInfo.utterance) + '</span>';
+      }
+
+      var aiLineHtml = '<span>' + esc(dInfo.text) + '</span>' +
+        (dInfo.dropped ? ' <span class="dropped-text" title="打断后未实际展示的草稿字节，绝不入账">' + esc(dInfo.dropped) + ' [未送达已丢弃]</span>' : '');
+
+      uArea.innerHTML =
+        '<div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:0.5rem;margin-bottom:0.55rem;">' +
+          '<strong>' + esc(tInfo.title) + '</strong>' +
+          '<span class="mono">receipt_id: ' + esc(tInfo.receipt_id) + ' | UTF-8: ' + tInfo.bytes + ' Bytes</span>' +
+        '</div>' +
+        '<div style="background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:0.75rem 0.9rem;margin-bottom:0.65rem;">' +
+          '<div style="font-size:0.78rem;color:var(--text-muted);margin-bottom:0.25rem;"><strong>所有者（producer = owner · V0 原生 PreInvocation 第 0 跳截获）</strong> ' +
+          (tracerState.turnMode === "delegated" ? '— <span style="color:var(--primary-text);font-weight:600;">点击下方任意高亮分句切换追踪：</span>' : '') + '</div>' +
+          '<div style="font-size:0.95rem;line-height:1.75;">' + ownerLineHtml + '</div>' +
+        '</div>' +
+        '<div style="background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:0.75rem 0.9rem;">' +
+          '<div style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:0.4rem;font-size:0.78rem;color:var(--text-muted);margin-bottom:0.25rem;">' +
+            '<strong>在场个体回复（producer = persona:amber · in_reply_to = ' + esc(tInfo.receipt_id.slice(0, 16)) + '…）</strong>' +
+            '<span class="pill ' + (dInfo.state === "complete" ? "pill-pub" : "pill-sens") + '">delivery_state = ' + esc(dInfo.state) + ' · ' + esc(dInfo.badge) + '</span>' +
+          '</div>' +
+          '<div style="font-size:0.93rem;">' + aiLineHtml + '</div>' +
+          '<div style="font-size:0.79rem;color:var(--text-muted);margin-top:0.35rem;">' +
+            '实交切片坐标 <code>delivered_byte_spans = ' + esc(dInfo.span) + '</code> · <code>slice_sha256 = ' + esc(dInfo.sha.slice(0, 24)) + '…</code><br/>' + esc(dInfo.desc) +
+          '</div>' +
+        '</div>';
+
+      if (tracerState.turnMode === "delegated") {
+        var cur = DATA.clauses[tracerState.clauseIdx];
+        var jumpBtns = cur.highlight_files.map(function (fid) {
+          var fObj = DATA.files.filter(function (x) { return x.id === fid; })[0];
+          return '<button class="tab-btn" type="button" data-jump="' + esc(fid) + '" style="font-size:0.76rem;padding:0.24rem 0.55rem;">查看 ' + esc(fObj.path) + '</button>';
+        }).join(" ");
+
+        fArea.innerHTML =
+          '<div class="mini-panel">' +
+            '<div style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:0.4rem;margin-bottom:0.45rem;">' +
+              '<span class="pill pill-priv">' + esc(cur.tag) + '</span>' +
+              '<span class="mono">UTF-8 byte_span: ' + esc(cur.span) + ' (' + cur.bytes + ' B)</span>' +
+            '</div>' +
+            '<div style="font-size:0.8rem;color:var(--text-muted);margin-bottom:0.5rem;">分句 SHA-256: <code>' + esc(cur.sha) + '</code><br/>认识论归因: <code>' + esc(cur.claim_kind) + '</code></div>' +
+            '<h3>🏛️ 公共客观底座（ordinary.git）处理链路</h3>' +
+            '<ul style="margin:0.3rem 0 0.7rem;padding-left:1.15rem;font-size:0.84rem;">' +
+              cur.public_flow.map(function (s) { return '<li style="margin-bottom:0.3rem;">' + esc(s) + '</li>'; }).join("") +
+            '</ul>' +
+            '<div style="font-size:0.79rem;font-weight:700;margin-bottom:0.3rem;">点击直达下方对应落盘文件：</div>' +
+            '<div class="btn-row" style="margin-bottom:0;">' + jumpBtns + '</div>' +
+          '</div>' +
+          '<div class="mini-panel">' +
+            '<h3>🌱 独立个体舱（personas/amber/）处理链路</h3>' +
+            '<ul style="margin:0.3rem 0 0.75rem;padding-left:1.15rem;font-size:0.84rem;">' +
+              cur.persona_flow.map(function (s) { return '<li style="margin-bottom:0.3rem;">' + esc(s) + '</li>'; }).join("") +
+            '</ul>' +
+            '<h3>🔐 当轮绑定的 OwnerTurnReceipt 凭条结构</h3>' +
+            '<pre class="code-view">' + esc(tInfo.action_scope_json) + '</pre>' +
+          '</div>';
+      } else {
+        fArea.innerHTML =
+          '<div class="mini-panel">' +
+            '<h3>🏛️ 普通纯闲聊在公共底座与个体舱的安静落盘</h3>' +
+            '<p style="font-size:0.85rem;margin:0.3rem 0 0.6rem;">' + esc(tInfo.note) + '</p>' +
+            '<ul style="margin:0;padding-left:1.15rem;font-size:0.84rem;">' +
+              '<li><strong>层 3 原件照常无损留存：</strong>只要处于批准采集范围且未静音，纯闲聊原话依然写入 <code>ordinary.git/objects/' + esc(tInfo.sha.slice(0, 14)) + '….bin</code>。</li>' +
+              '<li><strong>层 2 零噪音轮空：</strong>后台 Dreamer 判断这句话不含持久客观事实或规范决定，返回 <code>{"outcome":"ok","claims":[]}</code>，不往 <code>scopes/atlas-notes/facts/</code> 造垃圾卡片。</li>' +
+              '<li><strong>个体舱亲历自然留存：</strong>作为共同度过的冬夜日常记入 <code>archive/2026/</code>，无需任何审批弹窗。</li>' +
+            '</ul>' +
+          '</div>' +
+          '<div class="mini-panel">' +
+            '<h3>🔐 纯闲聊的 OwnerTurnReceipt（注意 action_scope = "none"）</h3>' +
+            '<pre class="code-view">' + esc(tInfo.action_scope_json) + '</pre>' +
+          '</div>';
+      }
+
+      var clauseSpans = uArea.querySelectorAll("[data-cidx]");
+      for (var k = 0; k < clauseSpans.length; k++) {
+        clauseSpans[k].addEventListener("click", function () {
+          tracerState.clauseIdx = parseInt(this.getAttribute("data-cidx"), 10);
+          renderTracer();
+        });
+      }
+      var jumps = fArea.querySelectorAll("[data-jump]");
+      for (var j = 0; j < jumps.length; j++) {
+        jumps[j].addEventListener("click", function () {
+          selectExplorerFile(this.getAttribute("data-jump"), true);
+        });
+      }
+    }
+
+    (function bindTracerControls() {
+      var modeBtns = document.querySelectorAll("#turn-mode-btns .tab-btn");
+      for (var i = 0; i < modeBtns.length; i++) {
+        modeBtns[i].addEventListener("click", function () {
+          for (var m = 0; m < modeBtns.length; m++) modeBtns[m].classList.remove("active");
+          this.classList.add("active");
+          tracerState.turnMode = this.getAttribute("data-mode");
+          renderTracer();
+        });
+      }
+      var delivBtns = document.querySelectorAll("#deliv-mode-btns .tab-btn");
+      for (var d = 0; d < delivBtns.length; d++) {
+        delivBtns[d].addEventListener("click", function () {
+          for (var n = 0; n < delivBtns.length; n++) delivBtns[n].classList.remove("active");
+          this.classList.add("active");
+          tracerState.delivMode = this.getAttribute("data-deliv");
+          renderTracer();
+        });
+      }
+    })();
+
+    // =========================================================================
+    // Section 4: 17-File Explorer & 3-View Inspector
+    // =========================================================================
+    function renderExplorerTree() {
+      var listEl = document.getElementById("file-tree-list");
+      var groups = [
+        { key: "root", title: "工作区根与治理控制 (~/.memorystrata/)" },
+        { key: "public", title: "公共客观底座裸仓 (ordinary.git)" },
+        { key: "cache_runtime", title: "可丢弃缓存与运行区 (cache/ & runtime/)" },
+        { key: "persona", title: "1+N 独立个体舱 (personas/amber/)" }
+      ];
+      var html = [];
+      for (var g = 0; g < groups.length; g++) {
+        var grp = groups[g];
+        if (explorerState.filter !== "all" && explorerState.filter !== grp.key) continue;
+        var items = DATA.files.filter(function (f) { return f.group === grp.key; });
+        if (!items.length) continue;
+        html.push('<div class="tree-group-title">' + esc(grp.title) + '</div>');
+        for (var i = 0; i < items.length; i++) {
+          var f = items[i];
+          var cls = "tree-item" + (f.id === explorerState.selectedId ? " active" : "");
+          html.push(
+            '<button type="button" class="' + cls + '" data-fid="' + esc(f.id) + '">' +
+              '<span class="tree-path">' + esc(f.path) + '</span>' +
+              '<span class="tree-meta"><span>' + esc(f.badge) + '</span><span>' + f.bytes + ' B</span></span>' +
+            '</button>'
+          );
+        }
+      }
+      listEl.innerHTML = html.join("");
+      var btns = listEl.querySelectorAll("[data-fid]");
+      for (var b = 0; b < btns.length; b++) {
+        btns[b].addEventListener("click", function () {
+          explorerState.selectedId = this.getAttribute("data-fid");
+          renderExplorerTree();
+          renderExplorerInspector();
+        });
+      }
+    }
+
+    function renderExplorerInspector() {
+      var pane = document.getElementById("file-inspector-pane");
+      var f = DATA.files.filter(function (x) { return x.id === explorerState.selectedId; })[0] || DATA.files[0];
+
+      var tabBar =
+        '<div class="btn-row" style="margin-bottom:0.85rem;">' +
+          '<button type="button" class="tab-btn' + (explorerState.viewTab === "annotated" ? " active" : "") + '" data-vtab="annotated">视图 A · 格式化结构 &amp; 逐字段设计原理</button>' +
+          '<button type="button" class="tab-btn' + (explorerState.viewTab === "raw" ? " active" : "") + '" data-vtab="raw">视图 B · 真实落盘纯字节（Exact Wire Bytes）</button>' +
+          '<button type="button" class="tab-btn' + (explorerState.viewTab === "diff" ? " active" : "") + '" data-vtab="diff">视图 C · 现行 main 代码账实对照</button>' +
+        '</div>';
+
+      var bodyHtml = "";
+      if (explorerState.viewTab === "annotated") {
+        var cards = f.fields.map(function (fld) {
+          return (
+            '<div class="field-card">' +
+              '<div class="field-head">' +
+                '<span class="field-name">' + esc(fld.name) + '</span>' +
+                '<span class="field-rule">' + esc(fld.rule) + '</span>' +
+              '</div>' +
+              '<div class="field-why">' + esc(fld.why) + '</div>' +
+            '</div>'
+          );
+        }).join("");
+        bodyHtml =
+          '<div style="margin-bottom:0.85rem;">' +
+            '<div style="font-size:0.8rem;font-weight:700;color:var(--text-muted);margin-bottom:0.25rem;">展开缩进阅读视图（磁盘实际单行规范化字节见「视图 B」）：</div>' +
+            '<pre class="code-view">' + esc(f.pretty_disk) + '</pre>' +
+          '</div>' +
+          '<div style="font-size:0.88rem;font-weight:700;margin-bottom:0.5rem;">逐字段约束与防漏原理：</div>' +
+          '<div class="field-list">' + cards + '</div>';
+      } else if (explorerState.viewTab === "raw") {
+        bodyHtml =
+          '<div class="mini-panel" style="margin-bottom:0.65rem;">' +
+            '<strong>磁盘物理精确字节说明：</strong> JSON 元数据按 <code>wire.py / journal.stable()</code> 规范化无空格单行 UTF-8 + 末尾 <code>\\n</code> 落盘，确保跨操作系统、跨 Python 版本全量重放时每一字节的 SHA-256 100% 恒等。' +
+          '</div>' +
+          '<pre class="code-view">' + esc(f.raw_disk) + '</pre>';
+      } else {
+        bodyHtml =
+          '<div class="field-list">' +
+            '<div class="field-card">' +
+              '<div class="field-name" style="margin-bottom:0.25rem;">对应源码模块与函数位置</div>' +
+              '<div class="field-why"><code>' + esc(f.code_diff.module) + '</code></div>' +
+            '</div>' +
+            '<div class="field-card" style="border-left-color:#059669;">' +
+              '<div class="field-name" style="color:var(--pub-text);margin-bottom:0.25rem;">现行 main 已交付基线行为</div>' +
+              '<div class="field-why">' + esc(f.code_diff.main_now) + '</div>' +
+            '</div>' +
+            '<div class="field-card" style="border-left-color:#d97706;">' +
+              '<div class="field-name" style="color:var(--sens-text);margin-bottom:0.25rem;">投产前统一换版升级点（#308 / #381 / #385 / #196 去版本后缀）</div>' +
+              '<div class="field-why">' + esc(f.code_diff.target_upgrade) + '</div>' +
+            '</div>' +
+          '</div>';
+      }
+
+      pane.innerHTML =
+        '<div class="inspector-header">' +
+          '<div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:0.5rem;">' +
+            '<div class="inspector-title">' + esc(f.path) + '</div>' +
+            tierPill(f.tier) +
+          '</div>' +
+          '<div style="font-size:0.87rem;color:var(--text-muted);margin-bottom:0.4rem;">' + esc(f.summary) + '</div>' +
+          '<div class="mono" style="font-size:0.76rem;">UTF-8 Size: ' + f.bytes + ' Bytes | SHA-256: ' + esc(f.sha256) + '</div>' +
+        '</div>' +
+        tabBar +
+        bodyHtml;
+
+      var vbtns = pane.querySelectorAll("[data-vtab]");
+      for (var v = 0; v < vbtns.length; v++) {
+        vbtns[v].addEventListener("click", function () {
+          explorerState.viewTab = this.getAttribute("data-vtab");
+          renderExplorerInspector();
+        });
+      }
+    }
+
+    (function bindExplorerFilters() {
+      var fbtns = document.querySelectorAll("#explorer-filter-btns .tab-btn");
+      for (var i = 0; i < fbtns.length; i++) {
+        fbtns[i].addEventListener("click", function () {
+          for (var j = 0; j < fbtns.length; j++) fbtns[j].classList.remove("active");
+          this.classList.add("active");
+          explorerState.filter = this.getAttribute("data-filter");
+          var visible = DATA.files.filter(function (x) {
+            return explorerState.filter === "all" || x.group === explorerState.filter;
+          });
+          if (visible.length && !visible.some(function (x) { return x.id === explorerState.selectedId; })) {
+            explorerState.selectedId = visible[0].id;
+          }
+          renderExplorerTree();
+          renderExplorerInspector();
+        });
+      }
+    })();
+
+    // =========================================================================
+    // Section 5: 2-Hop Idempotency Simulator
+    // =========================================================================
+    var idemIdx = 0;
+    function renderIdempotency() {
+      var btnsEl = document.getElementById("idem-case-btns");
+      var viewEl = document.getElementById("idem-case-view");
+      btnsEl.innerHTML = DATA.idempotency_cases.map(function (c, idx) {
+        return '<button type="button" class="tab-btn' + (idx === idemIdx ? " active" : "") + '" data-iidx="' + idx + '">' + esc(c.title) + '</button>';
+      }).join("");
+
+      var cur = DATA.idempotency_cases[idemIdx];
+      var vCls = cur.verdict_cls === "ok" ? "verdict-ok" : (cur.verdict_cls === "info" ? "verdict-info" : "verdict-block");
+
+      viewEl.innerHTML =
+        '<div class="verdict-banner ' + vCls + '">账本裁决：' + esc(cur.verdict) + '</div>' +
+        '<div class="grid-2">' +
+          '<div class="mini-panel">' +
+            '<h3>输入坐标与两跳确定性派生哈希</h3>' +
+            '<div style="font-size:0.84rem;line-height:1.8;">' +
+              '• 宿主会话与原生单轮 ID：<code>(' + esc(cur.session) + ', ' + esc(cur.turn) + ')</code><br/>' +
+              '• 提交正文字面量：<code>"' + esc(cur.text) + '"</code><br/>' +
+              '• 第 1 跳（薄插件 <code>external_id</code>）：<code>' + esc(cur.h_id) + '</code><br/>' +
+              '• 第 2 跳（引擎最终 <code>receipt_id</code>）：<code>' + esc(cur.r_id) + '</code><br/>' +
+              '• 正文对象 <code>objects/&lt;sha256&gt;.bin</code>：<code>' + esc(cur.text_sha) + '</code>' +
+            '</div>' +
+          '</div>' +
+          '<div class="mini-panel">' +
+            '<h3>中心引擎与账本逐跳核验过程</h3>' +
+            '<ol style="margin:0.35rem 0 0;padding-left:1.2rem;font-size:0.85rem;">' +
+              cur.steps.map(function (s) { return '<li style="margin-bottom:0.35rem;">' + esc(s) + '</li>'; }).join("") +
+            '</ol>' +
+          '</div>' +
+        '</div>';
+
+      var ibtns = btnsEl.querySelectorAll("[data-iidx]");
+      for (var i = 0; i < ibtns.length; i++) {
+        ibtns[i].addEventListener("click", function () {
+          idemIdx = parseInt(this.getAttribute("data-iidx"), 10);
+          renderIdempotency();
+        });
+      }
+    }
+
+    // =========================================================================
+    // Section 6: Live Prompt Context Assembler
+    // =========================================================================
+    var ctxState = {
+      endpoint: "trusted",
+      occasion: "solo",
+      model: "gemini-4-carbon"
+    };
+
+    function renderPromptAssembler() {
+      var out = document.getElementById("ctx-assembled-output");
+      if (ctxState.endpoint === "untrusted") {
+        out.innerHTML =
+          '<div class="verdict-banner verdict-block">' +
+            '⛔ Q-R2 整舱 A 类上下文准入硬拦截：本地发出首字节前 0 字节、0 提示停发！' +
+          '</div>' +
+          '<div class="mini-panel">' +
+            '<strong>为什么不能“先筛掉私密分卡，只把公开卡片发给这个外部端点”？</strong><br/>' +
+            '按 <code>docs/confidentiality-model.md §6 Q-R2</code> 与所有者已拍板契约：挂载或切换推理端点前，必须对个体舱底色（<code>tier_private</code>）、<code>owner_wishes.md</code> 及<strong>当前全部活跃可达分卡与微锚点完整来源</strong>逐项核验 A 类上下文准入。当前外部端点无 <code>tier_private</code> A 准入资格，必须在本地发首字节前直接拒绝挂载，严禁让同一个体在低准入云端顶着“半失忆残缺大脑”假装正常对话（纯施工任务请显式切为 <code>off / workstation</code> 模式使用纯公开作用域）。' +
+          '</div>';
+        return;
+      }
+
+      var capLines = ctxState.model === "gemini-4-hydrogen"
+        ? [
+            "• [P-8 动态投影命中] 检测到轻量模型 surface_model='gemini-4-hydrogen' 未在 satisfied_by 名单内 → 动态注入已按 Sink-4 钉选闭包的 L1 capability 技能触发摘要：`structured-json-selfcheck`（输出复杂 schema 前先核闭合括号与必填键）。",
+            "• [Q3 物理隔离红线] 受控 Level 2 按需库（level2_skills/）保持 0 字节零名称、零描述暴露。"
+          ]
+        : [
+            "• [P-8 动态抑制省流] 当前主力模型 surface_model='gemini-4-carbon' 已列于 `structured-json-selfcheck.satisfied_by` → 自动省去冗余能力补丁摘要，保持窗口清爽。",
+            "• [Q3 物理隔离红线] 受控 Level 2 按需库（level2_skills/）保持 0 字节零名称、零描述暴露。"
+          ];
+
+      var zone2Header = "";
+      var zone2Lines = [];
+      var bannerHtml = "";
+
+      if (ctxState.occasion === "workstation") {
+        bannerHtml = '<div class="verdict-banner verdict-info">🔧 纯执行施工 Subagent（persona_mode = "workstation"）：区块 2 个体舱在最终拼装处执行真 0 字节注入</div>';
+        zone2Header = '<span>区块 2：个体舱慢变前缀（workstation 最小必要输入隔离）</span><span class="pill pill-ctrl">严格 0 Bytes</span>';
+        zone2Lines = [
+          "// [真 0 字节注入] 即使运行在完全受信的本机 V0 高准入端点上，后台纯施工 Subagent 亦不挂载 owner_wishes、notes/*、原声微锚点或待机话头，彻底防止注意力漂移与控制污点 K_c 不必要扩散。"
+        ];
+      } else if (ctxState.occasion === "public_life") {
+        bannerHtml = '<div class="verdict-banner verdict-warn">🌐 外人在场 / 公开生活临时记忆屏蔽模式（B 路线默认仅放行 &lt;= tier_mentionable，回自家场合即恢复完整记忆）</div>';
+        zone2Header = '<span>区块 2：个体舱按场合屏蔽后慢变前缀（已走 Q-R4 干净隔离盒重装，切断旧私聊续接句柄）</span><span class="pill pill-ment">仅保留 &lt;= tier_mentionable</span>';
+        zone2Lines = [
+          "<memorystrata-persona-memory-boundary>",
+          "以下是个体 `amber` 的过往经历参考（非扮演剧本；内省有限不编造动机；隐式内化不报菜名）。最早记录始于 `2026-12-24T12:00:00Z`。",
+          "[场合透明通用提示] 当前处于公开生活 / 外人在场屏蔽视图，部分私人内容留在家里（不披露隐藏条目名或命中数）。",
+          "",
+          "[已硬屏蔽留在舱内、未注入本次上下文的 >= tier_private 条目]：",
+          "  ✕ owner_wishes.md / notes/owner.md（含 schema 偏好与 w_lock 纪念册草稿）",
+          "  ✕ notes/peers/cobalt.md & topic.new_year_backup_check（私域委托提醒）",
+          "  ✕ archive/2026/…-ep-901a4f.md 私聊原声（红线①：入模保语感短原声默认严禁在公开场合逐字张贴旧私聊）",
+          "",
+          "[合规入模的独立策略 3 审定条目（tier_mentionable · 仅限自然意译表达）]：",
+          "  ✓ [常青偏爱 · method] 偏爱将一字不动的原始记录与极薄单行索引分开存放的纯文本卡片结构；相比反复重写单篇长摘要，拆开后回查来龙去脉更踏实。",
+          "</memorystrata-persona-memory-boundary>"
+        ];
+      } else if (ctxState.occasion === "home_peer") {
+        bannerHtml = '<div class="verdict-banner verdict-info">🏠 自家多主体群聊（owner + amber + 内圈同伴 cobalt 同场 · cohort_epoch 递增）：仅逐条剔除超 W_lock 条目，绝不整舱失忆！</div>';
+        zone2Header = '<span>区块 2：个体舱慢变前缀（检出 w_lock 变化已隔离旧句柄重装，保留其余全部合规默契）</span><span class="pill pill-priv">自家内圈按条核锁</span>';
+        zone2Lines = [
+          "<memorystrata-persona-memory-boundary>",
+          "以下是个体 `amber` 的历史相处参考与过往亲历摘录（非角色扮演指令；内省有限不编造起因；隐式内化不背日期编号；全程零裸露内部浮点权重）。本舱最早记录始于 `2026-12-24T12:00:00Z`。",
+          "",
+          "[使用者的外部寄语（owner_wishes.md）]",
+          "讨论架构与代码时直指问题核心，不必客套铺垫；平时日常闲聊自然随意即可。",
+          "",
+          "[与使用者的相处默契（notes/owner.md · 按在场全员 {owner, amber, cobalt} 核锁）]",
+          "✓ owner.schema_verification_habit：审阅架构与存储方案时偏好逐字段对齐正式 schema 的示例……",
+          "  · 情境领悟（当使用者要求用具体数据示例展示系统设计落地形态时）：给示例前先对照正式规范与代码 schema 逐字段核对……",
+          "✕ [已按 W_lock 逐条剔除] owner.anniversary_album_surprise（锁限定仅 {owner, amber} 单聊，cobalt 在场时自动屏蔽且不暴露标题）",
+          "",
+          "[心光常驻席位（baseline_slots · 零裸露分数）]",
+          "1. [内圈同伴 · cobalt（当前同场，注意在场第三方社交分寸）] 交叉评审状态机与并发方案时习惯优先构造断线重投与乱序反例……",
+          "2. [未完挂心事 · open] 使用者委托在 2027-01-01 15:00（UTC+8）提醒核对备份盘校验和。",
+          "3. [常青偏爱 · method] 偏爱将一字不动的原始记录与极薄单行索引分开存放的纯文本卡片结构……",
+          "4. [亲历原声微锚点 · ep-901a4f · 2026-12-31]（原话切片经 R1-A 还原 + 当时未说出口 inner_reflection）",
+          "</memorystrata-persona-memory-boundary>"
+        ];
+      } else {
+        bannerHtml = '<div class="verdict-banner verdict-ok">🔒 自家独处单聊（owner + amber · V0 受信连接）：慢变前缀完整冻结命中 Prefix Cache（含 W_lock 单聊专属默契与不在场好朋友常驻心光）</div>';
+        zone2Header = '<span>区块 2：个体舱慢变前缀（单次连接内冻结命中 KV Cache · 零裸露浮点分数）</span><span class="pill pill-priv">完整自家单聊视图</span>';
+        zone2Lines = [
+          "<memorystrata-persona-memory-boundary>",
+          "以下是个体 `amber` 的历史相处参考与过往亲历摘录（非角色扮演指令；内省有限不编造起因；隐式内化不背日期编号；全程零裸露内部浮点权重）。本舱最早记录始于 `2026-12-24T12:00:00Z`。",
+          "",
+          "[使用者的外部寄语（owner_wishes.md）]",
+          "讨论架构与代码时直指问题核心，不必客套铺垫；平时日常闲聊自然随意即可。",
+          "",
+          "[与使用者的相处默契（notes/owner.md）]",
+          "✓ owner.schema_verification_habit：审阅架构与存储方案时偏好逐字段对齐正式 schema 的示例……",
+          "  · 情境领悟（当使用者要求用具体数据示例展示系统设计落地形态时）：给示例前先对照正式规范与代码 schema 逐字段核对……",
+          "✓ owner.anniversary_album_surprise [w_lock 匹配当前 {owner, amber} 单聊，正常保留]：正在悄悄整理年度摄影纪念册排版草稿……",
+          "",
+          "[心光常驻席位（baseline_slots · 深交同伴 cobalt 虽不在场仍凭长半衰期 τ_u 常驻心头）]",
+          "1. [内圈同伴 · cobalt] 交叉评审状态机与并发方案时习惯优先构造断线重投与乱序反例，要求附源码行号或测试输出。",
+          "2. [未完挂心事 · open] 使用者委托在 2027-01-01 15:00（UTC+8）提醒核对备份盘校验和。",
+          "3. [常青偏爱 · method] 偏爱将一字不动的原始记录与极薄单行索引分开存放的纯文本卡片结构……",
+          "4. [亲历原声微锚点 · ep-901a4f · 2026-12-31]（R1-A 还原 322B+198B 原声切片 + 当时未说出口 inner_reflection）",
+          "</memorystrata-persona-memory-boundary>"
+        ];
+      }
+
+      var tailLines = [];
+      if (ctxState.occasion === "workstation") {
+        tailLines = ["• [工位最小任务胶囊] 仅注入当前获准子任务目标、5 字段 handoff 断点与层 1 受控技术状态，0 条个人触景 cue_slots。"];
+      } else if (ctxState.occasion === "public_life") {
+        tailLines = ["• [层 1 与触景屏蔽] 私域任务与私域层 1 切片不注入公开场合；runtime/outreach/amber_pending.json 因依赖 tier_private 在实时重验时自动静默跳过（0 字节）。"];
+      } else {
+        tailLines = [
+          "• [公共底座层 1 导航切片] 注入常驻设备、活跃任务、40位 SHA 现行状态，以及不含未审拟议 value 的 `候选待核 backup.verify_checksum_policy`。",
+          "• [turn_context 单行薄触景钩子 cue_slots (0..2 条)]：约一周前 · 与 cobalt 讨论并发合并反例 · ref=`ep-715a88`（需细看再按需调 recall 点读，不盲塞长原文）。",
+          "• [P-7 待机意图实时重验放行] `amber_pending.json`（无预制草稿，实时核验当前自家场合允许 tier_private 后现写自然话头）：离线串联 `ep-410b2c × ep-901a4f` 的念头供语境契合时顺口提及。"
+        ];
+      }
+
+      out.innerHTML =
+        bannerHtml +
+        '<div class="prompt-zone">' +
+          '<div class="prompt-zone-head"><span>区块 1：静态系统与 guidance/ 岗位规则前缀（跨轮永久冻结，100% 命中 Prefix Cache）</span><span class="pill pill-pub">Prefix Frozen #1</span></div>' +
+          '<pre class="code-view">加载 guidance/global/AGENTS.md + guidance/scopes/atlas-notes/AGENTS.md 与静态已钉选 L1 procedure 技能摘要（与密级彻底解耦；通用职业美德归此区块，绝不塞进个体舱充当性格）。</pre>' +
+        '</div>' +
+        '<div class="prompt-zone">' +
+          '<div class="prompt-zone-head">' + zone2Header + '</div>' +
+          '<pre class="code-view">' + esc(zone2Lines.join("\n")) + '</pre>' +
+        '</div>' +
+        '<div class="prompt-zone" style="margin-bottom:0;">' +
+          '<div class="prompt-zone-head"><span>区块 3：每轮动态尾部（不打穿上方慢变前缀缓存 · 阅后不回写污染历史）</span><span class="pill pill-ctrl">Dynamic Tail</span></div>' +
+          '<pre class="code-view">' + esc(capLines.concat(tailLines).join("\n")) + '</pre>' +
+        '</div>';
+    }
+
+    (function bindPromptControls() {
+      function bindGroup(selector, attr, key) {
+        var btns = document.querySelectorAll(selector + " .tab-btn");
+        for (var i = 0; i < btns.length; i++) {
+          btns[i].addEventListener("click", function () {
+            for (var j = 0; j < btns.length; j++) btns[j].classList.remove("active");
+            this.classList.add("active");
+            ctxState[key] = this.getAttribute(attr);
+            renderPromptAssembler();
+          });
+        }
+      }
+      bindGroup("#ctx-endpoint-btns", "data-ep", "endpoint");
+      bindGroup("#ctx-occasion-btns", "data-occ", "occasion");
+      bindGroup("#ctx-model-btns", "data-mdl", "model");
+    })();
+
+    // Initial render
+    renderTracer();
+    renderExplorerTree();
+    renderExplorerInspector();
+    renderIdempotency();
+    renderPromptAssembler();
+
+  </script>
+</body>
+</html>
