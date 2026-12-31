@@ -200,6 +200,17 @@ def _select_thread_note(prior, session, scope, level, note, *, clear_focus=False
     return session.active_note if same_mem_scope else None
 
 
+def _threads_by_focus(scope, threads):
+    """Group only complete focus identities from the already scoped view."""
+    result = {}
+    for th in threads:
+        task, generation = th.get("task"), th.get("generation")
+        if name(task) and name(generation):
+            key = (scope, th["level"], task, generation)
+            result.setdefault(key, []).append(th["thread_id"])
+    return result
+
+
 class Workspace:
     """Config and handoffs are kept outside all ledger repositories."""
 
@@ -430,12 +441,22 @@ class Workspace:
 
     def _touch_thread_unlocked(self, session, scope, *, level, task=_UNSELECTED,
                                clear_focus=False, note=_UNSELECTED, ttl=THREAD_TTL_SECONDS,
-                               persist=True):
+                               persist=True, books=None, stamp=None):
         require(type(ttl) is int and 5 <= ttl <= 86400, "invalid thread lease ttl")
         if clear_focus:
             require(task is _UNSELECTED, "do not combine task and clear_focus")
         if task is not _UNSELECTED and task is not None:
             require(name(task), "invalid thread focus task")
+        # Startup's private read-only call passes the scope default even
+        # when no task was requested. Unlike an explicit board level, this
+        # is not a focus switch. Keep the existing authorized partition;
+        # the ordinary inheritance below retains its original generation.
+        if (books is None and not persist and task is _UNSELECTED
+                and not clear_focus and note is _UNSELECTED
+                and session.active_scope == scope
+                and session.active_level in self.paths
+                and not self.broker._access(session, scope, session.active_level)):
+            level = session.active_level
         if note is not _UNSELECTED and note is not None:
             require(text(note) and len(note) <= 120 and "\n" not in note and "\r" not in note
                     and rank(screen(note)) <= rank(level), "invalid thread note")
@@ -453,16 +474,39 @@ class Workspace:
                     prior = loaded
             except (Invalid, OSError, TypeError, ValueError):
                 prior = {}
-        same_mem_scope = session.active_scope == scope
-        if clear_focus:
-            cur_task = None
-        elif task is _UNSELECTED:
-            if "task" in prior and prior.get("scope") == scope:
-                cur_task = prior.get("task")
-            else:
-                cur_task = session.active_task if same_mem_scope else None
-        else:
-            cur_task = task
+        cur_task, generation = None, None
+        if not clear_focus:
+            if task is _UNSELECTED:
+                # Keep the identity that was actually focused, never resolve
+                # a previously focused name to the latest (possibly reopened)
+                # generation during a heartbeat or read-only board.
+                if session.active_scope is not None:
+                    if session.active_scope == scope and session.active_level == level:
+                        cur_task = session.active_task
+                        generation = getattr(session, "_thread_generation", None)
+                elif prior.get("scope") == scope and prior.get("level") == level:
+                    cur_task = prior.get("task")
+                    generation = prior.get("generation")
+            elif task is not None:
+                # All callers hold the workspace lock. Startup, board and
+                # handoff supply the verified view and selected partition.
+                # Explicit trusted touches without a view resolve under
+                # the same lock, only in their authorized partition.
+                gate = self.broker
+                if books is None:
+                    books, stamp = gate._snapshot()
+                bound = books[level].tasks.get((scope, task))
+                if (bound is not None and bound["phase"] not in TERMINAL
+                        and not gate._access(session, scope, level)
+                        and all(gate._route(books, scope, k) == [level]
+                                for k in bound["requirements"])):
+                    require(gate._current(stamp), "newer task state")
+                    cur_task, generation = task, bound["generation"]
+        if not name(cur_task):
+            cur_task, generation = None, None
+        elif not name(generation):
+            # Missing/unusable identity conveys no generation evidence.
+            generation = None
         cur_note = _select_thread_note(prior, session, scope, level, note,
                                        clear_focus=clear_focus)
 
@@ -470,6 +514,9 @@ class Workspace:
         session.active_scope = scope
         session.active_level = level
         session.active_task = cur_task
+        # This workspace-owned field lives with the trusted Session, without
+        # adding a public authority field or modifying the Broker contract.
+        session._thread_generation = generation
         session.active_note = cur_note
         session.started_at = started_iso
         session.updated_at = now_iso
@@ -482,6 +529,7 @@ class Workspace:
             "scope": scope,
             "level": level,
             "task": cur_task,
+            "generation": generation,
             "started_at": started_iso,
             "updated_at": now_iso,
             "expires_epoch": now_ep + ttl,
@@ -559,6 +607,7 @@ class Workspace:
                         "environment": env,
                         "level": lvl,
                         "task": rec.get("task"),
+                        "generation": rec.get("generation") if name(rec.get("generation")) else None,
                         "started_at": rec.get("started_at"),
                         "updated_at": rec.get("updated_at"),
                     }
@@ -571,13 +620,17 @@ class Workspace:
                     continue
         # Merge in-process live Broker sessions so read-only threads never need disk writes.
         for live_sess in list(self.broker.sessions.values()):
+            if live_sess.active_scope is None:
+                continue
+            tid = live_sess.thread_id
+            # The current live focus is authoritative in this broker, even
+            # after a non-persisting startup changes it. Don't resurrect the
+            # same thread's older on-disk identity in its former scope/level.
+            by_tid.pop(tid, None)
             if live_sess.active_scope != scope:
                 continue
             lvl = live_sess.active_level
             if lvl not in allowed_levels:
-                continue
-            tid = live_sess.thread_id
-            if tid in by_tid:
                 continue
             dev = live_sess.profile.device_id or self.device_id
             view = {
@@ -588,6 +641,7 @@ class Workspace:
                 "environment": live_sess.profile.environment,
                 "level": lvl,
                 "task": live_sess.active_task,
+                "generation": getattr(live_sess, "_thread_generation", None),
                 "started_at": live_sess.started_at,
                 "updated_at": live_sess.updated_at,
             }
@@ -699,6 +753,11 @@ class Workspace:
                     return gate._access(session, scope, default_lvl) or DENIED.copy()
             books, stamp = gate._snapshot()
             focus_level = level or self.config["scopes"][scope]
+            if level is None and task is _UNSELECTED and session.active_scope == scope:
+                # Merely reading all visible levels is not a request to move
+                # an existing focus to the scope's default partition.
+                if session.active_level in visible_levels:
+                    focus_level = session.active_level
             if focus_level not in visible_levels:
                 focus_level = visible_levels[0]
             if task is not _UNSELECTED and task is not None:
@@ -719,14 +778,12 @@ class Workspace:
             self_rec = self._touch_thread_unlocked(
                 session, scope, level=focus_level, task=task,
                 clear_focus=clear_focus, note=note, persist=mutating_focus,
+                books=books, stamp=stamp,
             )
             threads = self._visible_threads_unlocked(
                 session, scope, set(visible_levels), clean_expired=mutating_focus,
             )
-            by_task = {}
-            for th in threads:
-                if th.get("task"):
-                    by_task.setdefault(th["task"], []).append(th["thread_id"])
+            by_task = _threads_by_focus(scope, threads)
             phase_rank = {
                 "awaiting_evidence": 0,
                 "active": 1,
@@ -758,7 +815,7 @@ class Workspace:
                         "missing": val["missing"],
                         "generation": t_obj["generation"],
                         "checkpoint": ckpt,
-                        "active_threads": by_task.get(tid, []),
+                        "active_threads": by_task.get((scope, lvl, tid, t_obj["generation"]), []),
                     }
                     require(rank(screen(card)) <= rank(lvl), "task board classification changed")
                     cards.append(card)
@@ -769,8 +826,9 @@ class Workspace:
                 session, books, scope, day, visible_levels,
             )
             touched_levels.extend(dev_levels)
-            focus_task = self_rec.get("task")
-            cards.sort(key=lambda c: (c["task"] != focus_task, phase_rank[c["effective_phase"]], c["task"]))
+            focus = (self_rec["level"], self_rec["task"], self_rec["generation"])
+            cards.sort(key=lambda c: ((c["level"], c["task"], c["generation"]) != focus,
+                                      phase_rank[c["effective_phase"]], c["task"]))
             if not gate._current(stamp) or not gate._live(session, scope):
                 return PENDING.copy()
             session.taint = highest(session.taint, *touched_levels)
@@ -782,6 +840,7 @@ class Workspace:
                 "environment": self_rec["environment"],
                 "level": self_rec["level"],
                 "task": self_rec["task"],
+                "generation": self_rec["generation"],
             }))
             cur_profiles = [d for d in devices if d["is_current_device"]]
             if cur_profiles:
@@ -845,7 +904,8 @@ class Workspace:
                 prior = {"task": task, "generation": t["generation"], "version": token_hex(16),
                          **meta, "content": content}
                 atomic(path, prior)
-                self._touch_thread_unlocked(session, scope, level=level, task=task)
+                self._touch_thread_unlocked(session, scope, level=level, task=task,
+                                            books=books, stamp=stamp)
             if not prior and not guarded:
                 return {"status": "absent"}
             require(gate._current(stamp), "newer task state")

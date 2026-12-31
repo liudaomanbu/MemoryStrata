@@ -40,6 +40,350 @@ class ClientTests(unittest.TestCase):
     def admin(self, action, **args):
         return operate(self.w, "unit", {"action": action, **args})
 
+    def test_runtime_tasks_observe_live_generation_without_persisting_thread(self):
+        from test_journal import event
+
+        w = self.w
+        opening = event("round-old", "task", task="alpha", phase="active", previous=None,
+                        goal="ordinary synthetic work", reason="fixture")
+        w.owner("private", [opening], expected=0)
+        def tree():
+            return {p.relative_to(w.root): p.read_bytes()
+                    for p in w.root.rglob("*") if p.is_file()}
+
+        def current(client):
+            before = tree()
+            result = client.call({"action": "tasks", "day": DAY, "level": "private",
+                                  "task": "alpha", "include_runtime": True})
+            self.assertEqual(result["status"], "ready")
+            self.assertEqual(tree(), before)
+            return result["items"][0]
+
+        observer = Client(w, "unit")
+        self.addCleanup(observer.close)
+        self.addCleanup(self.c.close)
+        before = tree()
+        start = self.c.call({"action": "start", "day": DAY, "task": "alpha",
+                             "task_mode": "exact", "lines": 40, "budget": 8192})
+        self.assertEqual(start["status"], "selected")
+        self.assertEqual(tree(), before)
+        first_snapshot = start["snapshot"]
+        self.assertEqual(self.c.call({"action": "refresh", "day": DAY, "snapshot": first_snapshot}),
+                         {"status": "ready"})
+        self.assertEqual(tree(), before)
+        row = current(observer)
+        self.assertEqual((row["generation"], row["active_threads"]),
+                         ("round-old", [self.c.session.thread_id]))
+        # Retain an ordinary previously persisted old focus. A subsequent
+        # read-only refocus changes live metadata, not the old lease bytes.
+        self.assertEqual(self.c.call({"action": "board", "day": DAY, "task": "alpha"})["status"], "ready")
+        w.owner("private", [event("finish", "task", task="alpha", phase="completed",
+                                  previous="round-old", reason="fixture", confirm=True)], expected=1)
+        w.owner("private", [event("round-new", "task", task="alpha", phase="active",
+                                  previous="finish", reason="fixture", reopen=True)], expected=2)
+        row = current(observer)
+        self.assertEqual((row["generation"], row["active_threads"]), ("round-new", []))
+        self.assertEqual(self.c.call({"action": "refresh", "day": DAY, "snapshot": first_snapshot}),
+                         {"status": "pending"})
+        # The new, explicit read-only startup records the current generation
+        # in the live Session only. A separate Workspace cannot invent it.
+        before = tree()
+        start = self.c.call({"action": "start", "day": DAY, "task": "alpha",
+                             "task_mode": "exact", "lines": 40, "budget": 8192})
+        self.assertEqual(start["status"], "selected")
+        self.assertNotEqual(start["snapshot"], first_snapshot)
+        self.assertEqual(self.c.call({"action": "refresh", "day": DAY, "snapshot": start["snapshot"]}),
+                         {"status": "ready"})
+        self.assertEqual(tree(), before)
+        self.assertEqual(current(observer)["active_threads"], [self.c.session.thread_id])
+        remote = Client(Workspace(w.root), "unit")
+        self.addCleanup(remote.close)
+        self.assertEqual(current(remote)["active_threads"], [])
+        # Explicit mutating refocus produces a current on-disk lease.
+        self.assertEqual(self.c.call({"action": "board", "day": DAY, "task": "alpha"})["status"], "ready")
+        self.assertEqual(current(remote)["active_threads"], [self.c.session.thread_id])
+
+    def test_readonly_start_binds_the_unique_authorized_nondefault_partition(self):
+        from test_journal import event
+
+        cfg = default_config("unit")
+        cfg["levels"] = ["public", "private"]
+        cfg["scopes"]["unit"] = "public"
+        cfg["profiles"]["limited"] = {**cfg["profiles"]["local"],
+                                       "clearance": "public", "automatic": "public"}
+        w = Workspace.create(self.root / "multiple", cfg)
+        w.owner("private", [event("private-round", "task", task="alpha", phase="active",
+                                  previous=None, goal="ordinary example", reason="fixture")], expected=0)
+        a, peer, low = Client(w, "unit"), Client(w, "unit"), Client(w, "unit", "limited")
+        for c in (a, peer, low):
+            self.addCleanup(c.close)
+        before = {p.relative_to(w.root): p.read_bytes() for p in w.root.rglob("*") if p.is_file()}
+        self.assertEqual(a.call({"action": "start", "day": DAY, "task": "alpha",
+                                 "task_mode": "exact", "lines": 40, "budget": 8192})["status"], "selected")
+        row = peer.call({"action": "tasks", "day": DAY, "task": "alpha", "level": "private",
+                         "include_runtime": True})["items"][0]
+        self.assertEqual((row["generation"], row["active_threads"]),
+                         ("private-round", [a.session.thread_id]))
+        board = a.call({"action": "board", "day": DAY})
+        self_view = board["self"]
+        self.assertEqual((self_view["level"], self_view["generation"]), ("private", "private-round"))
+        card = next(row for row in board["tasks"] if row["task"] == "alpha")
+        self.assertEqual((card["level"], card["generation"], card["active_threads"]),
+                         ("private", "private-round", [a.session.thread_id]))
+        visible = low.call({"action": "board", "day": DAY, "level": "public"})
+        self.assertEqual(visible["status"], "ready")
+        self.assertNotIn(a.session.thread_id, [th["thread_id"] for th in visible["threads"]])
+        self.assertNotIn("private-round", json.dumps(visible))
+        self.assertEqual({p.relative_to(w.root): p.read_bytes()
+                          for p in w.root.rglob("*") if p.is_file()}, before)
+
+    def test_readonly_navigation_keeps_the_authorized_focus_generation(self):
+        from test_journal import event
+
+        cfg = default_config("unit")
+        cfg["levels"] = ["public", "private"]
+        cfg["scopes"]["unit"] = "public"
+        w = Workspace.create(self.root / "navigation", cfg)
+        w.owner("private", [event("round-one", "task", task="alpha", phase="active",
+                                  previous=None, goal="ordinary example", reason="fixture")], expected=0)
+        a, peer = Client(w, "unit"), Client(w, "unit")
+        for c in (a, peer):
+            self.addCleanup(c.close)
+
+        def tree():
+            return {p.relative_to(w.root): p.read_bytes()
+                    for p in w.root.rglob("*") if p.is_file()}
+
+        def read(client, request):
+            before = tree()
+            result = client.call(request)
+            self.assertEqual(tree(), before)
+            return result
+
+        def current(generation, threads):
+            result = read(peer, {"action": "tasks", "day": DAY, "task": "alpha",
+                                 "level": "private", "include_runtime": True})
+            self.assertEqual(result["status"], "ready")
+            row = result["items"][0]
+            self.assertEqual((row["generation"], row["active_threads"]), (generation, threads))
+
+        def refresh_navigation():
+            # No task or level: this is a view refresh, not a focus change.
+            self.assertEqual(read(a, {"action": "start", "day": DAY})["status"], "selected")
+
+        def focus():
+            self.assertEqual(read(a, {"action": "start", "day": DAY, "task": "alpha",
+                                      "task_mode": "exact", "lines": 40, "budget": 8192})["status"], "selected")
+
+        focus()
+        current("round-one", [a.session.thread_id])
+        refresh_navigation()
+        current("round-one", [a.session.thread_id])
+        self.assertEqual((a.session.active_level, a.session.active_task), ("private", "alpha"))
+
+        self.assertEqual(a.call({"action": "board", "day": DAY, "task": "alpha"})["status"], "ready")
+        refresh_navigation()
+        current("round-one", [a.session.thread_id])
+
+        w.owner("private", [event("finish", "task", task="alpha", phase="completed",
+                                  previous="round-one", reason="fixture", confirm=True)], expected=1)
+        w.owner("private", [event("round-two", "task", task="alpha", phase="active",
+                                  previous="finish", reason="fixture", reopen=True)], expected=2)
+        current("round-two", [])
+        refresh_navigation()
+        current("round-two", [])
+        self.assertEqual(a.session._thread_generation, "round-one")
+        focus()
+        current("round-two", [a.session.thread_id])
+
+        # A deliberate focus clear and a real explicit level switch differ
+        # from a navigation refresh. Neither can rebind via the old lease.
+        self.assertEqual(a.call({"action": "board", "day": DAY, "clear_focus": True})["status"], "ready")
+        refresh_navigation()
+        current("round-two", [])
+        self.assertIsNone(a.session._thread_generation)
+        focus()
+        current("round-two", [a.session.thread_id])
+        self.assertEqual(read(a, {"action": "board", "day": DAY, "level": "public"})["status"], "ready")
+        refresh_navigation()
+        current("round-two", [])
+        self.assertIsNone(a.session._thread_generation)
+
+    def test_start_reuses_one_verified_view_for_named_task_and_overview(self):
+        from unittest.mock import patch
+        import memorystrata.access as access
+        from test_access import record
+        from test_workspace import task
+
+        for limit in (1, access.MAX_VERIFIED_TREE_BYTES):
+            for exact in (False, True):
+                with self.subTest(limit=limit, exact=exact), TemporaryDirectory() as td:
+                    w = Workspace.create(Path(td) / "vault", default_config("unit"))
+                    w.owner("private", [task("first", "active", tid="alpha")]
+                            + record("seed", "ordinary", DAY), expected=0)
+                    c = Client(w, "unit")
+                    try:
+                        gate = c.gate
+                        req = {"action": "start", "day": DAY, "lines": 40, "budget": 8192}
+                        if exact:
+                            req.update(task="alpha", task_mode="exact")
+                        before = {p.relative_to(w.root): p.read_bytes()
+                                  for p in w.root.rglob("*") if p.is_file()}
+                        # Count real archive reads and replays; the threshold
+                        # merely selects the cold cacheable/uncached paths.
+                        with (patch.object(access, "MAX_VERIFIED_TREE_BYTES", limit),
+                                patch.object(gate, "_archive", wraps=gate._archive) as reads,
+                                patch.object(access, "read_snapshot", wraps=access.read_snapshot) as replay):
+                            result = c.call(req)
+                        self.assertEqual(result["status"], "selected")
+                        self.assertEqual(result["tasks"][0]["task"], "alpha")
+                        self.assertEqual((reads.call_count, replay.call_count), (2, 1))
+                        self.assertEqual(c.session._thread_generation, "first" if exact else None)
+                        self.assertEqual(c.call({"action": "refresh", "day": DAY,
+                                                 "snapshot": result["snapshot"]}), {"status": "ready"})
+                        self.assertEqual({p.relative_to(w.root): p.read_bytes()
+                                          for p in w.root.rglob("*") if p.is_file()}, before)
+                    finally:
+                        c.close()
+
+    def test_start_priority_name_collision_never_selects_a_generation(self):
+        from test_workspace import task
+
+        cfg = default_config("unit")
+        cfg.update(levels=["public", "private"], scopes={"unit": "public"})
+        w = Workspace.create(self.root / "collision", cfg)
+        w.owner("public", [task("lower", "active", tid="alpha"),
+                           task("prior", "active", tid="prior")], expected=0)
+        w.owner("private", [task("upper", "completed", tid="alpha", confirm=True)], expected=0)
+        c = Client(w, "unit")
+        self.addCleanup(c.close)
+        q = {"action": "start", "day": DAY, "lines": 40, "budget": 8192}
+        self.assertEqual(c.call({**q, "task": "prior", "task_mode": "exact"})["status"], "selected")
+        self.assertEqual(c.session._thread_generation, "prior")
+        before = {p.relative_to(w.root): p.read_bytes() for p in w.root.rglob("*") if p.is_file()}
+        snapshots = set(c.session.snapshots)
+        self.assertEqual(c.call({**q, "task": "alpha", "task_mode": "exact"}), {"status": "pending"})
+        self.assertEqual(c.session._thread_generation, "prior")
+        self.assertEqual(set(c.session.snapshots), snapshots)
+        # The ordinary overview may prioritize the runnable row but cannot
+        # resolve the name by silently ignoring its visible completed twin.
+        result = c.call({**q, "task": "alpha"})
+        self.assertEqual(result["status"], "selected")
+        self.assertEqual(result["tasks"][0]["task"], "alpha")
+        self.assertIsNone(c.session.active_task)
+        self.assertIsNone(c.session._thread_generation)
+        row = c.call({"action": "tasks", "day": DAY, "task": "alpha", "level": "public",
+                      "include_runtime": True})["items"][0]
+        self.assertEqual((row["generation"], row["active_threads"]), ("lower", []))
+        self.assertEqual({p.relative_to(w.root): p.read_bytes()
+                          for p in w.root.rglob("*") if p.is_file()}, before)
+
+    def test_start_notices_preserve_focused_old_generation_and_issue_no_receipt(self):
+        from stat import S_ISREG
+        from unittest.mock import patch
+        from test_access import DAY as day, record
+        from test_journal import receipt
+        from test_workspace import task
+
+        for reason, anchor in (("time_precision_required", "clock"), ("verify_change", "channel")):
+            for publish in (False, True):
+                with self.subTest(reason=reason, publish=publish), TemporaryDirectory() as td:
+                    cfg = default_config("unit")
+                    cfg.update(levels=["private", "sensitive"], admitted=True)
+                    cfg["profiles"]["local"].update(clearance="sensitive", environment_limit="sensitive",
+                                                     model_limit="sensitive")
+                    w = Workspace.create(Path(td) / "vault", cfg)
+                    w.owner("private", [task("first", "active", tid="alpha")]
+                            + record("old", "blue", DAY)
+                            + record("timed", "red", day + "T12:00:00Z", anchor="clock"), expected=0)
+                    w.owner("sensitive", receipt("waiting", "yellow", when=day), expected=0)
+                    c, peer = Client(w, "unit"), Client(w, "unit")
+                    try:
+                        s = c.session
+                        c.gate.authorize(s, "unit", "sensitive", allow=True)
+                        self.assertEqual(c.call({"action": "board", "day": day, "level": "private",
+                                                 "task": "alpha"})["self"]["generation"], "first")
+                        store = c.gate.stores["private"]
+                        w.owner("private", [task("finish", "completed", "first", tid="alpha", confirm=True)],
+                                expected=store.read().version)
+                        w.owner("private", [task("second", "active", "finish", tid="alpha", reopen=True)],
+                                expected=store.read().version)
+                        def lock_identity():
+                            link = w.lockfile.lstat()
+                            target = w.lockfile.stat()
+                            self.assertTrue(S_ISREG(link.st_mode) and S_ISREG(target.st_mode))
+                            identity = (link.st_dev, link.st_ino)
+                            self.assertNotEqual(link.st_ino, 0)
+                            self.assertEqual(identity, (target.st_dev, target.st_ino))
+                            return identity
+
+                        def lock_snapshot(*, read_bytes):
+                            identity = lock_identity()
+                            contents = w.lockfile.read_bytes() if read_bytes else None
+                            self.assertEqual(lock_identity(), identity)
+                            return identity, contents
+
+                        def tree(*, lock_bytes=True):
+                            paths = {p.relative_to(w.root).as_posix(): p
+                                     for p in w.root.rglob("*") if p.is_file()}
+                            self.assertIn("broker.lock", paths)
+                            # Preserve the exact lock path and identity in the
+                            # complete snapshot; only its bytes cannot be read
+                            # through a second handle under the Windows lock.
+                            return {rel: (lock_snapshot(read_bytes=lock_bytes)
+                                          if rel == "broker.lock" else p.read_bytes())
+                                    for rel, p in paths.items()}
+
+                        def focus():
+                            return (s.active_scope, s.active_level, s.active_task, s._thread_generation,
+                                    s.active_note, s.updated_at, set(s.snapshots), set(s.pins))
+
+                        before, level = focus(), s.taint
+                        self.assertEqual(level, "private")
+                        expect = {"status": "pending", "reason": reason}
+                        if reason == "verify_change":
+                            expect["action_status"] = reason
+                        req = {"action": "start", "day": day, "required": [anchor],
+                               "task": "alpha", "task_mode": "exact", "lines": 40, "budget": 8192}
+                        if publish:
+                            recall, store = c.nav.recall, c.gate.stores["private"]
+                            after_owner = []
+
+                            def ordinary_publication(*args, **kwargs):
+                                result = recall(*args, **kwargs)
+                                self.assertEqual(result, expect)
+                                # A deterministic, sequential ordinary ledger
+                                # publication after the read, not a real race.
+                                store.commit(record("extra", "sample", day, anchor="extra"),
+                                             expected=store.read().version)
+                                after_owner.append(tree(lock_bytes=False))
+                                return result
+
+                            lock_before = lock_snapshot(read_bytes=True)
+                            with patch.object(c.nav, "recall", side_effect=ordinary_publication):
+                                self.assertEqual(c.call(req), {"status": "pending"})
+                            self.assertEqual(lock_snapshot(read_bytes=True), lock_before)
+                            self.assertEqual(after_owner, [tree(lock_bytes=False)])
+                            self.assertEqual(after_owner[0]["broker.lock"], (lock_before[0], None))
+                            self.assertEqual(s.taint, level)
+                        else:
+                            prior = tree()
+                            self.assertEqual(c.call(req), expect)
+                            self.assertEqual(tree(), prior)
+                            self.assertEqual(s.taint, "sensitive" if reason == "verify_change" else level)
+                        self.assertEqual(focus(), before)
+                        prior = tree()
+                        board = peer.call({"action": "board", "day": day, "level": "private"})
+                        card = next(row for row in board["tasks"] if row["task"] == "alpha")
+                        row = peer.call({"action": "tasks", "day": day, "task": "alpha",
+                                         "level": "private", "include_runtime": True})["items"][0]
+                        for item in (row, card):
+                            self.assertEqual((item["generation"], item["active_threads"]), ("second", []))
+                        self.assertEqual(tree(), prior)
+                    finally:
+                        c.close()
+                        peer.close()
+
     def test_actual_auto_publication_via_published_policy(self):
         events = [{k: v for k, v in e.items() if k in ("id", "op", "data")} for e in policy()]
         self.admin("submit", expected=0, events=events)

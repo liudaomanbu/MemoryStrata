@@ -253,9 +253,10 @@ def _git(binary, cwd, *args):
                GIT_CONFIG_SYSTEM=os.devnull, GIT_ATTR_NOSYSTEM="1",
                GIT_NO_REPLACE_OBJECTS="1", GIT_TERMINAL_PROMPT="0",
                GIT_OPTIONAL_LOCKS="0", LC_ALL="C")
+    options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
     result = subprocess.run([str(binary), "-C", str(cwd), *args], env=env,
                             cwd=binary.parent, stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL, timeout=15, check=True)
+                            stderr=subprocess.DEVNULL, timeout=15, check=True, **options)
     require(len(result.stdout) <= MAX_GIT_OUTPUT, "Git metadata too large")
     return result.stdout
 
