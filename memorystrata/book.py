@@ -812,7 +812,7 @@ class Book:
                     # cannot replace a historical answer or prove that it
                     # is usable. Inferences or isolated point events do
                     # not assert a new standing decision.
-                    if c["kind"] in ("state", "pattern") and (c["authority"]
+                    if c["kind"] in ("state", "stop", "pattern") and (c["authority"]
                             or c["grade"] in ("direct", "reported")):
                         return True
                     continue

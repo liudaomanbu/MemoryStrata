@@ -140,6 +140,61 @@ class UseGuard(unittest.TestCase):
         self.assertEqual(self.read(NEXT)["value"], "West")
         self.assertEqual(self.check(self.read(NEXT)), {"status": "ready"})
 
+    def test_undated_stop_blocks_old_value_until_dated_and_decided(self):
+        old = self.read()
+        self.assertEqual(self.check(old), {"status": "ready"})
+        raw = self.c.call({"action": "capture", "id": "stop-source",
+                           "text": "Stop using the east hall."})
+        stop = {"id": "unknown-stop", "anchor": "hall", "when": "unknown",
+                "grade": "reported", "kind": "stop",
+                "fragment": "Stop using the east hall."}
+        self.c.call({"action": "assess", "level": "private", "id": "stop-assessment",
+                     "outcome": "ok", "receipt": raw["receipt"], "claims": [stop]})
+        self.assertEqual(self.check(old), {"status": "pending"})
+
+        for action in ("read", "start", "recall", "reflect"):
+            if action == "read":
+                result = self.read()
+            elif action == "reflect":
+                result = self.c.call({"action": action, "day": NEXT, "anchors": ["hall"]})
+            else:
+                result = self.c.call({"action": action, "day": NEXT, "required": ["hall"]})
+            with self.subTest(action=action):
+                self.assertEqual(result, VERIFY_READ if action != "reflect" else VERIFY)
+                self.assertNotIn("East", str(result))
+
+        date_review = operate(self.w, "unit", {"action": "review", "anchor": "hall", "when": "unknown"})
+        dated = operate(self.w, "unit", {"action": "date-candidate", "anchor": "hall",
+                                           "claim": stop["id"], "when": NEXT,
+                                           "ticket": date_review["ticket"],
+                                           "reason": "Verified the written stop date."})
+        self.assertEqual(self.read(DAY)["value"], "East")
+        self.assertEqual(self.read(NEXT), VERIFY_READ)
+        decision = operate(self.w, "unit", {"action": "review", "anchor": "hall", "when": NEXT})
+        self.assertEqual(operate(self.w, "unit", {"action": "decide", "anchor": "hall", "when": NEXT,
+                                                   "ticket": decision["ticket"],
+                                                   "choose": dated["claim"],
+                                                   "reason": "Approved the verified stop boundary."})["status"], "recorded")
+        self.assertEqual(self.read(DAY)["value"], "East")
+        self.assertEqual(self.read(NEXT)["status"], "absent")
+        self.assertEqual(self.read(LATER)["status"], "absent")
+
+    def test_withdrawing_undated_stop_restores_previous_value(self):
+        raw = self.c.call({"action": "capture", "id": "withdraw-stop-source",
+                           "text": "Stop using the east hall."})
+        stop = {"id": "withdraw-stop", "anchor": "hall", "when": "unknown",
+                "grade": "reported", "kind": "stop",
+                "fragment": "Stop using the east hall."}
+        self.c.call({"action": "assess", "level": "private", "id": "withdraw-stop-assessment",
+                     "outcome": "ok", "receipt": raw["receipt"], "claims": [stop]})
+        self.assertEqual(self.read(), VERIFY_READ)
+        version = operate(self.w, "unit", {"action": "status"})["version"]
+        operate(self.w, "unit", {"action": "withdraw", "id": "withdraw-stop-event",
+                                  "claims": [stop["id"]], "reason": "The stop was recorded in error.",
+                                  "expected": version})
+        self.assertEqual(self.read()["value"], "East")
+        self.assertEqual(self.check(self.read()), {"status": "ready"})
+
     def test_cross_partition_access_before_signal(self):
         paths = {k: self.root/(k+".git") for k in ("private", "sensitive")}
         Journal.create(paths["private"], "private").commit(record("a", "East", DAY))
@@ -210,6 +265,7 @@ class Applicability(unittest.TestCase):
                 (True, "East", {"direction": "against"}),
                 (False, "West", {"direction": "against"}),
                 (True, None, {"kind": "stop"}),
+                (True, None, {"when": "unknown", "kind": "stop"}),
                 (True, "West", {"kind": "event"}),
                 (False, "West", {"when": LATER}),
                 (True, "West", {"when": "unknown"}),
