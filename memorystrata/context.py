@@ -195,7 +195,8 @@ def startup(client, day, *, required=(), lines=8, budget=4096, task=None, task_m
     task_rows, open_levels = [], []
     # A task that cannot currently resume is still part of a visible name
     # collision. Check uniqueness before inspecting routes or phases.
-    unique = not exact_task or sum((scope, task) in b.tasks for _, b in visible_books) == 1
+    named_levels = [level for level, b in visible_books if (scope, task) in b.tasks]
+    unique = not exact_task or len(named_levels) == 1
     for level, b in visible_books:
         if any(b.events[rid]["scope"] == scope for rid in b.queue):
             open_levels.append(level)
@@ -338,7 +339,14 @@ def startup(client, day, *, required=(), lines=8, budget=4096, task=None, task_m
     if focus_level in visible_level_set:
         try:
             if any(r["task"] == task for r in result["tasks"]):
-                w._touch_thread_unlocked(s, scope, level=focus_level, task=task, persist=False)
+                # Bind only a uniquely visible task in its actual partition,
+                # using the same verified publication as this startup. A
+                # priority-only overview may list a non-unique name: it
+                # cannot choose a generation or partition for that name.
+                focus_task = task if len(named_levels) == 1 else None
+                level = named_levels[0] if focus_task is not None else focus_level
+                w._touch_thread_unlocked(s, scope, level=level, task=focus_task,
+                                         persist=False, books=books, stamp=heads)
             else:
                 w._touch_thread_unlocked(s, scope, level=focus_level, persist=False)
         except OSError:
