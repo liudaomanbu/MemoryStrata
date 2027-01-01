@@ -33,6 +33,110 @@ def owner_fact(workspace):
         expected=0)
 
 
+class EngineMetadataFormatTests(unittest.TestCase):
+    """Ordinary synthetic file bytes; never start an engine or touch a real vault."""
+    def test_unknown_registry_marker_or_plan_keeps_metadata_unchanged(self):
+        from memorystrata.journal import stable
+        from memorystrata.wire import Invalid
+        original = engine_service._empty_registry()
+        self.assertEqual(original["format"], "memorystrata.engine-bindings")
+        original["bindings"]["sample"] = dict(host="codex", scope="unit", read_enabled=True,
+                                              auto_capture=False, generation="a"*32)
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root/"engine-bindings.json"
+            for change in ({"format": "memorystrata.engine-bindings/2"},
+                           {"format": "other"}, {"compact_pending": {"sample": "unknown"}},
+                           {"digests": {"sample": {}}}, {"digests": {"sample": None}}):
+                record = {**original, **change}
+                engine_service.atomic(path, record)
+                data = stable(record)
+                with self.subTest(change=change), self.assertRaises(Invalid):
+                    engine_service._registry(root)
+                self.assertEqual(path.read_bytes(), data)
+            # Null here is the documented exhausted marker set: never auto-reopen.
+            engine_service.atomic(path, {**original, "compact_pending": {"sample": None}})
+            self.assertIsNone(engine_service._registry(root)["compact_pending"]["sample"])
+
+    def test_unknown_active_descriptor_is_not_interpreted_or_overwritten(self):
+        from memorystrata.journal import stable
+        from memorystrata.wire import Invalid
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root/"engine-active.json"
+            current = dict(format="memorystrata.engine", vault="example", instance="fiction",
+                           program_digest="a"*64, pairing="b"*64, phase="active")
+            for fmt in ("memorystrata.engine/1", "unknown", current["format"]):
+                record = {**current, "format": fmt}
+                engine_service.atomic(path, record)
+                data = stable(record)
+                if fmt == current["format"]:
+                    self.assertEqual(engine_service._active(root), current)
+                else:
+                    with self.subTest(fmt=fmt), self.assertRaises(Invalid):
+                        engine_service._active(root)
+                self.assertEqual(path.read_bytes(), data)
+
+
+    def test_upgrade_request_refuses_unknown_file_and_updates_current_record(self):
+        # Exercise the ordinary launcher's write branch once, with pure
+        # return values for the controller/instance lock and wait. No actual
+        # child, endpoint, or concurrent process is created.
+        from contextlib import nullcontext
+        from memorystrata.journal import stable
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root/"engine-upgrade.json"
+            current = dict(format="memorystrata.engine", instance="fiction",
+                           program_digest="a"*64)
+            active = {**current, "vault": "example", "pairing": "b"*64, "phase": "active"}
+            engine_service.atomic(root/"engine-active.json", active)
+
+            def request():
+                with (
+                    patch.object(engine_service, "_private_home",
+                                 return_value=(root, root, "example", None)),
+                    patch.object(engine_service, "_program", return_value=(root, "c"*64)),
+                    patch.object(engine_service, "_lock", return_value=nullcontext(False)),
+                    patch.object(engine_service, "sleep",
+                                 side_effect=engine_service.EngineUnavailable("timeout")) as wait,
+                    patch.object(engine_service, "_launch") as launch,
+                    patch.object(engine_service.local_ipc, "connect") as connect,
+                ):
+                    with self.assertRaises(engine_service.EngineUnavailable) as err:
+                        engine_service.ensure_engine(root)
+                    launch.assert_not_called()
+                    connect.assert_not_called()
+                    self.assertEqual(wait.call_count, int(err.exception.code == "timeout"))
+                return err.exception.code
+
+            server = object.__new__(engine_service.EngineServer)
+            server.directory, server.digest = root, current["program_digest"]
+            # Unknown/old formats, wrong types and extra fields are refused;
+            # the server ignores rather than consuming invalid requests.
+            for prior in ({**current, "format": "memorystrata.engine/1"},
+                          {**current, "format": "unknown"},
+                          {**current, "program_digest": 1},
+                          {**current, "extra": "unexpected"}):
+                with self.subTest(prior=prior):
+                    engine_service.atomic(path, prior)
+                    self.assertFalse(server._upgrade_requested(current["instance"]))
+                    self.assertEqual(request(), "unavailable")
+                    self.assertEqual(path.read_bytes(), stable(prior))
+
+            # A valid but stale request may be replaced with the one for the
+            # actual current instance; absent metadata may be created.
+            engine_service.atomic(path, {**current, "instance": "previous"})
+            self.assertFalse(server._upgrade_requested(current["instance"]))
+            self.assertEqual(request(), "timeout")
+            self.assertEqual(path.read_bytes(), stable(current))
+            self.assertTrue(server._upgrade_requested(current["instance"]))
+            path.unlink()  # simulate completion by the owning instance
+            self.assertFalse(server._upgrade_requested(current["instance"]))
+            self.assertEqual(request(), "timeout")
+            self.assertEqual(path.read_bytes(), stable(current))
+
+
 class NativeDigestTests(unittest.TestCase):
     """Ordinary synthetic vault; substitute the model response, not the ledger."""
     A = "自 2025-04-01 起，演示包离线时用青色标签，联网时除外，橙色仅为备选。"

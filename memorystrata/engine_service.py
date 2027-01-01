@@ -33,8 +33,8 @@ from .wire import Invalid, require, sha
 from .worker import NativeDigest
 from .workspace import Workspace, atomic, locked, profile_for
 
-FORMAT = "memorystrata.engine/1"
-REGISTRY_FORMAT = "memorystrata.engine-bindings/2"
+FORMAT = "memorystrata.engine"
+REGISTRY_FORMAT = "memorystrata.engine-bindings"
 MAX_REGISTRY = 128
 MAX_CONFIG = 256 * 1024
 MAX_COMPACT_PENDING = 16
@@ -188,18 +188,18 @@ def _registry(directory):
                 and type(rec["read_enabled"]) is bool and type(rec["auto_capture"]) is bool,
                 "invalid binding")
     plans = value["digests"]
-    require(type(plans) is dict and plans.keys() <= value["bindings"].keys()
-            and sum(len(p["todo"]) for p in plans.values()) <= 256, "invalid digest grants")
+    require(type(plans) is dict and plans.keys() <= value["bindings"].keys(), "invalid digest grants")
     for key, plan in plans.items():
         exact(plan, "epoch authority remaining todo")
         require(type(plan["epoch"]) is str and re.fullmatch("[0-9a-f]{32}", plan["epoch"])
-                and _HEX.fullmatch(plan["authority"]) and type(plan["remaining"]) is int
+                and type(plan["authority"]) is str and _HEX.fullmatch(plan["authority"]) and type(plan["remaining"]) is int
                 and 0 <= plan["remaining"] <= 64 and type(plan["todo"]) is dict
                 and len(plan["todo"]) <= 64 and all(re.fullmatch("r-[0-9a-f]{52}", r)
                     and type(meta) is list and len(meta) == 3 and all(type(x) is str and _HEX.fullmatch(x)
                     for x in meta[:2]) and (meta[2] is None or type(meta[2]) is str
                     and re.fullmatch("[0-9a-f]{32}", meta[2]))
                     for r, meta in plan["todo"].items()), "invalid digest grant")
+    require(sum(len(p["todo"]) for p in plans.values()) <= 256, "invalid digest grants")
     pending = value["compact_pending"]
     require(type(pending) is dict and pending.keys() <= value["bindings"].keys()
             and all(ids is None or (type(ids) is list and len(ids) <= MAX_COMPACT_PENDING
@@ -387,7 +387,7 @@ class EngineRuntime:
 
     def _compact_key(self, native_id):
         # Identity only; no original text, disclosable fact, pin or permission.
-        return sha(stable(["compact-1", native_id]))
+        return sha(stable(["compact", native_id]))
 
     def _awaiting_revalidation(self, key, native_id):
         markers = self._state["compact_pending"].get(key, [])
@@ -952,6 +952,26 @@ def _active(directory):
     return record
 
 
+def _upgrade_record(path):
+    record = _read(path)
+    exact(record, "format instance program_digest")
+    require(record["format"] == FORMAT and name(record["instance"])
+            and type(record["program_digest"]) is str and _HEX.fullmatch(record["program_digest"]),
+            "invalid engine upgrade record")
+    return record
+
+
+def _request_upgrade(directory, instance, program_digest):
+    # The caller holds the launch lock. Only an understood existing
+    # one-shot control record may be replaced, never unknown metadata.
+    path = directory/"engine-upgrade.json"
+    try:
+        _upgrade_record(path)
+    except FileNotFoundError:
+        pass
+    atomic(path, {"format": FORMAT, "instance": instance, "program_digest": program_digest})
+
+
 class EngineClient:
     """Normal paired client. Never automatically replay a business frame."""
 
@@ -1007,7 +1027,7 @@ class EngineServer:
 
     def _upgrade_requested(self, instance):
         try:
-            return _read(self.directory/"engine-upgrade.json") == {
+            return _upgrade_record(self.directory/"engine-upgrade.json") == {
                 "format": FORMAT, "instance": instance, "program_digest": self.digest}
         except (FileNotFoundError, Invalid, OSError):
             return False
@@ -1141,9 +1161,7 @@ def ensure_engine(home, *, program=None, timeout=10, start=True):
                             raise EngineUnavailable("program_mismatch")
                         # Old instance owns its graceful drain. No pretending
                         # to execute the old digest, killing a PID or retrying work.
-                        _write(directory/"engine-upgrade.json",
-                               {"format": FORMAT, "instance": active["instance"],
-                                "program_digest": active["program_digest"]})
+                        _request_upgrade(directory, active["instance"], active["program_digest"])
                     else:
                         try:
                             conn = local_ipc.connect(endpoint, bytes.fromhex(active["pairing"]), digest,

@@ -7,12 +7,54 @@ import subprocess as sp
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from types import SimpleNamespace
 
-from memorystrata.hook import dispatch
+from memorystrata.hook import CLAUDE_SELECTIONS, _binding_parts, _handle, binding, dispatch, normalize_hook
 from memorystrata.journal import stable
 from memorystrata.workspace import Workspace
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+class BindingFingerprint(unittest.TestCase):
+    def test_dialect_and_selection_are_canonical_and_separate(self):
+        from memorystrata.wire import Invalid
+        client = SimpleNamespace(w=SimpleNamespace(identity="synthetic"), scope="sample")
+        root = Path("fixture")
+        tags = set()
+        for dialect, selections in (("codex", (None,)), ("claude-code", (None, *CLAUDE_SELECTIONS))):
+            for selection in selections:
+                tag = binding(client, root, dialect=dialect, selection=selection)
+                self.assertEqual(tag, binding(client, root, dialect=dialect, selection=selection))
+                self.assertEqual(_binding_parts(tag), (dialect, selection))
+                self.assertNotIn(tag, tags)
+                tags.add(tag)
+        for tag in ("0"*64, "unknown:"+"0"*64, "codex.startup:"+"0"*64,
+                    "claude-code.unknown:"+"0"*64, "claude-code:incomplete"):
+            with self.subTest(tag=tag), self.assertRaises(Invalid):
+                _binding_parts(tag)
+
+    def test_prompt_identity_is_independent_of_selected_notices_but_not_dialect(self):
+        root = Path.cwd().resolve()
+        calls = []
+        def receive(request):
+            calls.append(request)
+            return {"status": "received", "receipt": "r-"+"a"*52}
+        profile = SimpleNamespace(automatic="private", limit="private", collect=True, process=True,
+                                  raw_access=False, loopback_port=None)
+        client = SimpleNamespace(w=SimpleNamespace(identity="synthetic", config={"levels": ["private"]}),
+                                 scope="sample", session=SimpleNamespace(profile=profile), call=receive)
+        turn = "550e8400-e29b-41d4-a716-446655440000"
+        payload = dict(cwd=str(root), hook_event_name="UserPromptSubmit", session_id="fiction",
+                       turn_id=turn, prompt_id=turn, prompt="memory: fictional note")
+        for dialect, selection in (("claude-code", None), ("claude-code", "selected"),
+                                   ("claude-code", "selected-notices"), ("codex", None)):
+            tag = binding(client, root, dialect=dialect, selection=selection)
+            _handle(client, tag, payload, normalize_hook(dialect, payload), dialect, selection)
+        ids = [request["id"] for request in calls]
+        self.assertEqual(ids[:3], [ids[0]]*3)
+        self.assertNotEqual(ids[0], ids[3])
+        self.assertTrue(all(request["text"] == "fictional note" for request in calls))
 
 
 @unittest.skipUnless(which("git"), "requires Git")

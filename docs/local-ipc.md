@@ -26,7 +26,7 @@
 双向 HMAC-SHA256 的**精确输入字节**（Node.js 可用内置 crypto，不依赖 JSON 对象序列化顺序）：
 
 ```python
-message = b"MemoryStrata-local-ipc-v1\0" + b"\0".join(
+message = b"MemoryStrata-local-ipc\0" + b"\0".join(
     s.encode("ascii") for s in (
         role, str(protocol_version), workspace_id, program_digest,
         server_challenge, client_nonce

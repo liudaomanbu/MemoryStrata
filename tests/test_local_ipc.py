@@ -414,9 +414,9 @@ class ProtocolState(unittest.TestCase):
     def test_fixed_cross_language_proof_vector(self):
         values = (1, "synthetic", "d"*64, "1"*64, "2"*64)
         self.assertEqual(ipc._proof(bytes(range(32)), "client", *values),
-                         "f04dfd6794923697b95e64d5e6854f4c82b6d0eecbf690c0285adedd9757186e")
+                         "275f88aee68f4c1b652e451f9e7dd20756cdea980f6cc2c449f97bce09a08482")
         self.assertEqual(ipc._proof(bytes(range(32)), "server", *values),
-                         "822b3c64de9840052f57c5b45f1caa1819965a08c590fb4dc0253ce266dad8b4")
+                         "96af84707bd9342e366d69e46085b38a97aa1e1fa0defd2943c592b1051e81b0")
 
     def test_invalid_hello_rejected_without_callback(self):
         for key, digest, version, code in ((ipc.new_key(), self.digest, 1, "denied"),
