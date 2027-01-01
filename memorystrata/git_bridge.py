@@ -16,6 +16,19 @@ from .wire import FORMAT, OWNER_REVIEW_FORMAT, Invalid, canonical, decode, encod
 REF = "refs/heads/published"
 MAX_TREE_BYTES = 64 * 1024 * 1024
 OBJECT_WRITE_BATCH = 512
+_GIT_OPERATIONS = frozenset(("init", "rev-parse", "hash-object", "read-tree",
+                            "update-index", "write-tree", "commit-tree",
+                            "update-ref", "archive"))
+
+
+class GitProcessError(Invalid):
+    """Recognizable process failure; no claim about the published outcome."""
+
+    def __init__(self, operation, *, returncode=None, timed_out=False):
+        self.operation = operation if type(operation) is str and operation in _GIT_OPERATIONS else "unknown"
+        self.timed_out = timed_out is True
+        self.returncode = returncode if type(returncode) is int and not self.timed_out else None
+        super().__init__("Git process unavailable; outcome unknown")
 
 
 def _git(path, *args, data=None, index=None, init=False, cwd=None):
@@ -30,13 +43,19 @@ def _git(path, *args, data=None, index=None, init=False, cwd=None):
            "-c", "user.name=MemoryStrata", "-c", "user.email=synthetic@example.invalid"]
     if not init:
         cfg.append("--git-dir=" + str(Path(path).resolve()))
+    # Only Windows Git children suppress a new console. The engine's
+    # process flags, non-Windows launches and all Git arguments stay intact.
+    launch = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+    operation = args[0] if args else None
     try:
         return subprocess.run(cfg + list(args), input=data, env=env, capture_output=True, check=True,
-                              timeout=60, cwd=cwd).stdout
-    except FileNotFoundError as exc:
-        raise Invalid("Git 2.28+ required for the Markdown ledger") from exc
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
-        raise Invalid(f"Git operation failed: {args[0]}") from exc
+                              timeout=60, cwd=cwd, **launch).stdout
+    except subprocess.CalledProcessError as exc:
+        raise GitProcessError(operation, returncode=exc.returncode) from None
+    except subprocess.TimeoutExpired:
+        raise GitProcessError(operation, timed_out=True) from None
+    except FileNotFoundError:
+        raise GitProcessError(operation) from None
 
 
 def _files(s, *, after=0, payload=None):

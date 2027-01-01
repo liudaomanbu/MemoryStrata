@@ -347,13 +347,19 @@ class Client:
                              edition=s.profile.edition)
         if received["status"] != "received":
             return received
-        rid = received["receipt"]
+        rid = received.get("receipt")
+        require(type(rid) is str and len(rid) == 54 and rid.startswith("r-")
+                and all(c in "0123456789abcdef" for c in rid[2:]), "capture receipt required")
         cid = "c-" + sha(rid.encode())[:52]
         data = {"receipt": rid, "outcome": "ok", "claims": [{
             "id": cid, "anchor": a["anchor"], "when": a["day"], "fragment": fragment,
             "grade": a.get("grade", "reported"), "value": a["value"],
         }]}
         reply = g.assess(s, scope, level, a["id"], data)
+        if reply["status"] == "unavailable":
+            # The earlier capture may be durable; the assessment outcome is
+            # unknown. Do not claim assessment or retry either operation.
+            return {"status": "unavailable"}
         if reply["status"] != "ok":
             return {**reply, "capture": rid}
         return {"status": "assessed", "receipt": rid, "claim": cid, "level": level}
