@@ -105,9 +105,15 @@ class ExtractionAudit(unittest.TestCase):
             proof, outcomes = freeze(w, "sample", profile="digest", port=1234, limit=2, timeout=5)
         self.assertEqual(outcomes, {"degraded": 1, "ok": 1})
         self.assertEqual(len(proof["assessments"]), 2)
+        self.assertEqual(proof["format"], "model-run-proof")
         with self.assertRaisesRegex(Invalid, "requires frozen labels"):
             evaluate(w, "sample", self.plan, model_run=proof)
         pinned = {**self.plan, "snapshot": proof["snapshot"]}
+        before = w.broker._snapshot()[1]
+        for tag in ("model-run-proof-v1", "unknown-proof"):
+            with self.subTest(tag=tag), self.assertRaisesRegex(Invalid, "unsupported model audit proof format"):
+                evaluate(w, "sample", pinned, model_run={**proof, "format": tag})
+            self.assertEqual(w.broker._snapshot()[1], before)
         first = evaluate(w, "sample", pinned, model_run=proof)
         self.assertEqual(first["assessment_scope"], "frozen_local_model")
         counts = first["groups"]["random"]

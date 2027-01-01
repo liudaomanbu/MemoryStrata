@@ -61,6 +61,36 @@ class GuidanceSyncTests(unittest.TestCase):
         self.assertEqual(sync.remove_skill(self.vault, "manual")["status"], "absent")
         self.assertEqual(self.catalog("project-a"), ["manual"])
 
+    def test_format_mismatch_refuses_edits_and_withdrawal_without_changing_sources(self):
+        self.add("manual", scope="project-a")
+        target = self.host_a/"skills.json"
+        sync.map_antigravity(self.vault, target, scope="project-a")
+        skill_root = self.project/"skills"/"manual"
+        objects = (
+            (self.root/"manifest.json", lambda: sync.init_guidance(self.vault)),
+            (self.project/"manifest.json", lambda: sync.set_rule(self.vault, "# Replacement", scope="project-a")),
+            (skill_root/"manifest.json", lambda: sync.remove_skill(self.vault, "manual", scope="project-a")),
+            (self.root/"mappings.json", lambda: sync.unlink_target(self.vault, target)),
+        )
+        reader = sync.CanonicalGuidance(self.vault, scope="project-a")
+        self.assertIsNotNone(reader.load("manual"))
+        preserved = (self.project/"AGENTS.md", skill_root/"SKILL.md", target, *(path for path, _ in objects))
+        for path, operation in objects:
+            original = path.read_bytes()
+            meta = self.config(path)
+            self.assertEqual(meta["format"], "memorystrata.guidance")
+            for tag in ("memorystrata.guidance/1", "unknown-guidance"):
+                with self.subTest(file=path.relative_to(self.root), tag=tag):
+                    path.write_text(json.dumps({**meta, "format": tag}), encoding="utf-8")
+                    before = [item.read_bytes() for item in preserved]
+                    with self.assertRaisesRegex(Invalid, "unsupported guidance format"):
+                        operation()
+                    if path == skill_root/"manifest.json":
+                        self.assertEqual(reader.summaries(), [])
+                        self.assertIsNone(reader.load("manual"))
+                    self.assertEqual([item.read_bytes() for item in preserved], before)
+            path.write_bytes(original)
+
     def test_canonical_reader_uses_real_directory_and_original_disclosure_checks(self):
         self.add("checker", kind="capability", models=["verified-fixture"])
         self.add("manual", kind="procedure", models=["verified-fixture"],
