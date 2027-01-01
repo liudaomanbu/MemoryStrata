@@ -12,7 +12,7 @@ from threading import Event, RLock
 from time import monotonic
 
 from .book import exact, name, text
-from .client import Client, SCHEMA
+from .client import Client, SCHEMA, _IntakeScheduleUnavailable
 from .git_bridge import GitProcessError
 from .journal import parse, stable
 from .security import DENIED, PENDING, rank, screen
@@ -641,6 +641,12 @@ class LocalEngineCore:
                 self._bindings.move_to_end(token)
                 try:
                     counts = b.worker.step(limit=1, checks=0)
+                except _IntakeScheduleUnavailable:
+                    # The sole slot never reached its processor. Preserve
+                    # the fixed authorization budget and keep pending; run()
+                    # waits its ordinary interval before the next tick.
+                    self._touch()
+                    return {"status": "digest_pending"}
                 except (Invalid, OSError, TypeError, ValueError, AttributeError):
                     b.attempts -= 1
                     self._touch()

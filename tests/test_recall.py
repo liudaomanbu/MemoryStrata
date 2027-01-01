@@ -1,4 +1,5 @@
 from contextlib import closing
+import json
 from pathlib import Path
 from shutil import which
 import sqlite3
@@ -16,6 +17,35 @@ from test_journal import DAY, receipt, review, event, apply
 
 def key(name, value):
     return receipt(name, value, anchor=name) + [review(name, [name], uid="review-"+name, anchor=name)]
+
+
+@unittest.skipUnless(which("git"), "requires Git")
+class LiteralFormatTests(unittest.TestCase):
+    def test_literal_header_mismatch_uses_current_words_without_reading_postings(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        store = Journal.create(root / "private.git", "private")
+        store.commit(key("file", "retryable input"))
+        gate = Broker({"private": root / "private.git"}, {"unit": "private"},
+                      policy="test", admitted=False)
+        user = gate.issue(Profile("guest", "stub", "system", ("unit",)))
+        nav = Navigator(gate)
+        def show(**options):
+            return nav.recall(user, "unit", DAY, query="retry", **options)
+        version = store.read().version
+        index = Lexicon(root / "synthetic.sqlite")
+        expected = show()
+        self.assertEqual(expected["items"][0]["anchor"], "file")
+        self.assertEqual(show(index=index, build=True), expected)
+        with closing(sqlite3.connect(index.path)) as db:
+            header = json.loads(db.execute("SELECT header FROM metadata").fetchone()[0])
+            self.assertEqual(header["format"], "literal-trigram")
+            for tag in ("literal-trigram-v1", "other"):
+                with self.subTest(tag=tag), db:
+                    db.execute("UPDATE metadata SET header=?", (stable({**header, "format": tag}),))
+                    db.commit()
+                    with patch.object(index, "_entries", side_effect=AssertionError("read stale postings")):
+                        self.assertEqual(show(index=index), expected)
+        self.assertEqual(store.read().version, version)
 
 
 @unittest.skipUnless(which("git"), "requires Git")

@@ -323,7 +323,7 @@ def _profile_id(client):
 
 def _packet(client, day, budget, parents, hints, level, result, stamp, proof):
     w = client.w
-    return {"header": {"format": "layer1-navigation-v1",
+    return {"header": {"format": "layer1-navigation",
                        "vault_identity": w.identity, "scope": client.scope,
                        "allowed_levels": [level], "published_oids": stamp,
                        "policy_id": w.policy, "context_epoch": w.context_epochs.get(client.scope),

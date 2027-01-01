@@ -92,7 +92,7 @@ class HybridTests(unittest.TestCase):
         vec.offline = False
         for patch in ({"source_version": "obsolete"}, {"partition": ("neighbor", "private")},
                       {"model": "another"}, {"dims": 3}, {"pooling": "sum"}, {"view": "stale"},
-                      {"tokenizer": "different"}):
+                      {"tokenizer": "nfkc-casefold-han2-ascii-v1"}, {"tokenizer": "different"}):
             with self.subTest(patch=patch):
                 vec.header = replace(base, **patch)
                 self.assertEqual(stable(self.recall()), stable(legacy))
