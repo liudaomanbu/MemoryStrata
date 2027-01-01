@@ -8,7 +8,8 @@ from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import patch, sentinel
 
 from tools import run_tests_parallel as runner
 
@@ -153,6 +154,65 @@ class ParallelRunnerTests(unittest.TestCase):
             "expected_failures": 0, "unexpected_successes": 0, "ok": True,
         }), encoding="utf-8")
         return subprocess.CompletedProcess(cmd, 0)
+
+    def test_worker_window_flag_preserves_arguments_and_results_by_platform(self):
+        # Replace only the runner's platform view. No real Windows process,
+        # window, timeout or descendant probe is involved.
+        for name, flags in (("posix", {}), ("nt", {"creationflags": sentinel.no_window})):
+            for outcome, expected in (
+                ("success", (0, True, True, None, 2, 1)),
+                ("failed", (1, False, True, "test_failed", 2, 1)),
+                ("timeout", (None, False, False, "timeout", 0, 0)),
+                ("launch", (None, False, False, "launch_error", 0, 0)),
+            ):
+                with self.subTest(platform=name, outcome=outcome), TemporaryDirectory() as root:
+                    base = Path(root)
+                    file = base / "test_fixture.py"
+                    platform = SimpleNamespace(name=name, environ={"FIXTURE_ENV": "ordinary"},
+                                               SEEK_END=os.SEEK_END)
+                    expected_cmd = ["fixture-python", "-m", "tools.run_tests_parallel",
+                                    "--worker", "--start-dir", str(base),
+                                    "--top-level-dir", str(base), "--pattern", file.name,
+                                    "--result-file", str(base / "result_0.json")]
+
+                    def fake_worker(command, **kwargs):
+                        self.assertEqual(command, expected_cmd)
+                        stream = kwargs["stdout"]
+                        self.assertTrue(stream.writable())
+                        self.assertEqual(kwargs, {
+                            "stdout": stream, "stderr": subprocess.STDOUT, "timeout": 12.5,
+                            "env": {"FIXTURE_ENV": "ordinary", "PYTHONIOENCODING": "utf-8"},
+                            **flags,
+                        })
+                        if outcome == "timeout":
+                            raise subprocess.TimeoutExpired(command, 12.5, output=b"partial")
+                        if outcome == "launch":
+                            raise OSError("fixture launch error")
+                        stream.write("普通输出".encode("utf-8"))
+                        ok = outcome == "success"
+                        (base / "result_0.json").write_text(json.dumps({
+                            "ran": 2, "skipped": 1, "failures": int(not ok), "errors": 0,
+                            "expected_failures": 0, "unexpected_successes": 0, "ok": ok,
+                        }), encoding="utf-8")
+                        return subprocess.CompletedProcess(command, int(not ok))
+
+                    with (patch.object(runner, "os", platform),
+                          patch.object(subprocess, "CREATE_NO_WINDOW", sentinel.no_window, create=True),
+                          patch.object(subprocess, "run", side_effect=fake_worker) as run):
+                        result = runner.run_one_file(file, base, base, 0,
+                                                     python_exe="fixture-python", timeout=12.5)
+                    self.assertEqual(run.call_count, 1)
+                    self.assertEqual(tuple(result[key] for key in
+                                          ("returncode", "ok", "complete", "reason", "ran", "skipped")),
+                                     expected)
+                    self.assertEqual(result["file"], file.as_posix())
+                    self.assertGreaterEqual(result["elapsed"], 0)
+                    if outcome in ("success", "failed"):
+                        self.assertIn("普通输出", result["output"])
+                    elif outcome == "timeout":
+                        self.assertIn("partial", result["output"])
+                    else:
+                        self.assertIn("worker launch failed", result["output"])
 
     def test_timeout_bytes_is_incomplete_and_other_file_still_finishes(self):
         with TemporaryDirectory() as root:
