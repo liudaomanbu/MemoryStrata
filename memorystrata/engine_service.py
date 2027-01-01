@@ -952,6 +952,26 @@ def _active(directory):
     return record
 
 
+def _upgrade_record(path):
+    record = _read(path)
+    exact(record, "format instance program_digest")
+    require(record["format"] == FORMAT and name(record["instance"])
+            and type(record["program_digest"]) is str and _HEX.fullmatch(record["program_digest"]),
+            "invalid engine upgrade record")
+    return record
+
+
+def _request_upgrade(directory, instance, program_digest):
+    # The caller holds the launch lock. Only an understood existing
+    # one-shot control record may be replaced, never unknown metadata.
+    path = directory/"engine-upgrade.json"
+    try:
+        _upgrade_record(path)
+    except FileNotFoundError:
+        pass
+    atomic(path, {"format": FORMAT, "instance": instance, "program_digest": program_digest})
+
+
 class EngineClient:
     """Normal paired client. Never automatically replay a business frame."""
 
@@ -1007,7 +1027,7 @@ class EngineServer:
 
     def _upgrade_requested(self, instance):
         try:
-            return _read(self.directory/"engine-upgrade.json") == {
+            return _upgrade_record(self.directory/"engine-upgrade.json") == {
                 "format": FORMAT, "instance": instance, "program_digest": self.digest}
         except (FileNotFoundError, Invalid, OSError):
             return False
@@ -1141,9 +1161,7 @@ def ensure_engine(home, *, program=None, timeout=10, start=True):
                             raise EngineUnavailable("program_mismatch")
                         # Old instance owns its graceful drain. No pretending
                         # to execute the old digest, killing a PID or retrying work.
-                        _write(directory/"engine-upgrade.json",
-                               {"format": FORMAT, "instance": active["instance"],
-                                "program_digest": active["program_digest"]})
+                        _request_upgrade(directory, active["instance"], active["program_digest"])
                     else:
                         try:
                             conn = local_ipc.connect(endpoint, bytes.fromhex(active["pairing"]), digest,
