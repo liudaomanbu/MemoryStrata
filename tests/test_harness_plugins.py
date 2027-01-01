@@ -123,6 +123,13 @@ class VerifiedFixture:
 
 
 class NativeDialectTests(unittest.TestCase):
+    def test_native_capture_dialect(self):
+        from memorystrata.harness_plugins import encode_capture_success
+        from memorystrata.wire import Invalid
+        self.assertIsNone(encode_capture_success("codex"))
+        with self.assertRaises(Invalid):
+            encode_capture_success("codex-desktop")
+
     def test_approved_startup_wire_shapes_and_compaction(self):
         for target in ("agy", "codex", "claude-code", "dsh", "pi"):
             with self.subTest(target=target):

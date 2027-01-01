@@ -224,6 +224,12 @@ def _parse_event(target, obj):
     return "unsupported", None, None
 
 
+def encode_capture_success(target):
+    """No injection: Codex CLI 0.178.0 accepts empty stdout, not a status object."""
+    require(target in HOOKS, "not a native hook")
+    return None if target == "codex" else {"status": "received"}
+
+
 def encode_startup(target, text, *, compact=False, byte_limit=MAX_NAV_BYTES, line_limit=MAX_NAV_LINES):
     """Pure final-hop formatter. Never use its output as authority or a pin."""
     require(target in (*HOOKS, *BRIDGES) and type(text) is str and text.strip()

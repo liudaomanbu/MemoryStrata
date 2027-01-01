@@ -33,15 +33,28 @@ class HookRegistryPreflightTests(unittest.TestCase):
             "command": "hook-emit", "host": "codex", "home": self.home,
             "binding_id": "fixture-binding", "scope": "fixture-a", **changes,
         })
-        output = BytesIO()
-        code = run_cli(args, stream=BytesIO(json.dumps(frame).encode("utf-8")), output=output)
-        self.assertEqual(output.getvalue().count(b"\n"), 1)
-        return code, json.loads(output.getvalue())
+        output, errors = BytesIO(), BytesIO()
+        code = run_cli(args, stream=BytesIO(json.dumps(frame).encode("utf-8")), output=output, errors=errors)
+        if args.host == "codex" and code:
+            self.assertEqual(output.getvalue(), b"")
+            return code, json.loads(errors.getvalue())
+        self.assertEqual(errors.getvalue(), b"")
+        return code, json.loads(output.getvalue()) if output.getvalue() else None
 
     @staticmethod
     def _input(turn="fixture-turn-a", text="Fictional normal input."):
         return {"hook_event_name": "UserPromptSubmit", "session_id": "fictional-session",
                 "turn_id": turn, "prompt": text}
+
+    def test_native_capture_wire_states_are_not_publications(self):
+        from unittest.mock import patch
+        from memorystrata import engine_cli
+        for status in ("queued", "pending", "denied", "unavailable", "busy"):
+            with self.subTest(status=status), patch.object(engine_cli,"_request",return_value={"status":status}):
+                self.assertEqual(self._emit(self._input()), (1, {"status":status}))
+        for receipt in ("wrong", None):
+            with patch.object(engine_cli,"_request",return_value={"status":"received","receipt":receipt}):
+                self.assertEqual(self._emit(self._input()), (1, {"status":"invalid"}))
 
     def test_registered_hook_preflight_busy_does_not_send(self):
         from unittest.mock import patch
@@ -109,7 +122,7 @@ class HookRegistryPreflightTests(unittest.TestCase):
             first = self._input("fixture-turn-a", "Fictional first input.")
             second = self._input("fixture-turn-b", "Fictional second input.")
             for frame in (first, second, first):
-                self.assertEqual(self._emit(frame), (0, {"status": "received"}))
+                self.assertEqual(self._emit(frame), (0, None))
             self.assertEqual(connect.call_count, 4)
         book = self.workspace.broker.stores["private"].read()
         self.assertEqual(sum(item["text"] == "Fictional first input."
@@ -144,6 +157,9 @@ class EngineCLI(unittest.TestCase):
                                 cwd=self.lab if packaged else ROOT, capture_output=True,
                                 timeout=60, check=False)
         self.assertEqual(result.returncode, code, result.stderr.decode("utf-8", "replace"))
+        if args[:3] == ("hook-emit", "--host", "codex") and code:
+            self.assertEqual(result.stdout, b"")
+            return json.loads(result.stderr)
         self.assertEqual(result.stderr, b"")
         self.assertEqual(result.stdout.count(b"\n"), 1)
         return json.loads(result.stdout.decode("utf-8"))
