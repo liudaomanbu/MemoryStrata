@@ -268,6 +268,21 @@ def run_one_file(
     }
 
 
+def _display(text: str, *, file=None, flush: bool = False) -> None:
+    """Print a parent diagnostic without changing the worker result it came from."""
+    stream = sys.stdout if file is None else file
+    if stream is None:
+        return
+    line = text + "\n"
+    try:
+        stream.write(line)
+    except UnicodeEncodeError as exc:
+        encoding = getattr(stream, "encoding", None) or exc.encoding
+        stream.write(line.encode(encoding, "backslashreplace").decode(encoding))
+    if flush:
+        stream.flush()
+
+
 def run_all(
     start_dir: Path,
     *,
@@ -281,14 +296,14 @@ def run_all(
     timeout = _positive_timeout(timeout)
     files = discover_test_files(start_dir, pattern=pattern)
     if not files:
-        print(f"No test files matching {pattern!r} found under {start_dir}", file=sys.stderr)
+        _display(f"No test files matching {pattern!r} found under {start_dir}", file=sys.stderr)
         return 1, []
 
     worker_count = max(1, workers if workers is not None else default_workers())
     worker_count = min(worker_count, len(files))
 
     t0 = time.monotonic()
-    print(
+    _display(
         f"Running {len(files)} test files under {start_dir} with {worker_count} workers...",
         flush=True,
     )
@@ -329,9 +344,9 @@ def run_all(
                     counts = f"counts unavailable, {res['reason']}"
                 elapsed = (f"{res['elapsed']:.1f}s" if res["elapsed"] is not None
                            else "elapsed unavailable")
-                print(f"[{status}] {res['file']} ({counts}, {elapsed})", flush=True)
+                _display(f"[{status}] {res['file']} ({counts}, {elapsed})", flush=True)
                 if verbose and res["ok"]:
-                    print(res["output"], flush=True)
+                    _display(res["output"], flush=True)
                 if not res["ok"]:
                     failures.append(res)
 
@@ -343,16 +358,16 @@ def run_all(
     count_note = " (verified final counts only)" if incomplete else ""
 
     if failures:
-        print("\n=== FAILED TEST FILES ===", file=sys.stderr)
+        _display("\n=== FAILED TEST FILES ===", file=sys.stderr)
         for res in sorted(failures, key=lambda r: r["file"]):
             ran = res["ran"] if res["complete"] else "unknown"
-            print(
+            _display(
                 f"\n--- {res['file']} (exit={res['returncode']}, ran={ran}, reason={res['reason']}) ---",
                 file=sys.stderr,
             )
-            print(res["output"], file=sys.stderr)
+            _display(res["output"], file=sys.stderr)
 
-    print(
+    _display(
         f"\nSummary: {len(results) - len(failures)}/{len(results)} files passed, "
         f"{total_ran} tests ran, {total_skipped} skipped{count_note} "
         f"in {wall:.1f}s wall ({total_cpu:.1f}s cumulative)."
