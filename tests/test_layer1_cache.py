@@ -239,6 +239,7 @@ class Navigation(unittest.TestCase):
         expected = self.render()
         self.assertEqual(packet["navigation"], expected)
         header = packet["header"]
+        self.assertEqual(header["format"], "layer1-navigation")
         self.assertEqual(header["vault_identity"], self.w.identity)
         self.assertEqual(header["scope"], "unit")
         self.assertEqual(header["allowed_levels"], ["private"])
@@ -323,6 +324,24 @@ class Navigation(unittest.TestCase):
         self.assertEqual(self.load(), {"status":"stale","navigation_only":True})
         self.assertEqual(self.put()["status"],"stored")
         self.assertIn("new published state",self.load()["text"])
+
+    def test_old_and_unknown_packet_format_is_stale_until_explicit_rebuild(self):
+        self.seed("pinned", "synthetic navigation")
+        self.assertEqual(self.put()["status"], "stored")
+        p = self.packet_file()
+        expected = self.load()
+        packet = parse(p.read_bytes())
+        before = {k:v for k,v in inventory(self.w.root).items() if not k.startswith("cache/")}
+        for tag in ("layer1-navigation-v1", "other"):
+            with self.subTest(tag=tag):
+                packet["header"]["format"] = tag
+                p.write_bytes(stable(packet))
+                self.assertEqual(self.load(), {"status": "stale", "navigation_only": True})
+                self.assertEqual(self.put()["status"], "stored")
+                self.assertEqual(self.load(), expected)
+                self.assertEqual(parse(p.read_bytes())["header"]["format"], "layer1-navigation")
+        self.assertEqual({k:v for k,v in inventory(self.w.root).items() if not k.startswith("cache/")},
+                         before)
 
     def test_cache_corruption_even_when_self_hash_matches(self):
         self.seed("pinned", "known ordinary fixture")
