@@ -211,6 +211,7 @@ class Digestion(unittest.TestCase):
 
     def test_intake_reservation_error_does_not_start_extraction(self):
         from unittest.mock import patch
+        from memorystrata.client import _IntakeScheduleUnavailable
         rid = self.send("note", "fictional note")
         seen = []
 
@@ -221,13 +222,107 @@ class Digestion(unittest.TestCase):
         worker = Worker(self.c, run)
         before = self.book().version
         with patch("memorystrata.client.atomic", side_effect=OSError("fixture write failed")):
-            with self.assertRaisesRegex(Invalid, "intake scheduler unavailable"):
+            with self.assertRaisesRegex(_IntakeScheduleUnavailable, "intake scheduler unavailable"):
                 worker.step(1)
         self.assertFalse(seen)
         self.assertEqual(self.book().version, before)
         self.assertIn(rid, self.book().queue)
         self.assertEqual(worker.step(1), {"ok": 1})
         self.assertEqual(seen, ["fictional note"])
+
+    def test_intake_partial_batch_reservation_failure_is_not_zero_attempt(self):
+        from unittest.mock import patch
+        from memorystrata.client import _IntakeScheduleUnavailable
+        from memorystrata.workspace import atomic
+        first = self.send("first", "fictional first")
+        second = self.send("second", "fictional second")
+        before = self.book().version
+        writes, seen = [], []
+
+        def reserve(path, obj):
+            writes.append(obj)
+            if len(writes) == 2:
+                raise OSError("fixture second reservation unavailable")
+            atomic(path, obj)
+
+        def run(item):
+            seen.append(item["current"])
+            return {"outcome": "ok", "claims": []}
+
+        worker = Worker(self.c, run)
+        with patch("memorystrata.client.atomic", side_effect=reserve):
+            with self.assertRaisesRegex(Invalid, "after 1 charged slots") as failure:
+                worker.step(2)
+        self.assertNotIsInstance(failure.exception, _IntakeScheduleUnavailable)
+        self.assertEqual(len(writes), 2)
+        self.assertEqual(seen, ["fictional first"])
+        self.assertEqual(self.book().version, before + 1)
+        self.assertNotIn(first, self.book().queue)
+        self.assertIn(second, self.book().queue)
+        self.assertEqual(worker.step(1), {"ok": 1})
+        self.assertEqual(seen, ["fictional first", "fictional second"])
+
+    def test_intake_engine_reservation_failure_preserves_fixed_attempt_budget(self):
+        from unittest.mock import patch
+        from memorystrata.local_engine import LocalEngineCore
+        rid = self.send("note", "remember 2020-05-02 channel: blue")
+        before = self.book()
+        engine = LocalEngineCore(self.w)
+        self.addCleanup(engine.close)
+        token = engine.bind(self.c, digest_budget=1)
+        bound = engine._bindings[token]
+        with patch.object(bound.worker, "processor", wraps=bound.worker.processor) as processor:
+            with patch("memorystrata.client.atomic", side_effect=OSError("fixture reservation unavailable")):
+                self.assertEqual(engine.tick(), {"status": "digest_pending"})
+                self.assertEqual(processor.call_count, 0)
+                self.assertEqual(bound.attempts, 1)
+                self.assertTrue(bound.digest_pending)
+                self.assertEqual(self.book().version, before.version)
+                self.assertEqual(self.book().queue, before.queue)
+                self.assertEqual(self.book().raw, before.raw)
+            self.assertTrue(engine.wake_digest(token))
+            self.assertEqual(engine.tick(), {"status": "digest_dispatched"})
+            self.assertEqual(processor.call_count, 1)
+        self.assertEqual(bound.attempts, 0)
+        self.assertNotIn(rid, self.book().queue)
+        self.assertEqual(self.book().version, before.version + 1)
+        self.assertFalse(engine.wake_digest(token))
+
+    def test_intake_engine_other_invalid_and_unknown_or_failed_attempt_still_charged(self):
+        from unittest.mock import patch
+        from memorystrata.local_engine import LocalEngineCore
+        for kind in ("invalid", "unknown", "processor_failure"):
+            with self.subTest(kind=kind):
+                w = Workspace.create(self.root/kind, default_config("unit"))
+                client = Client(w, "unit")
+                store = w.broker.stores["private"]
+                rid = client.call({"action": "capture", "id": "note",
+                                   "text": "remember 2020-05-02 channel: blue"})["receipt"]
+                before = store.read()
+                engine = LocalEngineCore(w)
+                self.addCleanup(engine.close)
+                token = engine.bind(client, digest_budget=1)
+                bound = engine._bindings[token]
+                if kind == "invalid":
+                    with patch.object(bound.worker, "_snapshot", side_effect=Invalid("ordinary fixture error")):
+                        self.assertEqual(engine.tick(), {"status": "digest_pending"})
+                    self.assertEqual(store.read().version, before.version)
+                elif kind == "unknown":
+                    with (patch.object(bound.worker, "processor", wraps=bound.worker.processor) as processor,
+                          patch.object(client.gate, "assess", return_value={"status": "unavailable"}) as assess):
+                        self.assertEqual(engine.tick(), {"status": "digest_dispatched"})
+                        self.assertEqual(processor.call_count, 1)
+                        self.assertEqual(assess.call_count, 1)
+                    self.assertEqual(store.read().version, before.version)
+                else:
+                    with patch.object(bound.worker, "processor", side_effect=ValueError("fictional failure")) as processor:
+                        self.assertEqual(engine.tick(), {"status": "digest_dispatched"})
+                        self.assertEqual(processor.call_count, 1)
+                    self.assertEqual(store.read().queue[rid]["status"], "degraded")
+                self.assertEqual(bound.attempts, 0)
+                self.assertTrue(bound.digest_pending)
+                self.assertIn(rid, store.read().queue)
+                self.assertFalse(engine.wake_digest(token))
 
     def test_intake_rotation_unknown_result_stops_batch_without_replay(self):
         from unittest.mock import patch

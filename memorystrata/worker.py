@@ -10,6 +10,7 @@ from secrets import SystemRandom
 from time import monotonic, sleep
 
 from .book import challenges, check_claim, covers_targets, date_ok, exact, name, option, qualified
+from .client import _IntakeScheduleUnavailable
 from .journal import parse, stable
 from .security import highest, rank, screen
 from .wire import Invalid, require, sha
@@ -1148,8 +1149,16 @@ class Worker:
                     require(not c.gate._access(c.session, c.scope, "private"),
                             "worker paused or revoked")
 
-                rid = c._reserve_intake("private", "worker_fresh", order, eligible,
-                                        focus=focus, check=check)
+                try:
+                    rid = c._reserve_intake("private", "worker_fresh", order, eligible,
+                                            focus=focus, check=check)
+                except _IntakeScheduleUnavailable:
+                    if counts:
+                        # This is not a zero-attempt step: earlier slots
+                        # may already have committed. Abort explicitly rather
+                        # than let a caller treat the whole step as uncharged.
+                        raise Invalid(f"intake scheduler unavailable after {sum(counts.values())} charged slots") from None
+                    raise
             if rid is None:
                 break
             remaining.remove(rid)
