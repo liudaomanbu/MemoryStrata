@@ -251,6 +251,7 @@ def _git_cabin(cabin_dir: Path, *args: str, init: bool = False) -> bytes:
             check=True,
             timeout=60,
             cwd=resolved,
+            **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}),
         ).stdout
     except FileNotFoundError as exc:
         raise Invalid("Git 2.28+ required for white-box persona cabin") from exc
