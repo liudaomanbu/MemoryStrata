@@ -296,6 +296,10 @@ def validate_admission(row):
     require(all(type(v) is str and v in PROOF_KINDS for v in row["proof"].values())
             and "portable_verified" not in row["proof"].values(),
             "portable verification is disabled")
+    if row["proof"]["observation"] == "local_bound":
+        require(row["venue"] == "local-bound" and _known_id(row["device_id"])
+                and row["roles"]["observer"] == row["principal_id"],
+                "local observation not bound to its actual accepting subject")
     require(all(_ids(row[k]) for k in ("after", "C", "K_c", "K_i")), "invalid provenance closure")
     require(type(row["p_hist"]) is list and not row["p_hist"],
             "local acceptance cannot assert external delivery")
@@ -318,17 +322,19 @@ def validate_admission(row):
 
 
 def route_allowed(policy, route, *, own_tier, payload, sources, source_closure, live,
-                  evidence_ok, authority_ok, sink, protection_by_partition):
+                  evidence_ok, authority_ok, sink, protection_by_partition, assigning=True):
     """Five-way gate over an exact actual route and verified source catalogue.
 
     Only the trusted broker supplies live/evidence/authority results. It must
     not expose this predicate's arguments directly to a model-facing RPC.
     Returns no missing-source metadata. No permit, consumption or external
     action is performed here. In the V0 base there is no general-purpose
-    exception to hard routes and no portable proof.
+    exception to hard routes and no portable proof. Retirement stops new
+    assignments, not resolution of existing references under current routes.
+    The broker sets assigning=False only for an actual accepted item.
     """
     require(type(policy) is TierPolicy and type(route) is CompleteRoute and sink in SINKS
-            and all(type(x) is bool for x in (live, evidence_ok, authority_ok)),
+            and all(type(x) is bool for x in (live, evidence_ok, authority_ok, assigning)),
             "invalid gate context")
     _exact_security(source_closure, ("C", "K_c", "K_i"))
     if not all(_ids(source_closure[k]) for k in source_closure):
@@ -336,7 +342,7 @@ def route_allowed(policy, route, *, own_tier, payload, sources, source_closure, 
     try:
         if not (live and evidence_ok and authority_ok):
             return False
-        own = policy.resolve(own_tier, new=True)
+        own = policy.resolve(own_tier, new=assigning)
         def physical_ok(tier):
             actual = protection_by_partition.get(tier.physical_partition_id)
             return type(actual) is frozenset and tier.required_protection <= actual <= PROTECTION_FIELDS

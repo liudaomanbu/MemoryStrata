@@ -552,7 +552,7 @@ class Broker:
         self.stores[level].commit([event], expected=b.version)
         return {"status": "received" if op == "capture" else data["outcome"], "receipt": uid}
 
-    def _security_local_scope(self, session, scope):
+    def _security_local_scope(self, session, scope, *, assigning=True):
         """Only the explicitly bound, locally controlled private ingress."""
         require(type(session) is Session, "unverified security session")
         binding = session._security_binding
@@ -560,7 +560,7 @@ class Broker:
                 and type(self._security_policy) is TierPolicy and self._security_locker is not None
                 and self.defaults.get(scope) == "private" and "private" in self.stores
                 and self._live(session, scope) and self._access(session, scope, "private") is None
-                and self._security_policy.resolve(binding.tier_id, new=True).physical_partition_id == "private",
+                and self._security_policy.resolve(binding.tier_id, new=assigning).physical_partition_id == "private",
                 "controlled local ingress unavailable")
         return binding
 
@@ -594,7 +594,11 @@ class Broker:
                 # authorization or an assertion of fresh producer identity.
                 return {"status": "already_recorded", "receipt": uid}
             source_index = book.security_history.view(accepted=book.version, governance=book.version)
-            sources = {"C": sorted(session._security_seen), "K_c": sorted(session._security_seen), "K_i": []}
+            # A free reasoning window may choose what to record from what
+            # it has read. Without an independent, fixed trusted control
+            # slot we cannot silently clear its integrity-side dependencies.
+            already_seen = sorted(session._security_seen)
+            sources = {"C": already_seen, "K_c": already_seen, "K_i": already_seen}
             require(route_allowed(self._security_policy, binding.route, own_tier=binding.tier_id,
                                   payload=payload, sources=source_index, source_closure=sources,
                                   live=True, evidence_ok=True, authority_ok=True,
@@ -629,7 +633,7 @@ class Broker:
             return DENIED.copy()
         with self._security_locker(scope), self.lock:
             try:
-                binding = self._security_local_scope(session, scope)
+                binding = self._security_local_scope(session, scope, assigning=False)
                 books, stamp = self._snapshot()
                 book = books["private"]
                 require(next(reversed(book.security_history.governance), binding.policy_epoch) ==
@@ -642,7 +646,8 @@ class Broker:
                 # Include the source itself AND all prior data in this bound
                 # isolated context. A changed route cannot cleanse earlier input.
                 closure = {"C": sorted(session._security_seen | {receipt}),
-                           "K_c": sorted(session._security_seen), "K_i": []}
+                           "K_c": sorted(session._security_seen),
+                           "K_i": sorted(session._security_seen)}
                 payload = actual["data"]["payload"]
                 require(route_allowed(self._security_policy, binding.route,
                                       own_tier=view[receipt]["admission"]["tier_id"],
@@ -650,7 +655,7 @@ class Broker:
                                       live=True, evidence_ok=True, authority_ok=True, sink="sink-0",
                                       protection_by_partition=self._security_protection),
                         "controlled observation route denied")
-                require(self._current(stamp) and self._security_local_scope(session, scope) == binding,
+                require(self._current(stamp) and self._security_local_scope(session, scope, assigning=False) == binding,
                         "controlled read frontier changed")
                 session._security_seen.add(receipt)
                 return {"status": "ready", "text": payload, "untrusted": True}

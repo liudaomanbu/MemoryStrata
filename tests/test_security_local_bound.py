@@ -148,12 +148,25 @@ class RouteContract(unittest.TestCase):
             newer.resolve("private", new=True)
         with self.assertRaises(Invalid):
             newer.changes(policy)
+        # Once retired, an old reference still resolves through the current
+        # route and physical requirements; no new assignment or new route.
+        kwargs["protection_by_partition"] = {"private": PRIVATE}
+        self.assertFalse(route_allowed(newer, one, **kwargs))
+        self.assertTrue(route_allowed(newer, one, **kwargs, assigning=False))
+        self.assertFalse(route_allowed(newer, route(b="group-beta"), **kwargs, assigning=False))
+        kwargs["own_tier"] = "unknown"
+        self.assertFalse(route_allowed(newer, one, **kwargs, assigning=False))
 
 
 class LocalSecurityHistory(unittest.TestCase):
     def test_non_authorizing_observation_and_portable_disabled(self):
         data = admission(1, "fixture-turn")
         self.assertEqual(validate_admission(data)["proof"]["producer"], "unverified")
+        for key, value in (("venue", "remote-unverified"), ("device_id", "unknown"),
+                           ("roles", {**data["roles"], "observer": "unknown"})):
+            mismatch = {**data, key: value}
+            with self.assertRaises(Invalid):
+                validate_admission(mismatch)
         for claim in ("producer", "observation", "authorization"):
             invalid = deepcopy(data)
             invalid["proof"][claim] = "portable_verified"
