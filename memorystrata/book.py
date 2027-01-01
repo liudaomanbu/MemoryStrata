@@ -12,9 +12,8 @@ from hashlib import sha256
 from .calibration import Calibration, name
 from .ledger import (EFFECTIVE_UTC_ZONES, ZONE, cites_effective, day, effective_tick,
                      effective_time, exact_effective, instant, synthesis_inputs)
-from .wire import Invalid, encode, require
+from .wire import DEFAULT_EDITION, PROJECT_POLICY as POLICY, REJECTION_FORMAT, Invalid, encode, require
 
-POLICY = "project-v1"
 BASE_GRADES = ("direct", "reported", "inferred")
 
 
@@ -462,7 +461,7 @@ class Book:
                 "owner date review needs an active undated nomination")
         material = date_review_material(pending, when, reason)
         require(len(material) <= 65536, "select a smaller complete quoted passage")
-        raw = {"origin": "owner-date-review", "edition": "v1", "text": material, "targets": [key[1]],
+        raw = {"origin": "owner-date-review", "edition": DEFAULT_EDITION, "text": material, "targets": [key[1]],
                "trace": self.raw[rid].get("trace", rid), "timezone": self.zones[key[:2]],
                "owner_source": rid}
         proposal = {"id": owner_date_claim_id(uid), "anchor": key[1], "when": when,
@@ -762,7 +761,7 @@ class Book:
         # are excluded at this exact time boundary.
         rejected = {option(self.claims[x]) for x in reviewed
                     if self.claims[x]["direction"] == "for"} if review and not manual else set()
-        scoped = decision.get("attestation", {}).get("format") == "rejection-1"
+        scoped = decision.get("attestation", {}).get("format") == REJECTION_FORMAT
         eligible = [c for c in positives if option(c) not in rejected and c.get("value") in qualifies]
         reasons = set(errors)
         if manual:
@@ -770,11 +769,7 @@ class Book:
                 if c["id"] not in reviewed and c["authority"]:
                     if (option(c) == option(manual)) == (c["direction"] == "against"):
                         reasons.add("review_challenged")
-            # Before decision-1, stored historical projections checked
-            # equivalence only. Keep them byte-replayable. effective() also
-            # enforces the original coverage for those old streams on read.
-            if not any(option(c) == option(manual) and
-                       ("attestation" not in decision or c["id"] in self.review_support[review])
+            if not any(option(c) == option(manual) and c["id"] in self.review_support[review]
                        for c in positives):
                 reasons.add("review_support_withdrawn")
         else:

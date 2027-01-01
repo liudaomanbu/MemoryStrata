@@ -153,7 +153,7 @@ path.
 ## Compatibility and recovery
 
 The first reserved capture atomically enables the
-`memorystrata.p12/owner-review-1` snapshot marker in that private partition.
+`memorystrata.p12/owner-review` snapshot marker in that private partition.
 It remains on later publications after review, because the history still
 requires the rule. Ordinary workspaces stay on the previous format.
 A legacy project reader/writer and legacy generic portable writer reject a

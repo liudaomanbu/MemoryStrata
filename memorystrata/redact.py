@@ -121,7 +121,7 @@ def _control_key(key):
 
 def _binding(key, digest, rules):
     # Kept by the trusted controller, never in the portable audit manifest.
-    return hmac.digest(key, _canonical(["memorystrata-redaction-rules-v1", digest,
+    return hmac.digest(key, _canonical(["memorystrata-redaction-rules", digest,
                        [[r.role, r.literal] for r in rules]]), "sha256").hex()
 
 
@@ -251,7 +251,7 @@ def emergency_redact(snapshot, rules, decision, *, confirm_owner, control_key):
     _inventory(snapshot)
     clean, counts = _rewrite(snapshot, rules)
     _need(counts)
-    manifest = {"format": 1, "scope": snapshot.scope, "revision": snapshot.revision,
+    manifest = {"format": "memorystrata-redaction-manifest", "scope": snapshot.scope, "revision": snapshot.revision,
                 "operator": decision.operator, "approval": decision.approval,
                 "reason": decision.reason, "when": decision.when, "status": "verified",
                 "roles": sorted({r.role for r in rules}), "counts": counts}
@@ -266,7 +266,7 @@ def verify_manifest(manifest, *, expected_digest):
     _need(_digest(expected_digest) and type(manifest) is dict and
           set(manifest) == {"format", "scope", "revision", "operator", "approval",
                             "reason", "when", "status", "roles", "counts"})
-    _need(type(manifest["format"]) is int and manifest["format"] == 1
+    _need(manifest["format"] == "memorystrata-redaction-manifest"
           and type(manifest["status"]) is str and manifest["status"] == "verified" and _id(manifest["scope"])
           and _id(manifest["revision"]))
     _decision(HumanDecision(manifest["operator"], manifest["approval"],

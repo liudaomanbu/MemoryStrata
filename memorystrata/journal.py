@@ -15,7 +15,7 @@ from . import authority, git_bridge
 from .book import Book, POLICY, exact, name
 from .ledger import Ledger, attachment, empty, instant, package
 from .security import protected, rank, screen
-from .wire import FORMAT, OWNER_REVIEW_FORMAT, Invalid, Reuse, Stale, canonical, decode, digest, encode, require, sha
+from .wire import DECISION_FORMAT, REJECTION_FORMAT, LEVELS, FORMAT, OWNER_REVIEW_FORMAT, Invalid, Reuse, Stale, canonical, decode, digest, encode, require, sha
 
 
 def parse(raw):
@@ -97,7 +97,7 @@ def same_submission(event, recorded):
     return stable(event) == stable(recorded)
 
 
-def attestation(book, event, level, *, original=None):
+def attestation(book, event, level):
     """Capture the exact review boundary; never accept a caller's summary."""
     d = event["data"]
     exact(d, "actor anchor when reviewed choose reason", "attestation partial_selection")
@@ -118,7 +118,7 @@ def attestation(book, event, level, *, original=None):
             "attachment_sha256": raw.get("attachment", {}).get("sha256"),
         })
     chosen = next((row["claim"] for row in sources if row["claim"]["id"] == d["choose"]), None)
-    result = {"format": "decision-2", "level": level, "scope": scope, "anchor": anchor,
+    result = {"format": REJECTION_FORMAT if d["choose"] is None else DECISION_FORMAT, "level": level, "scope": scope, "anchor": anchor,
             "effective": when, "timezone": book.zones[scope, anchor], "recorded": event["at"],
             "by": d["actor"], "reason": d["reason"], "selected": chosen,
             "sources": sources, "previous": previous.get("prior_rejection") or previous["review"],
@@ -136,27 +136,7 @@ def attestation(book, event, level, *, original=None):
             "other_pending": sorted(set(book.raw[rid]["targets"])
                                      - set(queued.get("partial_approved", [])) - {anchor}),
         }
-    supplied = d.get("attestation") or {}
-    require(type(supplied) is dict, "invalid decision receipt")
-    if supplied.get("format") == "decision-1" and original is None:
-        return {**result, "format": "decision-1", "reviewed_version": book.version}
-    # Retain exactly the interpretation of old decisions on replay. New
-    # rejections are scoped to the reviewed options; they are not approvals.
-    if (d["choose"] is None and original is None and
-            (not supplied or supplied.get("format") == "rejection-1")):
-        result["format"] = "rejection-1"
-    # Bind the original material of this scope, not a global ordinal
-    # depending on unrelated data or disposable attention signals.
     result["basis"] = book.review_basis(scope)
-    origin = original if original is not None else supplied.get("origin_receipt")
-    if origin is not None:
-        exact(origin, "sha256 reviewed_version")
-        version = origin["reviewed_version"]
-        require(type(version) is int and version >= book.version, "invalid pre-cleanup position")
-        old = {k: v for k, v in result.items() if k != "basis"}
-        old.update(format="decision-1", reviewed_version=version)
-        require(sha(stable(old)) == origin["sha256"], "changed historical review")
-        result["origin_receipt"] = origin
     return result
 
 
@@ -173,7 +153,8 @@ def _append(snapshot, head, book, event, *, publish=False, expected_entry=None):
             # The replay layer verifies the digest from the exact raw record.
             # Do not mistake random digits in this protocol field for PII.
             inspected = {**event, "data": {k: v for k, v in data.items() if k != "basis"}}
-    if event.get("op") == "review" and isinstance(event.get("data"), dict) and "attestation" in event["data"]:
+    if event.get("op") == "review" and isinstance(event.get("data"), dict):
+        require("attestation" in event["data"], "missing review receipt")
         expected = attestation(book, event, head.level)
         require(stable(event["data"]["attestation"]) == stable(expected),
                 "review receipt does not match the reviewed version")
@@ -223,6 +204,7 @@ def reconstruct(level, events):
 
 def read_snapshot(s, *, version=None, known_at=None):
     require(version is None or known_at is None, "one cutoff only")
+    require(s.get("format") in (FORMAT, OWNER_REVIEW_FORMAT), "unsupported project format")
     history = s.get("history", [])
     require(type(history) is list, "invalid publication history")
     require(version is None or type(version) is int and 0 <= version <= len(history), "invalid version")
@@ -244,8 +226,7 @@ def read_snapshot(s, *, version=None, known_at=None):
 
     result = _reconstruct(s["level"], entries())
     if version is None and known_at is None:
-        require(s["format"] in (FORMAT, OWNER_REVIEW_FORMAT)
-                and s["format"] == result[0]["format"], "owner-review capability does not match project history")
+        require(s["format"] == result[0]["format"], "owner-review capability does not match project history")
     return result
 
 
@@ -285,6 +266,16 @@ def recovery_packet(level, events):
     """Serialize already verified owner-side inputs in the original format."""
     obj = {"protocol": POLICY, "level": level, "events": list(events)}
     return stable({"journal": obj, "sha256": sha(stable(obj))})
+
+
+def verified_journal(data):
+    """Check the complete journal envelope before replay or creating any target."""
+    exact(data, "journal sha256")
+    body = data["journal"]
+    exact(body, "protocol level events")
+    require(body["protocol"] == POLICY and type(body["level"]) is str and body["level"] in LEVELS
+            and type(body["events"]) is list and sha(stable(body)) == data["sha256"], "damaged journal")
+    return body
 
 
 class Journal:
@@ -348,7 +339,7 @@ class Journal:
             return [new.receipts[item["id"]] for item in events]
         return replies
 
-    def _recover_empty(self, events, *, filtered=False):
+    def _recover_empty(self, events):
         """Import validated original events only into a new quarantined workspace."""
         require((self.path.parent/"incomplete").is_file(), "recovery target already enabled")
         oid, base = git_bridge.pinned_snapshot(self.path)
@@ -358,11 +349,6 @@ class Journal:
         snapshot, head, book = reconstruct(base["level"], [])
         for record in events:
             event = deepcopy(record)
-            if filtered and event["op"] == "review":
-                source = event["data"].get("attestation", {})
-                if source.get("format") == "decision-1":
-                    ref = {"sha256": sha(stable(source)), "reviewed_version": source["reviewed_version"]}
-                    event["data"]["attestation"] = attestation(book, event, head.level, original=ref)
             _append(snapshot, head, book, event)
         require(book.cards == book.rerun(), "recovery replay mismatch")
         git_bridge._publish_git(self.path, snapshot, oid)
@@ -375,11 +361,7 @@ class Journal:
 
     @classmethod
     def rebuild(cls, path, payload):
-        data = parse(payload)
-        exact(data, "journal sha256")
-        body = data["journal"]
-        exact(body, "protocol level events")
-        require(body["protocol"] == POLICY and sha(stable(body)) == data["sha256"], "damaged journal")
+        body = verified_journal(parse(payload))
         snapshot, _, _ = reconstruct(body["level"], body["events"])
         authority.restore(path, package(snapshot))
         return cls(path)

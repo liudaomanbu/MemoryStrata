@@ -87,7 +87,7 @@ class EffectiveInstants(unittest.TestCase):
         original = self.store.commit(done, expected=4)
         self.assertEqual(original, self.store.commit(done, expected=4))
         b = self.store.read()
-        self.assertEqual(b.events["finish"]["data"]["acceptance_clock"], "utc-second-v1")
+        self.assertEqual(b.events["finish"]["data"]["acceptance_clock"], "utc-second")
         opts = {"action": "tasks", "day": DAY+"T09:00:00Z", "level": "private", "task": "switch"}
         self.assertEqual(self.c.call(opts)["items"][0]["effective_phase"], "completed")
         self.store.commit(dated(receipt("new-partial", "new", when=LATE), "14:00:00"))

@@ -53,7 +53,7 @@ class DemandDigest(TestCase):
     def source(self, rid, value="fictional green", *, scope=SCOPE, targets=(FIELD,), day=DAY,
                text=None, **meta):
         return {"id": rid, "op": "capture", "scope": scope, "at": utc(), "data": {
-            "origin": "local", "edition": "v1", "targets": list(targets),
+            "origin": "local", "edition": self.c.session.profile.edition, "targets": list(targets),
             "text": text or f"remember {day} {FIELD}: {value}", **meta}}
 
     def read(self, client=None, **changes):

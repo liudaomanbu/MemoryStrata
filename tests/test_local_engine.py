@@ -56,7 +56,7 @@ class CoreTests(unittest.TestCase):
         e, b = self.core()
         original = "Synthetic ordinary selected input."
         ticket = self.submit(e, b, "first", original)
-        same, queued = e.submit_capture(b, "first", original, edition="v1")
+        same, queued = e.submit_capture(b, "first", original, edition="default")
         self.assertIs(same, ticket)
         self.assertEqual(queued, {"status": "queued"})
         self.assertEqual(e.result(b, ticket), {"status": "queued"})
@@ -74,6 +74,19 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(e.tick()["outcome"], "received")
         self.assertEqual(e.result(b, retry), receipt)
         self.assertEqual(self.book().version, 1)
+        # A caller's explicit external edition is a distinct source identity.
+        other, queued = e.submit_capture(b, "first", original, edition="v1")
+        self.assertIsNotNone(other)
+        self.assertIsNot(other, ticket)
+        self.assertEqual(queued, {"status": "queued"})
+        self.assertEqual(e.tick()["outcome"], "received")
+        separate = e.result(b, other)
+        self.assertNotEqual(separate["receipt"], receipt["receipt"])
+        book = self.book()
+        self.assertEqual(book.version, 2)
+        self.assertEqual(book.raw[receipt["receipt"]]["edition"], "default")
+        self.assertEqual(book.raw[separate["receipt"]]["edition"], "v1")
+        self.assertEqual(book.raw[separate["receipt"]]["text"], original)
 
     def test_capacity_and_fifo(self):
         e, b = self.core(capacity=1)
