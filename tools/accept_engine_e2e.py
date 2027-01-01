@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -83,6 +84,10 @@ def pending_runtime_checks():
     return pending
 
 
+def _child_window_options():
+    return {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+
+
 class AcceptanceError(Exception):
     """只暴露内部固定检查名，不回显子进程正文、路径或异常。"""
 
@@ -121,7 +126,7 @@ class Trial:
             out = subprocess.run(
                 [sys.executable, "-I", str(self.program), *map(str, args)],
                 input=payload, capture_output=True, cwd=self.base,
-                timeout=COMMAND_TIMEOUT, check=False,
+                timeout=COMMAND_TIMEOUT, check=False, **_child_window_options(),
             )
         except subprocess.TimeoutExpired:
             raise AcceptanceError(stage, "timeout") from None
@@ -236,6 +241,7 @@ def trial(program=None):
                 built = subprocess.run(
                     [sys.executable, "-I", str(ROOT / "tools" / "build_zipapp.py"), str(program)],
                     cwd=base, capture_output=True, timeout=COMMAND_TIMEOUT, check=False,
+                    **_child_window_options(),
                 )
             except (OSError, subprocess.TimeoutExpired):
                 raise AcceptanceError("build_program", "build_failed") from None
@@ -661,7 +667,8 @@ print(json.dumps(r, sort_keys=True))
 """
     try:
         out = subprocess.run([sys.executable, "-I", "-c", driver, str(t.program), str(Path(__file__).resolve()),
-                              str(t.base), str(t.exports)], cwd=t.base, capture_output=True, timeout=150)
+                              str(t.base), str(t.exports)], cwd=t.base, capture_output=True, timeout=150,
+                             **_child_window_options())
     except subprocess.TimeoutExpired:
         raise AcceptanceError("ordinary_runtime", "timeout") from None
     check(out.returncode == 0 and not out.stderr, "ordinary_runtime", "packaged_step_failed")

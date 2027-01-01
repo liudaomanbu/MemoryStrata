@@ -1,19 +1,20 @@
 """Scope-bound project client. The owner interface is never a client method."""
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import asdict, replace
+from stat import S_ISDIR, S_ISREG
 from time import time
 
 from .book import exact, name, qualified, text
 from . import health, triage
-from .git_bridge import pinned_snapshot, still_published
+from .git_bridge import GitProcessError, pinned_snapshot, still_published
 from .ledger import effective_time
-from .journal import read_snapshot, stable
+from .journal import parse, read_snapshot, stable
 from .recall import Lexicon, Navigator
 from .security import DENIED, PENDING, highest, rank, screen
 from .tasks import status
 from .wire import Invalid, require, sha
-from .workspace import _UNSELECTED, _threads_by_focus, locked
+from .workspace import _UNSELECTED, _threads_by_focus, atomic, locked
 
 SCHEMA = {
     "start": ("day", "required lines budget task task_mode",
@@ -63,6 +64,53 @@ SCHEMA = {
 }
 
 
+class _IntakeSnapshotChanged(Invalid):
+    pass
+
+
+class _IntakeScheduleUnavailable(Invalid):
+    """A position could not be reserved; no extraction was started for it."""
+
+
+def _plain_path(path, *, directory=False):
+    info = path.lstat()
+    # Windows junctions/reparse points are not ordinary directories or files.
+    require(not getattr(info, "st_file_attributes", 0) & 0x400
+            and (S_ISDIR(info.st_mode) if directory else
+                 S_ISREG(info.st_mode) and info.st_nlink == 1),
+            "invalid intake scheduler path")
+
+
+def _intake_hint(root, domain):
+    # Fixed local path: never resolve a caller-supplied path or follow a link
+    # from the runtime directory. This is a disposable hint in a trusted local
+    # workspace, not a defense against arbitrary same-user filesystem edits.
+    require(root.resolve() == root, "invalid intake scheduler root")
+    _plain_path(root, directory=True)
+    runtime = root / "runtime"
+    _plain_path(runtime, directory=True)
+    directory = runtime / "intake-scheduler"
+    try:
+        _plain_path(directory, directory=True)
+    except FileNotFoundError:
+        directory.mkdir(mode=0o700)
+        _plain_path(directory, directory=True)
+    path = directory / (domain + ".json")
+    try:
+        _plain_path(path)
+    except FileNotFoundError:
+        return path, None
+    with path.open("rb") as stream:
+        raw = stream.read(257)
+    require(len(raw) <= 256, "intake scheduler hint too large")
+    hint = parse(raw)
+    exact(hint, "after")
+    mark = hint["after"]
+    require(type(mark) is str and len(mark) == 64
+            and all(c in "0123456789abcdef" for c in mark), "invalid intake scheduler hint")
+    return path, mark
+
+
 class Client:
     """Per transport connection. Do not reissue it to evade a taint or revoke."""
 
@@ -76,6 +124,7 @@ class Client:
         require(name(scope) and self.gate._live(self.session, scope), "scope not admitted")
         self.nav = Navigator(self.gate)
         self._demand_worker = None
+        self._intake_positions = {}
         # Optional trusted host callback; not a tool argument, sender, or model callback.
         self._triage_source = triage_source
 
@@ -347,16 +396,120 @@ class Client:
                              edition=s.profile.edition)
         if received["status"] != "received":
             return received
-        rid = received["receipt"]
+        rid = received.get("receipt")
+        require(type(rid) is str and len(rid) == 54 and rid.startswith("r-")
+                and all(c in "0123456789abcdef" for c in rid[2:]), "capture receipt required")
         cid = "c-" + sha(rid.encode())[:52]
         data = {"receipt": rid, "outcome": "ok", "claims": [{
             "id": cid, "anchor": a["anchor"], "when": a["day"], "fragment": fragment,
             "grade": a.get("grade", "reported"), "value": a["value"],
         }]}
         reply = g.assess(s, scope, level, a["id"], data)
+        if reply["status"] == "unavailable":
+            # The earlier capture may be durable; the assessment outcome is
+            # unknown. Do not claim assessment or retry either operation.
+            return {"status": "unavailable"}
         if reply["status"] != "ok":
             return {**reply, "capture": rid}
         return {"status": "assessed", "receipt": rid, "claim": cid, "level": level}
+
+    def _pending_allowed(self, book, rid):
+        p, raw = self.session.profile, book.raw[rid]
+        return (book.events[rid]["scope"] == self.scope and not raw.get("authority")
+                and not book.owner_only_source(rid)
+                and (p.raw_access or raw["origin"] == p.actor))
+
+    @staticmethod
+    def _pending_item(book, rid):
+        raw = book.raw[rid]
+        item = {"receipt": rid, "text": raw["text"], "untrusted": True,
+                "edition": raw["edition"], "status": book.queue[rid]["status"]}
+        if raw["targets"]:
+            item["targets"] = list(raw["targets"])
+        return item
+
+    def _reserve_intake(self, level, entry, order, eligible, *, focus=None, check):
+        """Called only under the existing workspace and broker locks.
+
+        Order contains admitted originals, including settled ones. Advance
+        before extraction, never on completion. The cursor is not a receipt
+        or a reservation of exclusive ownership of the original.
+        """
+        if not eligible:
+            return None
+        w, s = self.w, self.session
+        domain = sha(stable([w.identity, w.policy, w.context_epochs.get(self.scope),
+                             self.scope, asdict(s.profile), level, entry, focus is not None]))
+        # One focused slot per stable domain; a changed focus invalidates its
+        # anchor instead of accumulating an unbounded file for every field.
+        def mark(rid):
+            return sha(stable([domain, focus, rid]))
+
+        persistent = (w.config["levels"] == [level] and set(self.gate.stores) == {level}
+                      and level in ("public", "private") and rank(s.taint) <= rank(level))
+        try:
+            if persistent:
+                path, after = _intake_hint(w.root, domain)
+            else:
+                path, after = None, self._intake_positions.get(domain)
+        except (OSError, Invalid, RuntimeError):
+            raise _IntakeScheduleUnavailable("intake scheduler unavailable") from None
+        cut = next((i+1 for i, rid in enumerate(order) if after is not None
+                    and mark(rid) == after), 0)
+        rid = next((r for r in order[cut:]+order[:cut] if r in eligible), None)
+        if rid is None:
+            return None
+        # Validate the selected input and still-live snapshot before
+        # publishing a scheduling position. No model runs under the lock.
+        check(rid)
+        position = mark(rid)
+        try:
+            if path is not None:
+                atomic(path, {"after": position})
+            else:
+                self._intake_positions[domain] = position
+            return rid
+        except (OSError, Invalid, RuntimeError):
+            raise _IntakeScheduleUnavailable("intake scheduler unavailable") from None
+
+    def _reserve_pending(self, level, limit, tried):
+        """Trusted callback entry only; public pending does not move a cursor."""
+        try:
+            with locked(self.w.lockfile), self.gate.lock:
+                g, s, scope = self.gate, self.session, self.scope
+                require(level in g.stores and s.profile.process and type(limit) is int
+                        and 1 <= limit <= 50, "not an admitted processor")
+                denied = g._access(s, scope, level)
+                if denied:
+                    return denied
+                books, stamp = g._snapshot()
+                book = books[level]
+                order = [rid for rid in book.raw if self._pending_allowed(book, rid)]
+                eligible = set(order).intersection(book.queue).difference(tried)
+                items = []
+
+                def check(rid):
+                    item = self._pending_item(book, rid)
+                    require(rank(screen(item)) <= rank(level), "classification changed")
+                    if not g._current(stamp) or g._access(s, scope, level):
+                        raise _IntakeSnapshotChanged("intake snapshot changed")
+                    items.append(item)
+
+                if not g._current(stamp) or not g._live(s, scope):
+                    return PENDING.copy()
+                self._reserve_intake(level, "client_process_once", order, eligible, check=check)
+                if items:
+                    s.taint = highest(s.taint, level)
+                return {"status": "ready", "items": items}
+        except (_IntakeScheduleUnavailable, GitProcessError):
+            return {"status": "unavailable"}
+        except _IntakeSnapshotChanged:
+            return PENDING.copy()
+        except (Invalid, KeyError, TypeError, ValueError, AttributeError, OverflowError,
+                UnicodeError, RecursionError):
+            return DENIED.copy()
+        except OSError:
+            return PENDING.copy()
 
     def _inspect(self, op, a):
         g, s, scope, level = self.gate, self.session, self.scope, a["level"]
@@ -370,19 +523,11 @@ class Client:
             limit = a.get("limit", 10)
             require(s.profile.process and type(limit) is int and 1 <= limit <= 50, "not an admitted processor")
             items = []
-            for rid, gap in book.queue.items():
-                raw = book.raw[rid]
-                if (book.events[rid]["scope"] != scope or raw.get("authority")
-                        or book.owner_only_source(rid)):
-                    continue
-                if not s.profile.raw_access and raw["origin"] != s.profile.actor:
-                    continue
-                items.append({"receipt": rid, "text": raw["text"], "untrusted": True,
-                              "edition": raw["edition"], "status": gap["status"]})
-                if raw["targets"]:
-                    items[-1]["targets"] = list(raw["targets"])
-                if len(items) >= limit:
-                    break
+            for rid in book.queue:
+                if self._pending_allowed(book, rid):
+                    items.append(self._pending_item(book, rid))
+                    if len(items) >= limit:
+                        break
         else:
             require(effective_time(a["day"]), "day required")
             include_all = a.get("include_all", False)
@@ -427,12 +572,18 @@ def process_once(client, level, extractor, *, limit=5):
     No shell, URL or default provider. An interrupted pass leaves the durable
     queue to resume. Retries of the same extraction have a stable identity.
     """
-    page = client.call({"action": "pending", "level": level, "limit": limit})
-    if page["status"] != "ready":
-        return page
-    results = []
-    for item in page["items"]:
+    if type(limit) is not int or not 1 <= limit <= 50:
+        return DENIED.copy()
+    results, tried = [], set()
+    for _ in range(limit):
+        page = client._reserve_pending(level, limit, tried)
+        if page["status"] != "ready":
+            return {**page, "items": results} if results else page
+        if not page["items"]:
+            break
+        item = page["items"][0]
         rid = item["receipt"]
+        tried.add(rid)
         try:
             proposed = extractor(dict(item))
             exact(proposed, "outcome claims", "reason retry")
@@ -444,4 +595,6 @@ def process_once(client, level, extractor, *, limit=5):
         key = "job-" + sha(stable([rid, data]))[:48]
         answer = client.call({"action": "assess", "id": key, "level": level, "receipt": rid, **data})
         results.append({"receipt": rid, "status": answer["status"]})
+        if answer["status"] == "unavailable":
+            break  # Do not replay or guess the outcome of an unknown write.
     return {"status": "processed", "items": results}

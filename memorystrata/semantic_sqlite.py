@@ -30,7 +30,7 @@ from .access import Broker
 from .book import name, text
 from .journal import parse, stable
 from .ledger import effective_time
-from .recall import Navigator, SemanticHeader, SemanticIndex, fold
+from .recall import SEMANTIC_TOKENIZER, Navigator, SemanticHeader, SemanticIndex, fold
 from .security import highest, rank, screen
 from .wire import Invalid, ORDER, require, sha
 from .workspace import Workspace
@@ -41,9 +41,8 @@ MAX_ROWS = 4096
 MAX_INDEX_BYTES = 64 * 1024 * 1024
 MAX_INPUT_BYTES = 64 * 1024
 MAX_SOURCE_BYTES = 8 * 1024 * 1024
-_FORMAT = "semantic-sqlite-v1"
+_FORMAT = "semantic-sqlite"
 _ORDINARY = ("public", "private")
-_TOKENIZER = "nfkc-casefold-han2-ascii-v1"
 _HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 _NEW_ANCHOR = re.compile(r"[a-z][a-z0-9_-]*(?:\.[a-z][a-z0-9_-]*)+\Z")
 
@@ -123,7 +122,7 @@ def _parse_header(value):
             and _label(value["source_version"]) and _label(value["model"])
             and type(value["dims"]) is int and 1 <= value["dims"] <= MAX_DIMS
             and _label(value["pooling"]) and type(value["view"]) is str
-            and bool(_HEX64.fullmatch(value["view"])) and value["tokenizer"] == _TOKENIZER,
+            and bool(_HEX64.fullmatch(value["view"])) and value["tokenizer"] == SEMANTIC_TOKENIZER,
             "invalid semantic identity")
     return SemanticHeader(**{**value, "partition": tuple(part)})
 

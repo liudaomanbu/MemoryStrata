@@ -12,7 +12,8 @@ from threading import Event, RLock
 from time import monotonic
 
 from .book import exact, name, text
-from .client import Client, SCHEMA
+from .client import Client, SCHEMA, _IntakeScheduleUnavailable
+from .git_bridge import GitProcessError
 from .journal import parse, stable
 from .security import DENIED, PENDING, rank, screen
 from .wire import Invalid, require, sha
@@ -615,8 +616,14 @@ class LocalEngineCore:
                         safe = {"status": "received", "receipt": result["receipt"]}
                         if b.worker is not None:
                             b.digest_pending = True
+                    elif result.get("status") == "unavailable":
+                        safe = {"status": "unavailable"}
                     else:
                         safe = DENIED.copy() if result.get("status") == "denied" else PENDING.copy()
+                except GitProcessError:
+                    # This queue item was already removed; never repeat a
+                    # possibly published write or fabricate a receipt.
+                    safe = {"status": "unavailable"}
                 except (Invalid, OSError, TypeError, ValueError, AttributeError):
                     safe = PENDING.copy()
                 self._remember_result(job, safe)
@@ -634,6 +641,12 @@ class LocalEngineCore:
                 self._bindings.move_to_end(token)
                 try:
                     counts = b.worker.step(limit=1, checks=0)
+                except _IntakeScheduleUnavailable:
+                    # The sole slot never reached its processor. Preserve
+                    # the fixed authorization budget and keep pending; run()
+                    # waits its ordinary interval before the next tick.
+                    self._touch()
+                    return {"status": "digest_pending"}
                 except (Invalid, OSError, TypeError, ValueError, AttributeError):
                     b.attempts -= 1
                     self._touch()

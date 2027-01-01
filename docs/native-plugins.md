@@ -43,11 +43,16 @@
 
 ## 4. 进程内桥接与 #273 配对
 
+原生预览包的清单与描述使用同一 `memorystrata.native-preview` 格式；格式名不是宿主版本。
+公共命令 Hook 的绑定指纹包含方言、选择、库、作用域与项目；改变通知选择会改变绑定，
+但不会让同方言的同一输入重试形成第二份原件。原生候选身份与公共 Hook 绑定分域，
+公开回调本身不提供采信或进程内来源证明。
+
 `bridge.mjs` 无外部 npm 依赖，导入时不建连接；模板使用 `Object.hasOwn`，该 API 要求 [Node.js >= 16.9.0](https://nodejs.org/en/blog/release/v16.9.0)，实际宿主的完整运行时兼容性仍待独立核实。只在可信调用方显式调用 `openLocal(endpoint, options)`、提供独立本机端点准入 `authorizeEndpoint`、连后对端核验 `verifyPeer`、已审核的 #273 有界 JSONL 帧收发 `frameIO` 以及版本 1 的工作区/程序标识与本地 32 字节密钥时，才尝试 Node 原生 `net.createConnection({path})`。只接受 Unix 绝对路径套接字或 Windows 本机命名管道，不存在 TCP 连接模式；5 秒建连/配对期限为模板工程限制，失败关闭、不自动重放业务帧。端点路径检查非 OS 授权，真实 UID/SID 隔离、帧大小/UTF-8/重复键及双方身份核验继续由 #273 和可信宿主保证。可由受信宿主另以已审核的专属 `project serve` JSONL 挂接既有协议，不自动启动其他程序。
 
 `beginPairing` 纯计算与 #273 约定对齐：
 1. 服务端帧 `{"type":"challenge","server_challenge":<64 小写十六进制>}`。
-2. 客户端首帧 `hello` 包含版本 1、`workspace_id`、`program_digest`、随机 `client_nonce`、`proof`；HMAC-SHA256 对 ASCII `MemoryStrata-local-ipc-v1`、方向 `client` 或 `server`、十进制版本、workspace、program digest、server challenge、client nonce 依次以 NUL 分隔所得字节计算。原始密钥只留在可信调用上下文，绝不放入帧或日志。
+2. 客户端首帧 `hello` 包含版本 1、`workspace_id`、`program_digest`、随机 `client_nonce`、`proof`；HMAC-SHA256 对 ASCII `MemoryStrata-local-ipc`、方向 `client` 或 `server`、十进制版本、workspace、program digest、server challenge、client nonce 依次以 NUL 分隔所得字节计算。原始密钥只留在可信调用上下文，绝不放入帧或日志。
 3. 收到恰含 `type: authenticated` 与 `proof` 的服务器确认，常量时间比较且只允许核验一次，失败拒绝；未通过不向业务层提供该通道。连接配对与角色、模型、任务、密级授权严格分离。Node+Python 合成固定向量及随机 nonce 字节互核、错证和重复判定已列入专项；不代表实际内核通道或 dsh/Pi 运行成功。
 
 ## 5. 包预览、审核及卸载
@@ -74,3 +79,9 @@ python3 -I tools/accept_project.py --program dist/memorystrata.pyz
 ```
 
 标准包的 `MODULES` 仅追加本模块一行，可从包外目录导入并重复合成专项。专项使用自行创建的虚构帧、临时包和输出目录，不运行真实宿主、扫描转录、连接实际记忆库或调用模型；Node 可用时实际执行生成 JS 的纯 HMAC/交互确认/惰性端点拒绝，仍不连接管道。Node 缺失或创建合成符号链接不获准的特定环境用例明确跳过，不能记作能力已通过。真正原生插件包的安装注册、实际 host version 能力、实时双宿主原生入口、授权 UI、跨平台本机 IPC 和真实业务闭环均留待实际接线及独立验收。
+
+### 已登记项目的原生提交回调
+
+Codex CLI 0.178.0 的 [UserPromptSubmit 输出契约](https://github.com/openai/codex/blob/1009efd55b938f3e7c7e04d2ca19e4e54b2d389d/codex-rs/hooks/schema/generated/user-prompt-submit.command.output.schema.json)不接受顶层 `status`。中心返回已发布回执且不需要注入时，`hook-emit --host codex` 退出 0，stdout 为 **0 字节**。排队、未决、拒绝、忙或不可用均不算已落账：退出 1、stdout 为空，stderr 只给固定公开状态，不含原句、回执或路径；不用表示阻断本轮的退出码 2。若提交结果未知，先核原件，不盲重投。成功导航仍采用对应宿主的注入结构。
+
+同一项目只选一个收件入口，不同时注册旧 `hook.py` 和新 `hook-emit`。Codex Desktop 的 MCP 预览不是 CLI 回调；本实现不改全局配置，不把 `native_install_verified` 设为真。其他宿主保持各自已有入口，不冒称共享 Codex 方言。

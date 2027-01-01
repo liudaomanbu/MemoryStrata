@@ -3,6 +3,9 @@
 from collections import defaultdict
 
 
+MODEL_RUN_FORMAT = "model-run-proof"
+
+
 def review_projections(book):
     """Derived operator copies are later decisions, not original extraction inputs."""
     return {
@@ -44,7 +47,8 @@ def model_proposals(workspace, scope, book, stamp, proof):
 
     exact(proof, "format workspace scope snapshot assessments model review_undated")
     require(name(proof["model"]) and type(proof["review_undated"]) is bool, "invalid model lane")
-    require(proof["format"] == "model-run-proof-v1" and proof["workspace"] == workspace.identity and
+    require(proof["format"] == MODEL_RUN_FORMAT, "unsupported model audit proof format")
+    require(proof["workspace"] == workspace.identity and
             proof["scope"] == scope and proof["snapshot"] == stamp["private"],
             "model audit proof does not match this pre-review snapshot")
     entries = proof["assessments"]

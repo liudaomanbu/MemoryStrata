@@ -123,6 +123,13 @@ class VerifiedFixture:
 
 
 class NativeDialectTests(unittest.TestCase):
+    def test_native_capture_dialect(self):
+        from memorystrata.harness_plugins import encode_capture_success
+        from memorystrata.wire import Invalid
+        self.assertIsNone(encode_capture_success("codex"))
+        with self.assertRaises(Invalid):
+            encode_capture_success("codex-desktop")
+
     def test_approved_startup_wire_shapes_and_compaction(self):
         for target in ("agy", "codex", "claude-code", "dsh", "pi"):
             with self.subTest(target=target):
@@ -707,7 +714,7 @@ class PreviewTests(unittest.TestCase):
             "const key=Buffer.from(Array.from({length:32},(_,i)=>i));"
             "const challenge={type:'challenge',server_challenge:'1'.repeat(64)},pd='d'.repeat(64);"
             "const p=beginPairing(challenge,'synthetic',pd,key);"
-            "const transcript=(role,nonce)=>['MemoryStrata-local-ipc-v1',role,'1','synthetic',pd,challenge.server_challenge,nonce].join('\\0');"
+            "const transcript=(role,nonce)=>['MemoryStrata-local-ipc',role,'1','synthetic',pd,challenge.server_challenge,nonce].join('\\0');"
             "const server=createHmac('sha256',key).update(transcript('server',p.hello.client_nonce),'ascii').digest('hex');"
             "const fixedClient=createHmac('sha256',key).update(transcript('client','2'.repeat(64)),'ascii').digest('hex');"
             "const fixedServer=createHmac('sha256',key).update(transcript('server','2'.repeat(64)),'ascii').digest('hex');"
@@ -728,12 +735,12 @@ class PreviewTests(unittest.TestCase):
         self.assertEqual(hello["workspace_id"], "synthetic")
         self.assertRegex(hello["client_nonce"], r"^[0-9a-f]{64}$")
         def proof(role, nonce):
-            data = "\0".join(("MemoryStrata-local-ipc-v1", role, "1", "synthetic", "d"*64, "1"*64, nonce))
+            data = "\0".join(("MemoryStrata-local-ipc", role, "1", "synthetic", "d"*64, "1"*64, nonce))
             return hmac_new(bytes(range(32)), data.encode("ascii"), "sha256").hexdigest()
         self.assertEqual(hello["proof"], proof("client", hello["client_nonce"]))
         self.assertEqual(data["server"], proof("server", hello["client_nonce"]))
-        self.assertEqual(data["fixedClient"], "f04dfd6794923697b95e64d5e6854f4c82b6d0eecbf690c0285adedd9757186e")
-        self.assertEqual(data["fixedServer"], "822b3c64de9840052f57c5b45f1caa1819965a08c590fb4dc0253ce266dad8b4")
+        self.assertEqual(data["fixedClient"], "275f88aee68f4c1b652e451f9e7dd20756cdea980f6cc2c449f97bce09a08482")
+        self.assertEqual(data["fixedServer"], "96af84707bd9342e366d69e46085b38a97aa1e1fa0defd2943c592b1051e81b0")
         self.assertNotIn(bytes(range(32)).hex(), out.stdout)
 
 

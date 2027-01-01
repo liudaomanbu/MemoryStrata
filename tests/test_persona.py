@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from io import BytesIO
+import os
 from pathlib import Path
 import stat
 import subprocess
@@ -16,6 +17,109 @@ from memorystrata import persona
 from memorystrata.client import Client
 from memorystrata.wire import Invalid, Stale
 from memorystrata.workspace import Workspace, default_config
+
+
+def _run_noninteractive(*args, **kwargs):
+    """Keep the ordinary test Git/CLI subprocesses out of the Windows UI."""
+    if os.name == "nt":
+        kwargs["creationflags"] = kwargs.get("creationflags", 0) | subprocess.CREATE_NO_WINDOW
+    return subprocess.run(*args, **kwargs)
+
+
+class PersonaSubprocessTests(unittest.TestCase):
+    def setUp(self):
+        self.cdir = Path(self.enterContext(TemporaryDirectory())) / "cabin"
+        self.cdir.mkdir()
+        (self.cdir / ".git").mkdir()
+
+    def test_git_cabin_platform_preserves_exact_arguments(self):
+        environ = {"PATH": "synthetic-path", "TMP": "synthetic-temp", "IGNORED": "fixture"}
+        expected_env = {
+            "PATH": "synthetic-path", "TMP": "synthetic-temp",
+            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_ATTR_NOSYSTEM": "1", "GIT_NO_REPLACE_OBJECTS": "1",
+            "GIT_TERMINAL_PROMPT": "0",
+        }
+        resolved = str(self.cdir.resolve())
+        config = [
+            "git", "-c", "core.hooksPath=" + os.devnull,
+            "-c", "core.attributesFile=" + os.devnull,
+            "-c", "core.autocrlf=false", "-c", "core.safecrlf=false",
+            "-c", "commit.gpgsign=false", "-c", "user.name=MemoryStrata",
+            "-c", "user.email=synthetic@example.invalid",
+        ]
+        flag = 0x08000000
+        for platform in ("nt", "posix"):
+            for init, args in ((True, ("init", "--quiet")), (False, ("status", "--porcelain"))):
+                with self.subTest(platform=platform, init=init):
+                    expected_kwargs = dict(env=expected_env, capture_output=True, check=True,
+                                           timeout=60, cwd=resolved)
+                    if platform == "nt":
+                        expected_kwargs["creationflags"] = flag
+                    with (patch.object(persona, "os", SimpleNamespace(name=platform, environ=environ,
+                                                                        devnull=os.devnull)),
+                          patch.object(subprocess, "CREATE_NO_WINDOW", flag, create=True),
+                          patch.object(subprocess, "run", return_value=SimpleNamespace(stdout=b"fixture")) as run):
+                        self.assertEqual(persona._git_cabin(self.cdir, *args, init=init), b"fixture")
+                    run.assert_called_once_with(config + ([] if init else ["-C", resolved]) + list(args),
+                                                **expected_kwargs)
+
+    def test_test_subprocess_wrapper_keeps_git_and_cli_parameters(self):
+        flag = 0x08000000
+        for platform in ("nt", "posix"):
+            for command, kwargs in (
+                (["git", "status"], dict(capture_output=True, text=True, encoding="utf-8", check=True)),
+                ([sys.executable, "-m", "memorystrata"], dict(cwd=self.cdir, capture_output=True, timeout=30)),
+                ([sys.executable, "-m", "memorystrata"], dict(cwd=self.cdir, capture_output=True, timeout=60,
+                                                            creationflags=0x00000200)),
+            ):
+                with self.subTest(platform=platform, kwargs=kwargs):
+                    expected = dict(kwargs)
+                    if platform == "nt":
+                        expected["creationflags"] = expected.get("creationflags", 0) | flag
+                    response = SimpleNamespace(stdout=b"fixture")
+                    with (patch(f"{__name__}.os", SimpleNamespace(name=platform)),
+                          patch.object(subprocess, "CREATE_NO_WINDOW", flag, create=True),
+                          patch.object(subprocess, "run", return_value=response) as run):
+                        self.assertIs(_run_noninteractive(command, **kwargs), response)
+                    run.assert_called_once_with(command, **expected)
+
+    def test_successful_commit_then_failed_head_reply_is_not_retried(self):
+        # Only the process call sequence is simulated; no actual Git or cabin
+        # write, real interruption, or recovery operation is performed.
+        cabin = {"persona_id": "fixture", "level": "private", "self_core": "", "owner_wishes": "",
+                 "episodes": [], "recent_fluid": [], "consolidated_motifs": [], "carrier_log": []}
+        flag = 0x08000000
+        for platform in ("nt", "posix"):
+            for failure in (subprocess.CalledProcessError(1, ["git", "rev-parse"]),
+                            subprocess.TimeoutExpired(["git", "rev-parse"], 60)):
+                with self.subTest(platform=platform, failure=type(failure).__name__):
+                    with (patch.object(persona, "os", SimpleNamespace(name=platform, environ={},
+                                                                        devnull=os.devnull)),
+                          patch.object(persona, "_ensure_private_dir"),
+                          patch.object(persona, "_atomic_json"),
+                          patch.object(persona, "_atomic_bytes"),
+                          patch.object(subprocess, "CREATE_NO_WINDOW", flag, create=True),
+                          patch.object(subprocess, "run", side_effect=[SimpleNamespace(stdout=b""),
+                                                                       SimpleNamespace(stdout=b""),
+                                                                       failure]) as run):
+                        with self.assertRaisesRegex(Invalid, r"^persona Git operation failed: rev-parse$"):
+                            persona._persist_cabin_unlocked(self.cdir, cabin, commit_message="fixture")
+                    resolved = str(self.cdir.resolve())
+                    calls = run.call_args_list
+                    self.assertEqual(len(calls), 3)
+                    operations = [call.args[0][call.args[0].index("-C") + 2:] for call in calls]
+                    self.assertEqual(operations, [["add", "--", *persona._CABIN_VIEW_FILES],
+                                                  ["commit", "--quiet", "--allow-empty", "-m", "fixture"],
+                                                  ["rev-parse", "--verify", "HEAD"]])
+                    for call in calls:
+                        self.assertEqual(call.kwargs["cwd"], resolved)
+                        self.assertTrue(call.kwargs["check"])
+                        self.assertEqual(call.kwargs["timeout"], 60)
+                        if platform == "nt":
+                            self.assertEqual(call.kwargs["creationflags"], flag)
+                        else:
+                            self.assertNotIn("creationflags", call.kwargs)
 
 
 class PersonaCabinTests(unittest.TestCase):
@@ -118,7 +222,7 @@ class PersonaCabinTests(unittest.TestCase):
                     )
 
         # Git working tree inside the white-box cabin must remain 100% clean.
-        git_status = subprocess.run(
+        git_status = _run_noninteractive(
             ["git", "-C", str(cdir), "status", "--porcelain"],
             capture_output=True,
             text=True,
@@ -126,7 +230,7 @@ class PersonaCabinTests(unittest.TestCase):
             check=True,
         )
         self.assertEqual(git_status.stdout.strip(), "")
-        git_log = subprocess.run(
+        git_log = _run_noninteractive(
             ["git", "-C", str(cdir), "log", "--oneline"],
             capture_output=True,
             text=True,
@@ -280,6 +384,8 @@ class PersonaCabinTests(unittest.TestCase):
         # Mock only the small metadata reader with ordinary malformed input.
         malformed = (
             b"not-json",
+            *(json.dumps({"format": fmt, "persona_id": "companion-a", "level": "private"}).encode()
+              for fmt in ("persona-classification-v1", "unknown-format")),
             b" " * (persona.MAX_CLASSIFICATION_BYTES + 1),
             json.dumps({"format": persona.CLASSIFICATION_FORMAT,
                         "persona_id": "companion-a", "level": "private",
@@ -291,6 +397,25 @@ class PersonaCabinTests(unittest.TestCase):
                     patch.object(persona, "_git_cabin") as git:
                 self.assertIsNone(persona._read_cabin_classification_unlocked(root, "companion-a"))
                 git.assert_not_called()
+
+    def test_manifest_and_policy_readers_accept_only_the_canonical_format(self):
+        persona.create_cabin(self.home, "sample", lineage="fixture", at="2031-06-01")
+        persona.configure_policy(self.home, mode="global", global_persona="sample")
+        root = self.home / "personas"
+        cabin = json.loads((root / "sample" / "cabin.json").read_bytes())
+        policy = json.loads((root / "policy.json").read_bytes())
+        self.assertEqual(cabin["format"], "persona-cabin")
+        self.assertEqual(policy["format"], "persona-policy")
+        # Supply invalid synthetic input to each reader without rewriting the stored originals.
+        for doc, read, message in (
+            (cabin, lambda: persona._load_cabin_unlocked(root, "sample"), "corrupted persona cabin manifest"),
+            (policy, lambda: persona.get_policy(self.home), "invalid persona policy"),
+        ):
+            for bad in (doc["format"] + "-v1", "unknown-format"):
+                with self.subTest(expected=doc["format"], got=bad), patch.object(
+                    Path, "read_bytes", return_value=persona.stable({**doc, "format": bad}),
+                ), self.assertRaisesRegex(Invalid, message):
+                    read()
 
     def test_classification_precheck_rechecks_loaded_identity_and_level(self):
         persona.create_cabin(self.home, "companion-a", lineage="gemini-4",
@@ -334,7 +459,7 @@ class PersonaCabinTests(unittest.TestCase):
         root = self.home / "personas"
         cdir = root / "companion-a"
         metadata = cdir / persona.CLASSIFICATION_FILE
-        expected = {"format": persona.CLASSIFICATION_FORMAT,
+        expected = {"format": "persona-classification",
                     "persona_id": "companion-a", "level": "private"}
 
         def verify():
@@ -686,6 +811,7 @@ class PersonaCabinTests(unittest.TestCase):
         )
         self.assertEqual(exported["status"], "layer3_capture_ready")
         self.assertEqual(exported["attribution"], "persona:companion-a")
+        self.assertEqual(exported["capture_request"]["context"], "persona-perspective-duality")
 
         # Deliver the exported Layer-3 capture payload into the real objective Workspace Client:
         # verifies receipt lands in Layer 3 queue without bypassing Layer 2 verification!
@@ -826,6 +952,18 @@ class PersonaCabinTests(unittest.TestCase):
         self.assertTrue(aud["audition_required"])
         self.assertEqual(len(aud["scenarios"]), 3)
 
+        cdir = self.home / "personas" / "companion-a"
+        manifest = json.loads((cdir / "cabin.json").read_bytes())
+        fields = ["companion-a", "gemini-4", "deepseek-v4", persona._read_git_head(cdir),
+                  manifest["self_core_file_sha256"], manifest["owner_wishes_file_sha256"]]
+        self.assertEqual(aud["ticket"], persona.sha(persona.stable(["persona-handover", *fields])))
+        for tag in ("persona-handover-v1", "unknown-format"):
+            with self.subTest(tag=tag), self.assertRaises(Stale):
+                persona.resolve_handover(
+                    self.home, "companion-a", ticket=persona.sha(persona.stable([tag, *fields])),
+                    decision="adopt", candidate_lineage="deepseek-v4", day="2031-06-02",
+                )
+
         # Mutating the cabin invalidates the old audition ticket (Stale).
         persona.set_owner_wishes(self.home, "companion-a", "保持真诚自在。", at="2031-06-02")
         with self.assertRaises(Stale):
@@ -935,7 +1073,7 @@ class PersonaCabinTests(unittest.TestCase):
         wishes_path.write_text("相处时直话直说，保持各自的棱角。\n", encoding="utf-8")
 
         def cli(*args: str) -> dict:
-            proc = subprocess.run(
+            proc = _run_noninteractive(
                 [sys.executable, "-m", "memorystrata", "persona", *args],
                 cwd=Path(__file__).resolve().parents[1],
                 capture_output=True,
@@ -1156,11 +1294,12 @@ class PersonaCabinTests(unittest.TestCase):
             events = self._event_objects(cdir)
             h, = events.keys() - prior
             self.assertEqual(events[h]["after"], [prev])
-            self.assertEqual(events[h]["format"], "persona-event-v2")
+            self.assertEqual(events[h]["format"], "persona-event")
             self.assertEqual(events[h]["at"], stamp)
             prev = h
         root_ev = self._event_objects(cdir)[root]
         self.assertEqual(root_ev["after"], [])
+        self.assertEqual(root_ev["format"], "persona-event")
         self.assertEqual(len(self._event_objects(cdir)), 4)
         other_dir = other / "personas" / "mind"
         for source in (cdir / "events").glob("*.json"):
@@ -1211,11 +1350,13 @@ class PersonaCabinTests(unittest.TestCase):
         other_dir = self.home / "personas" / "other"
         root, = self._event_objects(cdir, kind="init")
         other_root, = self._event_objects(other_dir, kind="init")
-        ordinary = {"format": "persona-event-v2", "persona_id": "mind", "kind": "wishes",
+        ordinary = {"format": "persona-event", "persona_id": "mind", "kind": "wishes",
                     "at": "2031-06-03", "data": {"owner_wishes": "blue"}}
         for ev in (
             {**ordinary, "format": "persona-event-v1"},
             {**ordinary, "format": "persona-event-v1", "after": [root]},
+            {**ordinary, "format": "persona-event-v2", "after": [root]},
+            {**ordinary, "format": "unknown-format", "after": [root]},
             ordinary,
             {**ordinary, "after": []},
             {**ordinary, "after": [root, root]},
@@ -1227,7 +1368,7 @@ class PersonaCabinTests(unittest.TestCase):
             {**self._event_objects(cdir)[root], "after": [root]},
             {**self._event_objects(cdir)[root], "at": "2031-06-02"},
         ):
-            with self.subTest(kind=ev["kind"], after=ev.get("after")):
+            with self.subTest(kind=ev["kind"], format=ev["format"], after=ev.get("after")):
                 _, rel = self._write_synthetic_event(cdir, ev)
                 before = self._cabin_snapshot(cdir)
                 with self.assertRaises(Invalid):
@@ -1302,7 +1443,7 @@ class PersonaCabinTests(unittest.TestCase):
         cdir = self.home / "personas" / "mind"
         persona.record_interaction(self.home, "mind", self._birth_episode(stamp))
         _, bad_rel = self._write_synthetic_event(cdir, {
-            "format": "persona-event-v2", "persona_id": "mind", "kind": "wishes",
+            "format": "persona-event", "persona_id": "mind", "kind": "wishes",
             "at": stamp, "data": {"owner_wishes": "unverifiable"}, "after": ["f" * 64],
         })
         persona._git_cabin(cdir, "add", "--", bad_rel)
@@ -1467,7 +1608,7 @@ class PersonaCabinTests(unittest.TestCase):
             ("wake", {"lineage": "other", "carrier_model": "fixture"}, "wake lineage mismatch"),
         ):
             _, rel = self._write_synthetic_event(cdir, {
-                "format": "persona-event-v2", "persona_id": "mind", "kind": kind,
+                "format": "persona-event", "persona_id": "mind", "kind": kind,
                 "at": stamp, "after": [seal_hash], "data": data,
             })
             before = self._cabin_snapshot(cdir)
@@ -1486,7 +1627,7 @@ class PersonaCabinTests(unittest.TestCase):
              "reflect event lineage mismatch"),
         ):
             _, rel = self._write_synthetic_event(active, {
-                "format": "persona-event-v2", "persona_id": "active", "kind": kind,
+                "format": "persona-event", "persona_id": "active", "kind": kind,
                 "at": stamp, "after": [root], "data": data,
             })
             before = self._cabin_snapshot(active)
@@ -1500,7 +1641,7 @@ class PersonaCabinTests(unittest.TestCase):
         persona.create_cabin(self.home, "mind", lineage="fixture", at=stamp)
         cdir = self.home / "personas" / "mind"
         root, = self._event_objects(cdir)
-        event = {"format": "persona-event-v2", "persona_id": "mind", "kind": "record", "after": [root]}
+        event = {"format": "persona-event", "persona_id": "mind", "kind": "record", "after": [root]}
         for at, data, error in (
             ("2031-06-03T11:59:59Z", {"session_id": "fixture"}, "predates cabin birth"),
             ("2031-06-03", {"session_id": "fixture", "fluid": [
@@ -1795,7 +1936,7 @@ class PersonaCabinTests(unittest.TestCase):
                     result = actual_screen(payload, level)
                     if type(payload) is dict and payload.get("kind") in ("seal_dormant", "newborn_init"):
                         self.assertEqual(set(payload), {"format", "persona_id", "kind", "at", "after", "data"})
-                        self.assertEqual(payload["format"], "persona-event-v2")
+                        self.assertEqual(payload["format"], "persona-event")
                         self.assertEqual(payload["after"], [root] if payload["kind"] == "seal_dormant" else [])
                         observed.append(payload["kind"])
                         if payload["kind"] == refused_kind:
@@ -1978,14 +2119,14 @@ class PersonaCabinTests(unittest.TestCase):
                 self.assertEqual(self._cabin_snapshot(cdir), before)
                 _, tips = persona._persona_event_order(self._event_objects(cdir))
                 reflect_hash, _ = self._write_synthetic_event(cdir, {
-                    "format": "persona-event-v2", "persona_id": "mind",
+                    "format": "persona-event", "persona_id": "mind",
                     "kind": "reflect", "at": at, "after": tips, "data": data,
                 })
                 if name == "below":
                     # A later causal record would supply a second session and
                     # high resonance, but cannot retrospectively authorize this Reflect.
                     self._write_synthetic_event(cdir, {
-                        "format": "persona-event-v2", "persona_id": "mind",
+                        "format": "persona-event", "persona_id": "mind",
                         "kind": "record", "at": "2031-06-05", "after": [reflect_hash],
                         "data": {"session_id": "later-evidence",
                                  "fluid": [{"motif": "taste.rain", "statement": "我喜欢雨声。",
@@ -2019,7 +2160,7 @@ class PersonaCabinTests(unittest.TestCase):
                 self.assertEqual(self._cabin_snapshot(cdir), before)
                 root, = self._event_objects(cdir)
                 self._write_synthetic_event(cdir, {
-                    "format": "persona-event-v2", "persona_id": "mind",
+                    "format": "persona-event", "persona_id": "mind",
                     "kind": "reflect", "at": "2031-06-03", "after": [root],
                     "data": data,
                 })
@@ -2048,14 +2189,14 @@ class PersonaCabinTests(unittest.TestCase):
                         persona.apply_reflection(home, "mind", data, day="2031-06-04")
                     self.assertEqual(self._cabin_snapshot(cdir), before)
                     reflect, _ = self._write_synthetic_event(cdir, {
-                        "format": "persona-event-v2", "persona_id": "mind",
+                        "format": "persona-event", "persona_id": "mind",
                         "kind": "reflect", "at": "2031-06-04", "after": tips, "data": data,
                     })
                 else:
                     persona.apply_reflection(home, "mind", data, day="2031-06-04")
                     reflect, = self._event_objects(cdir, kind="reflect")
                 separate, _ = self._write_synthetic_event(cdir, {
-                    "format": "persona-event-v2", "persona_id": "mind",
+                    "format": "persona-event", "persona_id": "mind",
                     "kind": "record", "at": "2031-06-03", "after": tips,
                     "data": {"session_id": "sun-evidence",
                              "fluid": [{"motif": "taste.sun", "statement": "我喜欢阳光。",
@@ -2183,7 +2324,7 @@ class PersonaCabinTests(unittest.TestCase):
         cli_input.write_bytes(raw)
 
         def cli(*args):
-            proc = subprocess.run(
+            proc = _run_noninteractive(
                 [sys.executable, "-m", "memorystrata", "persona", *args,
                  "--home", str(self.home), "--id", "companion-a"],
                 cwd=Path(__file__).resolve().parents[1],

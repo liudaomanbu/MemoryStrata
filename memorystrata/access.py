@@ -13,7 +13,7 @@ from time import monotonic
 
 from .book import name, names, qualified, text
 from .ledger import effective_time
-from .git_bridge import REF, _git, archive_bytes, snapshot_archive
+from .git_bridge import GitProcessError, REF, _git, archive_bytes, snapshot_archive
 from .journal import Journal, read_snapshot, stable
 from .wire import Invalid, require, sha
 
@@ -431,6 +431,9 @@ class Broker:
                 if forbidden or level not in self.stores:
                     return forbidden or DENIED.copy()
                 return self._commit(session, scope, level, uid, "capture", data)
+            except GitProcessError:
+                # Only a recognizable process failure, never proof of no write.
+                return {"status": "unavailable"}
             except (Invalid, OSError, ValueError):
                 return DENIED.copy()
 
@@ -472,6 +475,8 @@ class Broker:
                         "model corrections require owner verification")
                 uid = "p-" + sha(stable([session.profile.actor, scope, external_id]))[:52]
                 return self._commit(session, scope, level, uid, "assess", data)
+            except GitProcessError:
+                return {"status": "unavailable"}
             except (Invalid, OSError, TypeError, ValueError, AttributeError):
                 return DENIED.copy()
 
