@@ -119,6 +119,9 @@ class Lexicon:
             return fallback()
 
 
+SEMANTIC_TOKENIZER = "nfkc-casefold-han2-ascii"
+
+
 @dataclass(frozen=True)
 class SemanticHeader:
     """Identity of one local, disposable view, never proof of authority."""
@@ -128,7 +131,7 @@ class SemanticHeader:
     dims: int
     pooling: str
     view: str                   # effective day, policy, authorized membership and text
-    tokenizer: str = "nfkc-casefold-han2-ascii-v1"
+    tokenizer: str = SEMANTIC_TOKENIZER
 
 
 class SemanticView(Protocol):
@@ -388,7 +391,7 @@ class Navigator:
                     for key in hits | set(required):
                         rows[key]["match"] = scores[key][2] if key in scores else "required"
                 elif index is not None and not any(map(protected_level, allowed)):
-                    header = {"format": "literal-trigram-v1", "scope": scope, "day": valid_at,
+                    header = {"format": "literal-trigram", "scope": scope, "day": valid_at,
                               "levels": sorted(allowed), "policy": gate.policy, "model": session.profile.model,
                               "embedding": None, "dimension": 0, "pool": None,
                               "view": sha(stable(rows))}

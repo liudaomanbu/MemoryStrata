@@ -45,6 +45,52 @@ class Fake:
 
 
 @unittest.skipUnless(which("git"), "real Git fixture required")
+class CanonicalCacheIdentityTests(unittest.TestCase):
+    def test_legacy_or_unknown_cache_identity_rejects_search_and_vector_reuse(self):
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        workspace = Workspace.create(folder / "vault", default_config("unit"))
+        client = Client(workspace, "unit")
+        self.addCleanup(client.close)
+        fake = Fake()
+        backend = SemanticSqliteBackend(workspace, client.session, DAY,
+                                        LocalEncoder("synthetic-v1", 2, "mean", fake))
+        store = workspace.broker.stores["private"]
+        store.commit(key("fruit", "orange trees") + key("building", "brick wall"))
+        version = store.read().version
+        def recall(query, *, semantic=True):
+            nav = Navigator(workspace.broker, semantic=backend.index() if semantic else None)
+            return nav.recall(client.session, "unit", DAY, query=query, mode="question")
+        self.assertTrue(backend.build(PART))
+        files = list((workspace.root / "cache").glob("*.sqlite"))
+        self.assertEqual(len(files), 1)
+        lexical = recall("orange", semantic=False)
+        self.assertEqual(lexical["items"][0]["anchor"], "fruit")
+        for field, tag in (("format", "semantic-sqlite-v1"), ("format", "other"),
+                           ("tokenizer", "nfkc-casefold-han2-ascii-v1"), ("tokenizer", "other")):
+            with self.subTest(field=field, tag=tag):
+                with closing(sqlite3.connect(files[0])) as con, con:
+                    meta = json.loads(con.execute("SELECT payload FROM metadata").fetchone()[0])
+                    self.assertEqual(meta["format"], "semantic-sqlite")
+                    self.assertEqual(meta["header"]["tokenizer"], "nfkc-casefold-han2-ascii")
+                    (meta if field == "format" else meta["header"])[field] = tag
+                    # Keep the fixture internally consistent: only its identity is obsolete.
+                    env = {k: v for k, v in meta.items() if k not in ("checksum", "count")}
+                    rows = con.execute("SELECT item,digest FROM vectors ORDER BY item").fetchall()
+                    meta["checksum"] = sha(stable([env, rows]))
+                    con.execute("UPDATE metadata SET payload=?", (stable(meta),))
+                fake.calls.clear()
+                self.assertEqual(recall("orange"), lexical)
+                self.assertEqual(recall("citrus")["items"], [])
+                self.assertFalse(fake.calls)
+                self.assertTrue(backend.build(PART))
+                self.assertCountEqual(fake.calls, ["building\nbrick wall", "fruit\norange trees"])
+                items = recall("citrus")["items"]
+                self.assertEqual([(row["anchor"], row["match"]) for row in items],
+                                 [("fruit", "semantic")])
+                self.assertEqual(store.read().version, version)
+
+
+@unittest.skipUnless(which("git"), "real Git fixture required")
 class SemanticIndexTests(unittest.TestCase):
     def setUp(self):
         folder = Path(self.enterContext(TemporaryDirectory()))
