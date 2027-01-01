@@ -190,10 +190,11 @@ def _registry(directory):
     plans = value["digests"]
     require(type(plans) is dict and plans.keys() <= value["bindings"].keys(), "invalid digest grants")
     for key, plan in plans.items():
-        exact(plan, "epoch authority remaining todo")
+        exact(plan, "epoch authority remaining todo cursor")
         require(type(plan["epoch"]) is str and re.fullmatch("[0-9a-f]{32}", plan["epoch"])
                 and type(plan["authority"]) is str and _HEX.fullmatch(plan["authority"]) and type(plan["remaining"]) is int
-                and 0 <= plan["remaining"] <= 64 and type(plan["todo"]) is dict
+                and 0 <= plan["remaining"] <= 64 and (plan["cursor"] is None or type(plan["cursor"]) is str
+                and re.fullmatch("r-[0-9a-f]{52}", plan["cursor"])) and type(plan["todo"]) is dict
                 and len(plan["todo"]) <= 64 and all(re.fullmatch("r-[0-9a-f]{52}", r)
                     and type(meta) is list and len(meta) == 3 and all(type(x) is str and _HEX.fullmatch(x)
                     for x in meta[:2]) and (meta[2] is None or type(meta[2]) is str
@@ -271,7 +272,8 @@ def configure_native_digest(home, binding_id, attempts):
             # Explicitly issued replacement budget, not a silent refill on wake.
             todo = prior["todo"] if prior and prior["authority"] == authority else {}
             state["digests"][binding_id] = {"epoch": token_hex(16), "authority": authority,
-                                             "remaining": attempts, "todo": todo}
+                                             "remaining": attempts, "todo": todo,
+                                             "cursor": prior["cursor"] if todo else None}
         else:
             state["digests"].pop(binding_id, None)
         _write(directory/"engine-bindings.json", state)
@@ -658,6 +660,9 @@ class EngineRuntime:
             self._save_digest()
 
     def _save_digest(self):
+        for plan in self._state["digests"].values():
+            if not plan["todo"]:
+                plan["cursor"] = None
         _write(self.runtime/"engine-bindings.json", self._state)
 
     def _digest_live(self, key, plan):
@@ -669,8 +674,13 @@ class EngineRuntime:
 
     @staticmethod
     def _digest_ready(plan):
-        return next(((rid, meta) for rid, meta in plan["todo"].items()
-                     if meta[2] != plan["epoch"]), None) if plan["remaining"] else None
+        if not plan["remaining"]:
+            return None
+        # Registry JSON canonicalizes object keys. Walk eligible receipt IDs
+        # in a ring; an in-memory pop/reinsert would be lost at the next tick.
+        cursor = plan["cursor"] or ""
+        return min(((rid, meta) for rid, meta in plan["todo"].items() if meta[2] != plan["epoch"]),
+                   key=lambda entry: (entry[0] <= cursor, entry[0]), default=None)
 
     def _digest_current(self, state, key, epoch, rid, meta):
         plan, rec = state["digests"].get(key), state["bindings"].get(key)
@@ -742,6 +752,9 @@ class EngineRuntime:
                     self._save_digest()
                     client.close()
                     return
+                # Persist the scheduling position with the debit BEFORE work:
+                # a lost result neither refunds an attempt nor pins the head.
+                plan["cursor"] = rid
                 plan["remaining"] -= 1  # crash cannot mint another attempt
                 self._save_digest()
                 answer = []
@@ -807,7 +820,7 @@ class EngineRuntime:
                 for key in list(self._state["digests"]):
                     if scope is None or self._state["bindings"][key]["scope"] == scope:
                         plan = self._state["digests"][key]
-                        plan.update(epoch=token_hex(16), todo={})
+                        plan.update(epoch=token_hex(16), todo={}, cursor=None)
             _write(self.runtime/"engine-bindings.json", self._state)
             for owned in self._sessions.values():
                 self.core.mute_capture(owned.token, self._muted(owned.record))
@@ -816,7 +829,7 @@ class EngineRuntime:
             exact(body, "op action")
             self._paused = True
             for plan in self._state["digests"].values():
-                plan.update(epoch=token_hex(16), todo={})
+                plan.update(epoch=token_hex(16), todo={}, cursor=None)
             self._save_digest()
             reply = self.core.hold_workspace()
             self._sessions.clear()

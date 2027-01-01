@@ -344,6 +344,81 @@ class NativeDigestTests(unittest.TestCase):
         self.rt.tick()
         self.assertIsNone(self.rt._digest_attempt)
 
+    def test_unconfirmed_head_yields_across_restart_and_retries_fresh(self):
+        self.grant(3)
+        self.event("a")
+        receipts = {self.event("a", raw, turn)["receipt"]: raw
+                    for raw, turn in ((self.A, "one"), (self.C, "two"))}
+        # Do not assume random receipt identities or a particular first capture.
+        self.rt.tick()
+        first = self.rt._digest_attempt
+        head = first[2]
+        other, = receipts.keys() - {head}
+        first[-2].join(5)
+        self.assertFalse(first[-2].is_alive())
+        with patch.object(first[4].client.gate, "assess", return_value={"status": "pending"}) as submit:
+            self.rt.tick()
+        self.assertEqual(submit.call_args.args[-1]["outcome"], "ok")
+        self.restart()
+        self.assertEqual(self.rt.dispatch({"op": "status"})["status"], "ready")
+        plan = self.rt._state["digests"]["native-a"]
+        self.assertEqual((set(plan["todo"]), plan["remaining"]), ({head, other}, 2))
+        self.finish()
+        self.assertEqual(self.calls, [receipts[head], receipts[other]])
+        book = self.book()
+        self.assertNotIn(other, book.queue)
+        self.assertEqual(book.queue[head]["status"], "received")
+        self.assertEqual(self.rt._state["digests"]["native-a"]["remaining"], 1)
+
+        # The original still fails to publish. Its fresh evaluation consumes
+        # the last attempt, never reusing the proposal from before the restart.
+        self.answers[receipts[head]] = {"outcome": "degraded", "claims": []}
+        self.rt.tick()
+        again = self.rt._digest_attempt
+        self.assertEqual(again[2], head)
+        again[-2].join(5)
+        self.assertFalse(again[-2].is_alive())
+        with patch.object(again[4].client.gate, "assess", return_value={"status": "pending"}) as submit:
+            self.rt.tick()
+        self.assertEqual(submit.call_args.args[-1]["outcome"], "degraded")
+        self.restart()
+        self.rt.tick()
+        self.assertIsNone(self.rt._digest_attempt)
+        self.assertEqual(self.calls, [receipts[head], receipts[other], receipts[head]])
+        plan = self.rt._state["digests"]["native-a"]
+        self.assertEqual((set(plan["todo"]), plan["remaining"]), ({head}, 0))
+        self.assertEqual(self.book().queue[head]["status"], "received")
+
+    def test_one_attempt_grants_keep_turn_across_two_unconfirmed_receipts(self):
+        self.grant(1)
+        self.event("a")
+        receipts = {self.event("a", raw, turn)["receipt"] for raw, turn in
+                    ((self.A, "one"), (self.B, "two"), (self.C, "three"))}
+        seen = set()
+        for index in range(3):
+            if index:
+                self.restart()
+                self.grant(1)  # replacement budget, not a new queue
+            self.rt.tick()
+            job = self.rt._digest_attempt
+            self.assertIsNotNone(job)
+            rid = job[2]
+            self.assertNotIn(rid, seen)
+            seen.add(rid)
+            job[-2].join(5)
+            self.assertFalse(job[-2].is_alive())
+            if index < 2:
+                with patch.object(job[4].client.gate, "assess", return_value={"status": "pending"}):
+                    self.rt.tick()
+            else:
+                self.rt.tick()
+            self.rt.tick()
+            self.assertIsNone(self.rt._digest_attempt)
+            self.assertEqual(self.rt._state["digests"]["native-a"]["remaining"], 0)
+        self.assertEqual(seen, receipts)
+        self.assertEqual(set(self.book().queue), receipts - {rid})
+        self.assertEqual(set(self.rt._state["digests"]["native-a"]["todo"]), receipts - {rid})
+
     def test_unpublished_denied_waits_for_explicit_new_budget(self):
         self.grant(1)
         self.event("a")
