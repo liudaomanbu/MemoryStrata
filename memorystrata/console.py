@@ -15,7 +15,7 @@ from .book import name, text
 from .ledger import effective_time
 from .client import Client
 from .operator import operate
-from .wire import Invalid, require
+from .wire import DEFAULT_EDITION, Invalid, require
 from .workspace import Workspace, locked
 
 
@@ -409,7 +409,7 @@ class Console:
         if not receipt:
             receipt = uid()
             events.append({"id": receipt, "op": "capture", "data": {
-                "origin": "owner", "edition": "v1", "targets": [key], "text": original}})
+                "origin": "owner", "edition": DEFAULT_EDITION, "targets": [key], "text": original}})
         proposal = {"id": uid(), "anchor": key, "when": day, "fragment": original,
                     "value": value, "grade": "reported"}
         events.append({"id": uid(), "op": "assess", "data": {

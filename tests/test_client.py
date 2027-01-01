@@ -386,6 +386,7 @@ class ClientTests(unittest.TestCase):
 
     def test_actual_auto_publication_via_published_policy(self):
         events = [{k: v for k, v in e.items() if k in ("id", "op", "data")} for e in policy()]
+        events[-1]["data"]["config"]["groups"]["pair"]["version"] = self.c.session.profile.edition
         self.admin("submit", expected=0, events=events)
         first = self.c.call(suggest())
         self.assertEqual(first["status"], "assessed")
@@ -438,6 +439,163 @@ class ClientTests(unittest.TestCase):
         process_once(next_client, "private", lambda item: {"claims": [], "outcome": "ok"})
         self.assertFalse(next_client.call({"action": "pending", "level": "private"})["items"])
         self.assertEqual(next_client.call(ask())["status"], "absent")
+
+    def test_intake_rotation_cold_client_and_public_pending_read_only(self):
+        from memorystrata.security import utc
+        rows = policy()
+        rows[-1]["data"]["config"]["groups"]["pair"]["version"] = self.c.session.profile.edition
+        for row in rows:
+            row["at"] = utc()
+        self.w.owner("private", rows, expected=0)
+        ids = [self.c.call({"action": "capture", "id": f"note-{i}", "text": word})["receipt"]
+               for i, word in enumerate(["A first", "A second", "B third", "B fourth"])]
+        store = self.w.broker.stores["private"]
+        before = store.read()
+        corrected = False
+        seen = []
+
+        def extract(item):
+            rid = item["receipt"]
+            seen.append(rid)
+            value = item["text"].split()[0]
+            return {"outcome": "ok", "claims": [{
+                "anchor": "channel", "when": DAY, "fragment": value, "value": value,
+                "id": "claim-"+rid[-12:], "grade": "direct" if corrected or value == "B" else "reported"}]}
+
+        def cold(limit=1):
+            next_client = Client(Workspace(self.w.root), "unit")
+            try:
+                # Public inspection remains FIFO; reading does not advance.
+                self.assertEqual(next_client.call({"action": "pending", "level": "private",
+                                                  "limit": 1})["items"][0]["receipt"], ids[0])
+                return process_once(next_client, "private", extract, limit=limit)
+            finally:
+                next_client.close()
+
+        for rid in ids[:2]:
+            self.assertEqual(cold(), {"status": "processed", "items": [{"receipt": rid, "status": "denied"}]})
+        self.assertEqual(store.read().version, before.version)
+        self.assertEqual(store.read().raw, before.raw)
+        for rid in ids[2:]:
+            self.assertEqual(cold(), {"status": "processed", "items": [{"receipt": rid, "status": "ok"}]})
+        self.assertEqual(seen, ids)
+        self.assertEqual(set(store.read().queue), set(ids[:2]))
+        self.assertTrue(store.read().pending("unit", "channel"))
+        corrected = True
+        self.assertEqual(cold(2), {"status": "processed", "items": [
+            {"receipt": rid, "status": "ok"} for rid in ids[:2]]})
+        self.assertEqual(seen[-2:], ids[:2])
+        self.assertEqual(store.read().raw, before.raw)
+        self.assertFalse(store.read().queue)
+
+    def test_intake_hint_missing_corrupt_and_write_failure_before_extract(self):
+        from unittest.mock import patch
+        ids = [self.c.call({"action": "capture", "id": f"note-{i}", "text": word})["receipt"]
+               for i, word in enumerate(["fictional one", "fictional two"])]
+        before = self.w.broker.stores["private"].read().version
+        seen = []
+        def extract(item):
+            seen.append(item["receipt"])
+            return {"outcome": "ok", "claims": []}
+
+        with patch("memorystrata.client.atomic", side_effect=OSError("fixture write failed")):
+            self.assertEqual(process_once(self.c, "private", extract, limit=1), {"status": "unavailable"})
+        self.assertFalse(seen)
+        self.assertEqual(self.w.broker.stores["private"].read().version, before)
+        with patch.object(self.c.gate, "assess", return_value={"status": "unavailable"}) as assess:
+            self.assertEqual(process_once(self.c, "private", extract, limit=2)["items"],
+                             [{"receipt": ids[0], "status": "unavailable"}])
+            self.assertEqual(assess.call_count, 1)
+        self.assertEqual(seen, ids[:1])
+        hint, = (self.w.root/"runtime"/"intake-scheduler").glob("*.json")
+        hint.write_text('{"unexpected":true}', encoding="utf-8")
+        self.assertEqual(process_once(self.c, "private", extract, limit=1), {"status": "unavailable"})
+        self.assertEqual(seen, ids[:1])
+        self.assertEqual(hint.read_text(encoding="utf-8"), '{"unexpected":true}')
+        hint.unlink()
+        # A lost disposable position starts again on the reverified queue.
+        self.assertEqual(process_once(self.c, "private", extract, limit=1)["items"],
+                         [{"receipt": ids[0], "status": "ok"}])
+        self.assertEqual(seen, [ids[0], ids[0]])
+
+    def test_intake_hint_path_unavailable_and_identity_isolated(self):
+        from unittest.mock import patch
+        cfg = default_config("unit")
+        cfg["profiles"]["alternate"] = {**cfg["profiles"]["local"], "actor": "other"}
+        w = Workspace.create(self.root/"identities", cfg)
+        a, b = Client(w, "unit"), Client(w, "unit", "alternate")
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        ids = [[c.call({"action": "capture", "id": f"note-{i}",
+                        "text": "fictional item"})["receipt"] for i in range(2)] for c in (a,b)]
+        seen = []
+        def extract(item):
+            seen.append(item["receipt"])
+            return {"outcome": "ok", "claims": []}
+        path = w.root/"runtime"/"intake-scheduler"
+        path.write_text("not a scheduler directory", encoding="utf-8")
+        self.assertEqual(process_once(a, "private", extract, limit=1), {"status": "unavailable"})
+        self.assertFalse(seen)
+        self.assertEqual(path.read_text(encoding="utf-8"), "not a scheduler directory")
+        path.unlink()
+        with patch.object(w.broker, "assess", return_value={"status": "denied"}):
+            for c in (a,b,a,b):
+                process_once(c, "private", extract, limit=1)
+        self.assertEqual(seen, [ids[0][0], ids[1][0], ids[0][1], ids[1][1]])
+
+    def test_intake_scope_and_entry_domains_are_independent(self):
+        from unittest.mock import patch
+        from memorystrata.worker import Worker
+        cfg = default_config("unit")
+        cfg["scopes"]["other"] = "private"
+        cfg["profiles"]["local"]["scopes"].append("other")
+        w = Workspace.create(self.root/"scoped", cfg)
+        clients = [Client(w, scope) for scope in ("unit", "other")]
+        for c in clients:
+            self.addCleanup(c.close)
+        ids = []
+        for c in clients:
+            ids.append([c.call({"action": "capture", "id": f"note-{i}",
+                                "text": f"fictional {c.scope} {i}"})["receipt"] for i in range(2)])
+        chosen = []
+        def extract(item):
+            chosen.append(item["receipt"])
+            return {"outcome": "ok", "claims": []}
+
+        with patch.object(w.broker, "assess", return_value={"status": "denied"}):
+            process_once(clients[0], "private", extract, limit=1)
+            process_once(clients[1], "private", extract, limit=1)
+            worker = Worker(clients[0], lambda item: (
+                chosen.append(item["current"]) or {"outcome": "ok", "claims": []}))
+            self.assertEqual(worker.step(1), {"denied": 1})
+            process_once(clients[0], "private", extract, limit=1)
+        self.assertEqual(chosen, [ids[0][0], ids[1][0], "fictional unit 0", ids[0][1]])
+        hints = list((w.root/"runtime"/"intake-scheduler").glob("*.json"))
+        self.assertEqual(len(hints), 3)
+        for p in hints:
+            hint = json.loads(p.read_text(encoding="utf-8"))
+            self.assertEqual(set(hint), {"after"})
+            self.assertEqual(len(hint["after"]), 64)
+
+    def test_intake_mixed_partition_memory_rotation_has_no_hint_file(self):
+        from unittest.mock import patch
+        cfg = default_config("unit")
+        cfg["levels"] = ["public", "private"]
+        w = Workspace.create(self.root/"mixed", cfg)
+        c = Client(w, "unit")
+        self.addCleanup(c.close)
+        ids = [c.call({"action": "capture", "id": f"note-{i}", "text": "fictional item"})["receipt"]
+               for i in range(3)]
+        seen = []
+        def extract(item):
+            seen.append(item["receipt"])
+            return {"outcome": "ok", "claims": []}
+
+        with patch.object(c.gate, "assess", return_value={"status": "denied"}):
+            for _ in range(4):
+                process_once(c, "private", extract, limit=1)
+        self.assertEqual(seen, ids + ids[:1])
+        self.assertFalse((w.root/"runtime"/"intake-scheduler").exists())
 
     def test_mcp_tools_are_not_owner_commands(self):
         inputs = [request(1, "initialize", protocolVersion="2025-11-25"),

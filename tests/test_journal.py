@@ -71,7 +71,9 @@ def apply(events):
 
 class Transitions(unittest.TestCase):
     def test_project_history_replay_compares_exact_order_and_bytes(self):
-        original, _, _ = reconstruct("private", receipt("a", "A") + [review("a", ["a"])])
+        steps, decision = receipt("a", "A"), review("a", ["a"])
+        decision["data"]["attestation"] = attestation(reconstruct("private", steps)[2], decision, "private")
+        original, _, _ = reconstruct("private", steps + [decision])
         verified, _, book = read_snapshot(original)
         self.assertEqual(verified, original)
         self.assertEqual(book.query("unit", "channel", DAY)["value"], "A")
@@ -96,6 +98,22 @@ class Transitions(unittest.TestCase):
         # A deliberately selected earlier cutoff is still an earlier
         # project view, not verification of later entries.
         self.assertEqual(read_snapshot(original, version=2)[2].query("unit", "channel", DAY)["status"], "absent")
+
+    def test_exact_task_replay_requires_marker_while_date_only_tasks_do_not(self):
+        for boundary in (DAY + "T00:00:00Z", DAY):
+            steps = receipt("a", "A", when=boundary)
+            decision = review("a", ["a"], when=boundary)
+            decision["data"]["attestation"] = attestation(reconstruct("private", steps)[2], decision, "private")
+            steps += [decision, event("start", "task", task="example", phase="active", previous=None,
+                                     goal="check", requirements={"channel": "A"}, reason="planned")]
+            finish = event("end", "task", task="example", phase="completed", previous="start",
+                           confirm=True, reason="met")
+            if boundary != DAY:
+                with self.assertRaisesRegex(Invalid, "task acceptance clock"):
+                    reconstruct("private", steps + [finish])
+                finish["data"]["acceptance_clock"] = "utc-second"
+            self.assertEqual(reconstruct("private", steps + [finish])[2].tasks["unit", "example"]["phase"],
+                             "completed")
 
     def test_scoped_slots_pending_and_forward_corrections_match_complete_replay(self):
         c = receipt("fix", "B", checked=True, replaces=["a"])
