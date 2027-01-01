@@ -6,10 +6,10 @@ from pathlib import Path
 
 from . import storage
 from .ledger import Invalid, Reuse, Stale, replay, unpackage
-from .wire import canonical, encode, require, sha
+from .wire import DEFAULT_EDITION, canonical, encode, require, sha
 
-VECTOR_DIGEST = "7fec3a28ce8f44b77140710908cea7d980a7a0e04915647aa3651a6c407ed956"
-FULL_DIGEST = "98459e1556156fa9cdc923113db7224700cbceee7d3c87f244949f6b498b8b33"
+VECTOR_DIGEST = "b68fda2339bb51e39a22b5b6d0a200e71b40074578b2559f85c924c6d802862a"
+FULL_DIGEST = "d16d155daa195d223cbb0fce9279d33ae59f879845d74582df33b5772fce3880"
 OPTIONS = {"scope": "launch", "anchor": "launch.channel"}
 
 
@@ -24,14 +24,14 @@ def moment(d):
 def operation(n, date):
     return {
         "operation_id": f"o-{n}", "base": n - 1, "level": "private",
-        "published_at": moment(date), "policy": "synthetic-v1",
+        "published_at": moment(date), "policy": "synthetic",
     }
 
 
 def source(seq, sid, when):
     b = ("synthetic\0" + sid + "\n样本\r\n").encode() + b"\xff"
     return {
-        "receipt_id": sid, "seq": seq, "origin": "dispatch", "edition": "v1", "issued": "unknown",
+        "receipt_id": sid, "seq": seq, "origin": "dispatch", "edition": DEFAULT_EDITION, "issued": "unknown",
         "received": when, "sha256": sha(b), "bytes": b64encode(b).decode(),
     }
 
