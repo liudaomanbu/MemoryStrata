@@ -112,11 +112,12 @@ class Digestion(unittest.TestCase):
         cfg = default_config("unit")
         cfg["profiles"]["local"]["source"] = "pair"
         w = Workspace.create(self.root/"fair-vault", cfg)
+        seed = Client(w, "unit")
         rows = policy()
+        rows[-1]["data"]["config"]["groups"]["pair"]["version"] = seed.session.profile.edition
         for row in rows:
             row["at"] = utc()
         w.owner("private", rows, expected=0)
-        seed = Client(w, "unit")
         raw = ["A first", "A second", "B third", "B fourth"]
         ids = [seed.call({"action": "capture", "id": f"note-{i}", "text": text})["receipt"]
                for i, text in enumerate(raw)]

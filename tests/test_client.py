@@ -386,6 +386,7 @@ class ClientTests(unittest.TestCase):
 
     def test_actual_auto_publication_via_published_policy(self):
         events = [{k: v for k, v in e.items() if k in ("id", "op", "data")} for e in policy()]
+        events[-1]["data"]["config"]["groups"]["pair"]["version"] = self.c.session.profile.edition
         self.admin("submit", expected=0, events=events)
         first = self.c.call(suggest())
         self.assertEqual(first["status"], "assessed")
@@ -442,6 +443,7 @@ class ClientTests(unittest.TestCase):
     def test_intake_rotation_cold_client_and_public_pending_read_only(self):
         from memorystrata.security import utc
         rows = policy()
+        rows[-1]["data"]["config"]["groups"]["pair"]["version"] = self.c.session.profile.edition
         for row in rows:
             row["at"] = utc()
         self.w.owner("private", rows, expected=0)
