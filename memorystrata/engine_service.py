@@ -798,6 +798,34 @@ class EngineRuntime:
                 return REFRESH_REQUIRED.copy()
         return self.core.call(owned.token, {"action": op, **request})
 
+    def _semantic_owner(self, binding_id, native_id):
+        # Registry lock held by the trusted owner dispatcher. No implicit
+        # session creation/renewal, and no old opt-in survives retirement.
+        self._refresh()
+        owned = self._sessions.get((binding_id, native_id))
+        if (owned is None or not owned.record["read_enabled"] or self._paused or self.shutdown_requested
+                or not self.core.session_active(owned.token)):
+            return None
+        return owned
+
+    def configure_semantic(self, binding_id, native_id, encoder=None):
+        """Explicit trusted in-process opt-in, not an RPC/control action."""
+        try:
+            with _lock(self.runtime/"engine-registry.lock", _deadline(5)):
+                owned = self._semantic_owner(binding_id, native_id)
+                return owned is not None and self.core.configure_semantic(owned.token, encoder)
+        except (Invalid, OSError, TypeError, KeyError, AttributeError, ValueError):
+            return False
+
+    def build_semantic(self, binding_id, native_id, day):
+        """Explicit trusted rebuild with the same bound session; no automatic indexing."""
+        try:
+            with _lock(self.runtime/"engine-registry.lock", _deadline(5)):
+                owned = self._semantic_owner(binding_id, native_id)
+                return owned is not None and self.core.build_semantic(owned.token, day)
+        except (Invalid, OSError, TypeError, KeyError, AttributeError, ValueError):
+            return False
+
     def _control(self, body):
         action = body.get("action")
         if action == "mute_capture":
@@ -890,7 +918,7 @@ class EngineRuntime:
                     return self._control(body)
                 if op in ("session_start", "compact_start", "capture"):
                     return self._native(body)
-                if op in ("read", "check", "handoff", "board"):
+                if op in ("read", "check", "recall", "handoff", "board"):
                     return self._ordinary(body)
                 return DENIED.copy()
         except (Invalid, OSError, TypeError, KeyError, AttributeError, ValueError, OverflowError, RecursionError):

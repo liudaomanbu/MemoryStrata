@@ -175,6 +175,39 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(e.call(b, {"action": "read", "anchor": "channel", "day": DAY}),
                          {"status": "pending"})
 
+    def test_semantic_recall_keeps_the_original_binding_and_drops_on_retirement(self):
+        from memorystrata.semantic_sqlite import LocalEncoder
+        from test_journal import DAY as FIXTURE_DAY
+        from test_recall import key
+        self.w.broker.stores["private"].commit(key("fruit", "orange trees"))
+        e = LocalEngineCore(self.w)
+        self.addCleanup(e.close)
+        a, b = Client(self.w, "unit"), Client(self.w, "unit")
+        first, peer = e.bind(a), e.bind(b)
+        calls = []
+
+        def encode(value):
+            calls.append(value)
+            return [1.0, 0.0]
+
+        encoder = LocalEncoder("synthetic-local", 2, "mean", encode)
+        request = {"action": "recall", "day": FIXTURE_DAY, "mode": "question", "query": "citrus"}
+        self.assertEqual(e.call(first, request)["items"], [])
+        self.assertFalse(e.build_semantic(first, FIXTURE_DAY))
+        self.assertTrue(e.configure_semantic(first, encoder))
+        self.assertTrue(e.build_semantic(first, FIXTURE_DAY))
+        self.assertEqual(e.call(first, request)["items"][0]["match"], "semantic")
+        count = len(calls)
+        self.assertEqual(e.call(peer, request)["items"], [])
+        self.assertEqual(e.call(peer, {**request, "encoder": "synthetic-local"}), {"status": "denied"})
+        self.assertEqual(len(calls), count)
+        self.assertIsNone(e.release(first))
+        self.assertFalse(e.configure_semantic(first, encoder))
+        self.assertFalse(e.build_semantic(first, FIXTURE_DAY))
+        self.assertEqual(e.call(first, request), {"status": "denied"})
+        self.assertEqual(e.call(peer, request)["items"], [])
+        self.assertEqual(len(calls), count)
+
     def test_drained_and_idle_are_separate_from_stopping(self):
         with patch("memorystrata.local_engine.monotonic", return_value=10):
             e, b = self.core(budget=5)
