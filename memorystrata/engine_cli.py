@@ -46,7 +46,7 @@ def register_cli(subparsers):
     remove.add_argument("--name", required=True)
     listing = _verb(actions, "list", "list the selected scope's skill descriptors")
     _home(listing)
-    mapping = _verb(actions, "map", "plan a local guidance entry; native mapping is staged")
+    mapping = _verb(actions, "map", "preview guidance or map it to an explicit target")
     _home(mapping)
     mapping.add_argument("--mode", choices=("plan", "directory", "antigravity"), default="plan")
     mapping.add_argument("--target", type=Path)
@@ -137,13 +137,19 @@ def _skill(args, stream):
         # existing guidance implementation. No generic filesystem deletion.
         return guidance_sync.unlink_target(args.home, args.target)
     if verb == "map":
-        if args.mode != "plan":
-            raise Unavailable("native_mapping_not_wired")
-        require(args.target is None and args.kind == "skills", "plan only")
-        # Model claims are not model verification. No --verified-model
-        # switch, metadata identity, or host discovery in this boundary.
-        entry = guidance_sync.plan_skill_entry(args.home, scope=args.scope)
-        return {"status": "preview", "entry": entry}
+        # No host discovery or trusted model identity from CLI switches.
+        if args.mode == "plan":
+            require(args.target is None and args.kind == "skills", "plan only")
+            entry = guidance_sync.plan_skill_entry(args.home, scope=args.scope)
+            return {"status": "preview", "entry": entry}
+        require(args.target is not None and args.target.is_absolute(), "absolute target required")
+        if args.mode == "directory":
+            result = guidance_sync.map_directory(args.home, args.target, scope=args.scope, kind=args.kind)
+        else:
+            require(args.mode == "antigravity" and args.kind == "skills", "skills only")
+            result = guidance_sync.map_antigravity(args.home, args.target, scope=args.scope, verified_model=None)
+        # This records a local mapping, not host discovery, loading or activation.
+        return {**result, "host_load_verified": False}
     if verb == "list":
         return {"status": "ready", "skills": guidance_sync.list_skills(args.home, scope=args.scope)}
     if verb == "remove":

@@ -443,13 +443,94 @@ class EngineCLI(unittest.TestCase):
         self.assertEqual(list(self.home.iterdir()), [])
         self.assertEqual(list(self.out.iterdir()), [])
 
-    def test_unlink_registered_ordinary_config_preserves_skill_and_user_entries(self):
-        from memorystrata import guidance_sync
+    def test_skill_map_directory_dispatches_kind_scope_and_status(self):
+        # Exercise the actual argument parser and business command. The existing
+        # filesystem-link primitive is stubbed here; no physical link is created.
+        from io import BytesIO
+        from unittest.mock import patch
+        from memorystrata import engine_cli, guidance_sync
+        from memorystrata.__main__ import parser
+        target = self.out / "fixture-guidance"
+        for kind in ("skills", "rules"):
+            with self.subTest(kind=kind), patch.object(guidance_sync, "map_directory",
+                    side_effect=[{"status": "mapped"}, {"status": "unchanged"}]) as mapper:
+                for status in ("mapped", "unchanged"):
+                    args = parser().parse_args([
+                        "skill", "map", "--home", str(self.home), "--scope", "fixture-a",
+                        "--mode", "directory", "--kind", kind, "--target", str(target)])
+                    output = BytesIO()
+                    self.assertEqual(engine_cli.run_cli(args, stream=BytesIO(), output=output), 0)
+                    self.assertEqual(json.loads(output.getvalue()),
+                                     {"status": status, "host_load_verified": False})
+                    mapper.assert_called_with(self.home, target, scope="fixture-a", kind=kind)
+                self.assertEqual(mapper.call_count, 2)
+        self.assertFalse(target.exists())
+
+    def test_skill_mapping_requires_explicit_appropriate_target(self):
+        self.initialize()
+        invalid = {"status": "invalid"}
+        registry = self.home / "guidance" / "mappings.json"
+        original = registry.read_bytes()
+        for options in (("--target", self.out / "unused"), ("--kind", "rules"),
+                        ("--mode", "directory"), ("--mode", "directory", "--target", "relative"),
+                        ("--mode", "antigravity"), ("--mode", "antigravity", "--target", "skills.json"),
+                        ("--mode", "antigravity", "--target", self.out / "wrong.json"),
+                        ("--mode", "antigravity", "--target", self.out / "skills.json", "--kind", "rules")):
+            with self.subTest(options=options):
+                self.assertEqual(self.guidance("skill", "map", *options, code=1), invalid)
+        self.assertEqual(self.guidance("skill", "map", "--mode", "plan")["status"], "preview")
+        self.assertEqual(registry.read_bytes(), original)
+        self.assertEqual(list(self.out.iterdir()), [])
+        forged = subprocess.run([sys.executable, "-I", str(self.program), "skill", "map",
+                                 "--home", str(self.home), "--mode", "antigravity",
+                                 "--target", str(self.out / "skills.json"), "--verified-model", "fixture-model"],
+                                cwd=self.lab, capture_output=True, timeout=60, check=False)
+        self.assertEqual(forged.returncode, 2)
+        self.assertIn(b"--verified-model", forged.stderr)
+        self.assertFalse((self.out / "skills.json").exists())
+
+    def test_skill_mapping_declines_unmanaged_targets(self):
+        self.initialize()
+        # Both conflicts use ordinary files/directories, never a physical link.
+        directory = self.out / "already-present"
+        directory.mkdir()
+        marker = directory / "user.txt"
+        marker.write_bytes(b"fixture")
+        config = self.out / "skills.json"
+        entry = self.guidance("skill", "map")["entry"]
+        contents = json.dumps({"entries": [entry]}).encode("utf-8")
+        config.write_bytes(contents)
+        for mode, target in (("directory", directory), ("antigravity", config)):
+            self.assertEqual(self.guidance("skill", "map", "--mode", mode, "--target", target, code=1),
+                             {"status": "conflict"})
+            self.assertEqual(self.guidance("skill", "unlink", "--target", target, code=1),
+                             {"status": "conflict"})
+        self.assertEqual(config.read_bytes(), contents)
+        self.assertEqual(marker.read_bytes(), b"fixture")
+
+    def test_antigravity_cli_creates_new_config_but_preserves_a_later_user_edit(self):
+        self.initialize()
+        config = self.out / "skills.json"
+        options = ["--mode", "antigravity", "--target", config]
+        self.assertFalse(config.exists())
+        self.assertEqual(self.guidance("skill", "map", *options),
+                         {"status": "mapped", "host_load_verified": False})
+        user_edit = {**json.loads(config.read_bytes()), "user_setting": True}
+        edited = json.dumps(user_edit).encode("utf-8")
+        config.write_bytes(edited)
+        self.assertEqual(self.guidance("skill", "map", *options, code=1), {"status": "conflict"})
+        self.assertEqual(self.guidance("skill", "unlink", "--target", config, code=1), {"status": "conflict"})
+        self.assertEqual(config.read_bytes(), edited)
+
+    def test_antigravity_cli_map_repeat_unlink_preserves_skills_and_user_entries(self):
         self.initialize()
         original_skill = skill("ordinary").encode("utf-8")
-        self.guidance("skill", "add", "--name", "ordinary", payload=original_skill)
-        # Two normal JSON configuration files, no symlink, hardlink, ACL
-        # experiments, real host config or permission mutations.
+        scope = ["--scope", "fixture-a"]
+        self.guidance("skill", "add", *scope, "--name", "ordinary", "--kind", "capability",
+                      "--satisfied-by", "fixture-model", payload=original_skill)
+        source = self.home / "guidance" / "scopes" / "fixture-a" / "skills"
+        # Two normal JSON configuration files, no physical link, live host
+        # configuration, ACL or permission changes.
         original = {"entries": [{"path": "fixture-user-skills", "exclude": ["manual-user"]}],
                     "enabled": True}
         for i, packaged in enumerate((False, True)):
@@ -457,12 +538,17 @@ class EngineCLI(unittest.TestCase):
             host.mkdir()
             config = host / "skills.json"
             config.write_text(json.dumps(original), encoding="utf-8")
-            self.assertEqual(guidance_sync.map_antigravity(self.home, config)["status"], "mapped")
+            options = ["--mode", "antigravity", "--target", config, *scope]
+            for status in ("mapped", "unchanged"):
+                self.assertEqual(self.guidance("skill", "map", *options, packaged=packaged),
+                                 {"status": status, "host_load_verified": False})
+                self.assertEqual(json.loads(config.read_bytes()),
+                                 {**original, "entries": [*original["entries"],
+                                                          {"path": str(source), "exclude": []}]})
             self.assertEqual(self.guidance("skill", "unlink", "--target", config, packaged=packaged),
                              {"status": "unmapped"})
-            self.assertEqual(json.loads(config.read_text("utf-8")), original)
-            self.assertEqual((self.home / "guidance" / "global" / "skills" / "ordinary" /
-                              "SKILL.md").read_bytes(), original_skill)
+            self.assertEqual(json.loads(config.read_bytes()), original)
+            self.assertEqual((source / "ordinary" / "SKILL.md").read_bytes(), original_skill)
 
     def test_inactive_hook_entry_has_no_native_output(self):
         # Ordinary fictional startup events in known dialects. No real

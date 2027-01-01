@@ -21,6 +21,9 @@
 | `skill list --home ABS_VAULT [--scope NAME]` | 只列指定范围的技能描述，结果键 `skills`。 |
 | `skill remove --home ABS_VAULT --name NAME [--scope NAME]` | 显式删除一个准确的受管技能，交由原组件核对完整清单和删除已登记文件；不会递归删除其他文件。 |
 | `skill map --home ABS_VAULT [--scope NAME] --mode plan` | 只输出候选入口 `entry`；不登记目标或修改宿主。此处的模型身份未知，不能用自报模型排除技能。 |
+| `skill map --home ABS_VAULT [--scope NAME] --mode directory --target ABS_TARGET [--kind skills\|rules]` | 将选定作用域的技能目录（默认）或规则目录映射到显式目标；不复制源件、不自动查找宿主目录。 |
+| `skill map --home ABS_VAULT [--scope NAME] --mode antigravity --target ABS_TARGET/skills.json` | 仅接受 `skills`，在指定普通 JSON 中登记选定作用域的技能项，保留无关字段及用户条目。 |
+| `skill unlink --home ABS_VAULT --target ABS_TARGET` | 只撤回本库对该目标登记且重验一致的链接或配置项，不删除权威指导树。 |
 | `rule read --home ABS_VAULT [--scope NAME]` | 返回所选范围规则文本 `text`。 |
 | `rule set --home ABS_VAULT [--scope NAME]` | 从 stdin 显式设定公共规则（同内容保持 unchanged）。 |
 | `rule ref --home ABS_VAULT [--scope NAME] --host antigravity\|claude` | 返回 `reference` 字符串，只支持原有未歧义绝对 ASCII include 路径，不写真实宿主文件；其他合法目录名不因此被改名、截断或假装转义。 |
@@ -38,7 +41,9 @@ python3 -m memorystrata skill map --home /ABS_VAULT --mode plan
 
 `skill add --input-format json` 使用仅含两个字段的对象：`{"text":"完整 SKILL.md","resources":{"references/note.md":"合成说明"}}`。资源键不是文件读取路径；它是原技能清单内的逻辑相对名称，所有内容由 stdin 提供，再由既有安全校验接收。不能读取任意脚本/外部文档，也不执行任何脚本。
 
-`skill map --mode directory\|antigravity --target ABS_TARGET` 仍未接线，返回 `native_mapping_not_wired`。本单 `skill unlink --home ABS_VAULT --target ABS_TARGET` 只调用原 `guidance_sync.unlink_target`，由原登记及身份检查处理精确映射退役，不删技能源、无递归删除/一般路径操作；原物理链接与权限保护、已存在真实配置均不放宽。实际原生/物理专项须按合法边界另取证。
+写映射时，目标父目录须已存在且由操作者控制；目标必须是位于总库之外的明确绝对路径。已存在但未登记的目录目标、配置中的用户同路径项或登记后被人工改动的配置均拒绝接管。对同一受管映射重复调用返回 `unchanged`；新建返回 `mapped`；若此前通过已核模型登记的受管项带有排除项，本次按未知模型重新同步会清除该项的排除清单，返回 `updated`。成功响应中的 `host_load_verified: false` 表示只核实了本机映射，不证明外壳发现、加载或获准执行技能。Antigravity 分支固定使用 `verified_model=None`，不接受自报模型来生成排除项。目录链接不是只读屏障；只显式选择可向该目标披露的指导作用域。
+
+例如，在已初始化的合成总库及独立的普通临时目录上，运行两次 `skill map --home ABS_VAULT --mode antigravity --target ABS_FIXTURE/skills.json`，再运行 `skill unlink --home ABS_VAULT --target ABS_FIXTURE/skills.json`。这复用指导目录既有的映射登记，不为插件建立跨进程安装回执（#319 B 仍暂缓）。命令分派及普通隔离 JSON 文件的证据不等于 Windows 真实 junction/重解析点、商业宿主自动发现或实际业务验收；这些仍归口 #88。
 
 ## 3. 插件隔离预览
 
