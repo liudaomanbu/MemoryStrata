@@ -40,22 +40,19 @@ CLAUDE_SELECTIONS = {"startup": (False, False), "startup-notices": (False, True)
 
 def binding(c, root, *, dialect="codex", selection=None):
     require(dialect in DIALECTS, "unsupported hook dialect")
-    fields = [c.w.identity, c.scope, os.path.normcase(str(root))]
-    if selection is not None:
-        require(dialect == "claude-code" and selection in CLAUDE_SELECTIONS, "invalid hook selection")
-        return f"{dialect}.{selection}:" + sha(stable(["event-3", dialect, selection, *fields]))
-    if dialect == "codex":
-        # Existing command bindings and prior intake receipts are stable.
-        return sha(stable(["event-1", *fields]))
-    return dialect + ":" + sha(stable(["event-2", dialect, *fields]))
+    require(selection is None or (dialect == "claude-code" and selection in CLAUDE_SELECTIONS),
+            "invalid hook selection")
+    stem = dialect if selection is None else f"{dialect}.{selection}"
+    fields = ["hook-binding", dialect, selection, c.w.identity, c.scope, os.path.normcase(str(root))]
+    return stem + ":" + sha(stable(fields))
 
 
 def _binding_parts(tag):
-    stem, sep, _ = tag.partition(":")
-    if not sep:
-        return "codex", None
+    stem, sep, digest = tag.partition(":")
+    require(sep and len(digest) == 64 and all(ch in "0123456789abcdef" for ch in digest),
+            "invalid hook binding")
     dialect, dot, selection = stem.partition(".")
-    require(dialect == "claude-code" and (not dot or selection in CLAUDE_SELECTIONS),
+    require(dialect in DIALECTS and (not dot or dialect == "claude-code" and selection in CLAUDE_SELECTIONS),
             "unsupported hook dialect or selection")
     return dialect, selection if dot else None
 
@@ -191,7 +188,7 @@ def _handle(c, tag, payload, event, dialect, selection):
         return {}
     require(valid_id(event.context_id) and valid_id(event.turn_id), "missing identity")
     # Changing which public notifications were selected is not a new
-    # prompt. Preserve the old dialect-specific intake identity on replay.
+    # prompt. Use the same selection-independent dialect identity on replay.
     origin = binding(c, here, dialect=dialect) if selection is not None else tag
     uid = "h-"+sha(stable([origin, event.context_id, event.turn_id]))[:52]
     response = c.call({"action": "capture", "id": uid, "text": event.prompt[len(prefix):]})

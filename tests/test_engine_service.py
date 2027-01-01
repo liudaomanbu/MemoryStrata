@@ -33,6 +33,51 @@ def owner_fact(workspace):
         expected=0)
 
 
+class EngineMetadataFormatTests(unittest.TestCase):
+    """Ordinary synthetic file bytes; never start an engine or touch a real vault."""
+    def test_unknown_registry_marker_or_plan_keeps_metadata_unchanged(self):
+        from memorystrata.journal import stable
+        from memorystrata.wire import Invalid
+        original = engine_service._empty_registry()
+        self.assertEqual(original["format"], "memorystrata.engine-bindings")
+        original["bindings"]["sample"] = dict(host="codex", scope="unit", read_enabled=True,
+                                              auto_capture=False, generation="a"*32)
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root/"engine-bindings.json"
+            for change in ({"format": "memorystrata.engine-bindings/2"},
+                           {"format": "other"}, {"compact_pending": {"sample": "unknown"}},
+                           {"digests": {"sample": {}}}, {"digests": {"sample": None}}):
+                record = {**original, **change}
+                engine_service.atomic(path, record)
+                data = stable(record)
+                with self.subTest(change=change), self.assertRaises(Invalid):
+                    engine_service._registry(root)
+                self.assertEqual(path.read_bytes(), data)
+            # Null here is the documented exhausted marker set: never auto-reopen.
+            engine_service.atomic(path, {**original, "compact_pending": {"sample": None}})
+            self.assertIsNone(engine_service._registry(root)["compact_pending"]["sample"])
+
+    def test_unknown_active_descriptor_is_not_interpreted_or_overwritten(self):
+        from memorystrata.journal import stable
+        from memorystrata.wire import Invalid
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root/"engine-active.json"
+            current = dict(format="memorystrata.engine", vault="example", instance="fiction",
+                           program_digest="a"*64, pairing="b"*64, phase="active")
+            for fmt in ("memorystrata.engine/1", "unknown", current["format"]):
+                record = {**current, "format": fmt}
+                engine_service.atomic(path, record)
+                data = stable(record)
+                if fmt == current["format"]:
+                    self.assertEqual(engine_service._active(root), current)
+                else:
+                    with self.subTest(fmt=fmt), self.assertRaises(Invalid):
+                        engine_service._active(root)
+                self.assertEqual(path.read_bytes(), data)
+
+
 class NativeDigestTests(unittest.TestCase):
     """Ordinary synthetic vault; substitute the model response, not the ledger."""
     A = "自 2025-04-01 起，演示包离线时用青色标签，联网时除外，橙色仅为备选。"

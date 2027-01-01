@@ -819,7 +819,7 @@ def _config(endpoint, key, program_digest, version):
 
 
 def _proof(key, role, version, workspace, digest, challenge, nonce):
-    message = b"MemoryStrata-local-ipc-v1\0" + b"\0".join(
+    message = b"MemoryStrata-local-ipc\0" + b"\0".join(
         s.encode("ascii") for s in (role, str(version), workspace, digest, challenge, nonce))
     return hmac.new(key, message, hashlib.sha256).hexdigest()
 
