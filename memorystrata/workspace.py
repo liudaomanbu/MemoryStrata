@@ -2,19 +2,24 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import asdict, replace
+from datetime import datetime, timedelta, timezone
 import os
+import sys
 from pathlib import Path
 from secrets import token_hex
 from stat import S_ISREG
 from tempfile import NamedTemporaryFile
 from time import time
 
-from .access import Broker, Profile
+from .access import Broker, LocalBinding, Profile
 from .book import exact, name, names, text
 from .journal import Journal, parse, stable
 from .ledger import effective_time
-from .security import DENIED, ORDER, PENDING, highest, protected, rank, screen, utc
+from .security import (DENIED, ORDER, PENDING, CompleteRoute, GOVERNANCE_ACTIONS, PHYSICAL_MINIMUM,
+                       TierPolicy, highest, protected, rank, route_allowed, screen, utc,
+                       validate_action_scope, validate_owner_turn)
 from .skills_open import OpenGuidance, validate as validate_open_guidance, visible
 from .tasks import PHASES, TERMINAL, status
 from .wire import Invalid, Stale, require, sha
@@ -96,8 +101,62 @@ def profile_for(cfg, key):
         raise Invalid("invalid profile") from exc
 
 
+def _local_route(binding_id, *, console=False):
+    # First activation is only the actual, same-account private local route.
+    # A model name or arbitrary configured endpoint text is not a channel.
+    return CompleteRoute.parse({
+        "A": ["native-console" if console else "local-bound-"+binding_id],
+        "B": ["owner-local"], "C": ["private-local"],
+        "purpose": "memory-governance" if console else "memory-local",
+        "shape": "raw", "retention": "authority-local",
+    })
+
+
+def _security_config(cfg):
+    if "local_security" not in cfg:
+        return None, []
+    raw = cfg["local_security"]
+    exact(raw, "tiers bindings")
+    require(cfg["levels"] == ["private"] and type(raw["bindings"]) is list,
+            "local security first activation requires an ordinary private workspace")
+    policy = TierPolicy(raw["tiers"])
+    owner_route = _local_route("", console=True)
+    root_tier = policy.resolve("private", new=True)
+    require(root_tier.physical_partition_id == "private" and owner_route in root_tier.routes,
+            "native owner route must be explicitly configured")
+    seen, pairs = set(), set()
+    for b in raw["bindings"]:
+        exact(b, "id profile scope device_id principal_id tier_id route")
+        require(all(name(b[k]) and b[k] != "unknown" for k in ("id", "profile", "scope",
+                    "device_id", "principal_id", "tier_id")) and b["id"] not in seen
+                and (b["profile"], b["scope"]) not in pairs and b["scope"] in cfg["scopes"]
+                and cfg["scopes"][b["scope"]] == "private", "invalid local security binding")
+        profile = profile_for(cfg, b["profile"])
+        require(b["scope"] in profile.scopes and profile.environment == "local"
+                and profile.device_id in (None, b["device_id"]),
+                "binding differs from its trusted local profile")
+        tier = policy.resolve(b["tier_id"])
+        require(tier.physical_partition_id == "private" and
+                CompleteRoute.parse(b["route"]) == _local_route(b["id"])
+                and _local_route(b["id"]) in tier.routes,
+                "binding must name its complete private local route")
+        seen.add(b["id"])
+        pairs.add((b["profile"], b["scope"]))
+    return policy, deepcopy(raw["bindings"])
+
+
+def _security_effective(cfg):
+    policy, bindings = _security_config(cfg)
+    if policy is None:
+        return None
+    return {**{k: v for k, v in cfg.items() if k != "local_security"},
+            "local_security": {"tiers": policy.effective_digest(),
+                               "bindings": sorted(bindings, key=lambda row: row["id"])}}
+
+
 def validate_config(cfg):
-    exact(cfg, "levels scopes profiles admitted rules skills destinations", "navigation open_guidance")
+    exact(cfg, "levels scopes profiles admitted rules skills destinations",
+          "navigation open_guidance local_security")
     require(names(cfg["levels"]) and cfg["levels"] and set(cfg["levels"]) <= set(ORDER),
             "invalid level inventory")
     require(type(cfg["scopes"]) is dict and cfg["scopes"] and all(
@@ -128,11 +187,17 @@ def validate_config(cfg):
     validate_open_guidance(cfg.get("open_guidance", {}), cfg["scopes"])
     require(type(cfg["destinations"]) is dict and all(
         text(k) and v in ORDER for k, v in cfg["destinations"].items()), "invalid release targets")
+    _security_config(cfg)
     require(screen(cfg) == "public", "do not store secrets or restricted identifiers in configuration")
 
 
 def _context_state(state):
-    exact(state, "config policy paused floors", "context_epochs")
+    exact(state, "config policy paused floors", "context_epochs security_epoch")
+    enabled = type(state["config"]) is dict and "local_security" in state["config"]
+    epoch = state.get("security_epoch")
+    require((enabled and type(epoch) is str and len(epoch) == 32 and
+             all(c in "0123456789abcdef" for c in epoch)) or
+            (not enabled and "security_epoch" not in state), "invalid security policy epoch")
     base = {k: v for k, v in state.items() if k != "context_epochs"}
     epochs = state.get("context_epochs", {})
     if "context_epochs" in state:
@@ -228,9 +293,19 @@ class Workspace:
         require(name(self.policy) and self.policy_state == parse((self.root/"policies"/self.policy).read_bytes())
                 and type(self.state["paused"]) is bool, "invalid workspace state")
         self.paths = {l: self.root / (l+".git") for l in self.config["levels"]}
+        self.security_policy, self._security_bindings = _security_config(self.config)
+        self.security_enabled = self.security_policy is not None
+        self.security_epoch = self.state.get("security_epoch")
         self.broker = Broker(self.paths, self.config["scopes"], policy=self.policy,
                              admitted=self.config["admitted"], valid=self.active, floors=self.state["floors"],
-                             destinations=self.config["destinations"], scope_valid=self.scope_active)
+                             destinations=self.config["destinations"], scope_valid=self.scope_active,
+                             security_policy=self.security_policy, security_epoch=self.security_epoch,
+                             security_valid=self._security_binding_live if self.security_enabled else None,
+                             security_locker=self._security_locked if self.security_enabled else None,
+                             # The local logical boundary is this private, same-account trusted
+                             # Broker. No OS isolation, protected partition or portable claim.
+                             protection_by_partition={"private": PHYSICAL_MINIMUM["private"]}
+                             if self.security_enabled else None)
 
     @classmethod
     def create(cls, root, cfg, *, restoring=False, device_id=None):
@@ -261,14 +336,21 @@ class Workspace:
                     "incomplete or quarantined workspace")
             # Reload under the authoritative lock; never silently replace
             # an invalid existing identity file with the legacy fallback.
-            _load_device_id(self.root, self.identity)
+            current_device = _load_device_id(self.root, self.identity)
+            require(not self.security_enabled or device_id == current_device,
+                    "security binding identity needs the controlled owner entry")
             atomic(self.root/"node.json", {"device_id": device_id})
             self.device_id = device_id
             return Workspace(self.root)
 
     @staticmethod
-    def _publish(root, cfg, paused, floors):
+    def _publish(root, cfg, paused, floors, *, previous=None):
         state = {"config": cfg, "policy": token_hex(16), "paused": paused, "floors": floors}
+        effective = _security_effective(cfg)
+        if effective is not None:
+            same = (previous is not None and previous["paused"] == paused
+                    and _security_effective(previous["config"]) == effective)
+            state["security_epoch"] = previous["security_epoch"] if same else token_hex(16)
         atomic(root/"policies"/state["policy"], state)
         atomic(root/"current.json", state)
 
@@ -321,7 +403,14 @@ class Workspace:
                     "migrate rather than hiding partitions or changing scope routing")
             paused = self.state["paused"] if paused is None else paused
             require(type(paused) is bool, "invalid pause state")
-            self._publish(self.root, cfg, paused, self.state["floors"])
+            # The existing generic configuration command is not an owner
+            # Sink-4 receipt issuer. Until precise controlled config changes
+            # are connected, it cannot introduce, remove or widen security.
+            if self.security_enabled or "local_security" in cfg:
+                require(self.security_enabled and "local_security" in cfg
+                        and _security_effective(cfg) == _security_effective(fresh.config),
+                        "effective security change needs the controlled owner entry")
+            self._publish(self.root, cfg, paused, self.state["floors"], previous=fresh.state)
             return Workspace(self.root)
 
     def issue(self, profile="local", *, harness=None):
@@ -342,6 +431,205 @@ class Workspace:
             bound = replace(p, device_id=device_id,
                             harness=harness if harness is not None else p.harness)
             return self.broker.issue(bound)
+
+    @contextmanager
+    def _security_locked(self, scope):
+        # Same authority lock as configuration, pause and ordinary owner writes.
+        # The protected root is not instead serialized by a new side lock.
+        with locked(self.lockfile):
+            require(self.security_enabled and self.scope_active(scope)
+                    and self.config["scopes"].get(scope) == "private",
+                    "controlled local security unavailable")
+            yield
+
+    def _security_device(self):
+        # Reread the actual logical node identity; no profile or CLI parameter
+        # can replace it. A damaged/missing identity fails closed.
+        try:
+            return _load_device_id(self.root)
+        except OSError:
+            raise Invalid("node identity unavailable") from None
+
+    def _security_binding_epoch(self, scope, device, binding_id):
+        return sha(stable([self.identity, self.security_epoch, scope,
+                          self.context_epochs.get(scope), device, binding_id]))
+
+    def _security_binding_live(self, binding, scope):
+        # Called within the workspace lock by the trusted Broker. No new
+        # authorization is inferred from a caller-supplied binding object.
+        try:
+            if not self.security_enabled or not self.scope_active(scope):
+                return False
+            configured = next((x for x in self._security_bindings if x["id"] == binding.binding_id), None)
+            device = self._security_device()
+            return bool(configured and configured["scope"] == scope == binding.scope
+                        and device == configured["device_id"] == binding.device_id
+                        and self.identity == binding.vault and configured["principal_id"] == binding.principal_id
+                        and configured["tier_id"] == binding.tier_id and binding.venue == "local-bound"
+                        and binding.route == _local_route(configured["id"])
+                        and binding.policy_epoch == self.security_epoch
+                        and binding.binding_epoch == self._security_binding_epoch(scope, device, configured["id"]))
+        except (Invalid, OSError, KeyError, TypeError):
+            return False
+
+    def _security_frontier(self, book):
+        return next(reversed(book.security_history.governance), self.security_epoch)
+
+    def _issue_local_bound(self, profile, scope):
+        """Internal adapter entry. Generic Client/CLI profile selection never calls it.
+
+        The trusted host selects its explicit configured binding, not a
+        model-supplied self declaration. Actual external-host adoption waits
+        until its data routes are integrated; no portable identity is asserted.
+        """
+        with self._security_locked(scope):
+            configured = next((x for x in self._security_bindings
+                               if (x["profile"], x["scope"]) == (profile, scope)), None)
+            device = self._security_device()
+            require(configured is not None and configured["device_id"] == device,
+                    "local binding unavailable")
+            p = profile_for(self.config, profile)
+            bound = replace(p, scopes=(scope,), device_id=device)
+            books, stamp = self.broker._snapshot()
+            binding = LocalBinding(
+                vault=self.identity, scope=scope, principal_id=configured["principal_id"], device_id=device,
+                venue="local-bound", binding_id=configured["id"],
+                binding_epoch=self._security_binding_epoch(scope, device, configured["id"]),
+                policy_epoch=self.security_epoch, governance_frontier=self._security_frontier(books["private"]),
+                tier_id=configured["tier_id"], route=_local_route(configured["id"]),
+            )
+            require(self.broker._current(stamp) and self._security_binding_live(binding, scope),
+                    "controlled local generation changed")
+            return self.broker.issue(bound, local_binding=binding)
+
+    def _security_owner_context(self, scope, book):
+        device = self._security_device()
+        return {"device_id": device, "policy_epoch": self.security_epoch,
+                "binding_epoch": self._security_binding_epoch(scope, device, "native-console"),
+                "governance_frontier": self._security_frontier(book)}
+
+    @staticmethod
+    def _native_console_only():
+        # This is the native control-plane path, not an OS identity proof.
+        # The Console renders, reads the native input itself, and calls these
+        # private methods. The CLI/RPC accepts no owner-turn JSON argument.
+        require(sys.stdin.isatty() and sys.stdout.isatty(),
+                "native owner control plane not available")
+
+    def _security_governance_target(self, book, scope, action_scope):
+        validate_action_scope(action_scope)
+        target = book.events.get(action_scope["target"])
+        admitted = book.security_history.admissions.get(action_scope["target"])
+        require(action_scope["action"] in GOVERNANCE_ACTIONS
+                and target and target["scope"] == scope and target["op"] == "security-observe"
+                and admitted and action_scope["head"] == sha(stable(target))
+                and action_scope["tier_id"] == admitted["admission"]["tier_id"]
+                and CompleteRoute.parse(action_scope["route"]) == _local_route("", console=True)
+                and action_scope["revocation"] == "policy-bound",
+                "controlled governance target unavailable")
+        # Independent native selection supplies the control intent. The
+        # observed target is an input/source, not authority for the action.
+        index = book.security_history.view(accepted=book.version, governance=book.version)
+        require(route_allowed(self.security_policy, _local_route("", console=True),
+                              own_tier=action_scope["tier_id"], payload=action_scope["effect"],
+                              sources=index, source_closure={"C": [target["id"]], "K_c": [], "K_i": []},
+                              live=True, evidence_ok=True, authority_ok=True, sink="sink-4",
+                              protection_by_partition={"private": PHYSICAL_MINIMUM["private"]}, assigning=False),
+                "controlled governance route unavailable")
+        return target
+
+    def _prepare_security_governance(self, scope, target, action, reason):
+        """Prepare only an exact local observation governance proposal, no effect."""
+        self._native_console_only()
+        require(action in GOVERNANCE_ACTIONS and name(target) and text(reason)
+                and len(reason) <= 1024 and reason != "取消本次治理"
+                and screen(reason) == "public", "invalid governance proposal")
+        with self._security_locked(scope):
+            books, stamp = self.broker._snapshot()
+            book = books["private"]
+            row = book.events.get(target)
+            meta = book.security_history.admissions.get(target)
+            require(row is not None and meta is not None, "controlled governance target unavailable")
+            action_scope = {"action": action, "target": target, "head": sha(stable(row)),
+                            "effect": reason, "route": _local_route("", console=True).record(),
+                            "tier_id": meta["admission"]["tier_id"],
+                            "expires_at": (datetime.now(timezone.utc)+timedelta(minutes=5)).isoformat(
+                                timespec="microseconds").replace("+00:00", "Z"), "uses": 1,
+                            "revocation": "policy-bound"}
+            self._security_governance_target(book, scope, action_scope)
+            proposal = {"title": "治理当前已接纳观察（不改原件）",
+                        "target": target, "head": action_scope["head"], "options": [reason, "取消本次治理"]}
+            require(self.broker._current(stamp) and self.scope_active(scope), "controlled generation changed")
+            return proposal, action_scope, self._security_owner_context(scope, book)
+
+    def _record_console_turn(self, scope, *, native_id, text, proposal, action_scope, expected_context=None):
+        """Append only the actual private Console's native turn; never accept it via RPC."""
+        self._native_console_only()
+        with self._security_locked(scope):
+            books, stamp = self.broker._snapshot()
+            book = books["private"]
+            current = self._security_owner_context(scope, book)
+            if action_scope != "none":
+                require(expected_context == current, "displayed governance frontier changed")
+                self._security_governance_target(book, scope, action_scope)
+                # This check uses the trusted selected proposal, not a hash
+                # supplied on the command line. A changed/expired selection
+                # cannot create a valid single-use action even before replay.
+                from .security import _security_moment
+                require(_security_moment(utc()) < _security_moment(action_scope["expires_at"]),
+                        "displayed governance proposal expired")
+            turn = {"ingress": "console", "principal_id": "owner", **current,
+                    "native_id": native_id, "text": text, "text_sha256": sha(text.encode()),
+                    "proposal": deepcopy(proposal), "action_scope": deepcopy(action_scope)}
+            validate_owner_turn(turn)
+            require(screen(text) == "public", "owner turn requires controlled redaction")
+            receipt = "turn-"+sha(stable([self.identity, native_id]))[:52]
+            require(receipt not in book.events and self.broker._current(stamp)
+                    and self.scope_active(scope), "controlled owner frontier changed")
+            self.broker.stores["private"]._commit_security([
+                {"id": receipt, "op": "security-owner-turn", "scope": scope,
+                 "at": utc(), "data": turn}], expected=book.version)
+            return {"status": "recorded", "receipt": receipt}
+
+    def _consume_console_governance(self, scope, receipt):
+        """Consume one persisted turn and append its exact local effect atomically.
+
+        No caller-selected effect, new route or external operation can be
+        obtained by submitting a receipt ID here. A retry is not a new action.
+        """
+        self._native_console_only()
+        with self._security_locked(scope):
+            books, stamp = self.broker._snapshot()
+            book = books["private"]
+            history = book.security_history
+            row = history.turns.get(receipt)
+            require(row and row["scope"] == scope, "unknown owner receipt")
+            if receipt in history.consume:
+                return {"status": "already_recorded"}
+            turn = row["turn"]
+            current = self._security_owner_context(scope, book)
+            action_scope = turn["action_scope"]
+            require(action_scope != "none" and history.turn_current(
+                receipt, proposal=turn["proposal"], action_scope=action_scope,
+                policy_epoch=current["policy_epoch"], binding_epoch=current["binding_epoch"],
+                governance_frontier=current["governance_frontier"], now=utc(), scope=scope),
+                "owner receipt is no longer authorized")
+            self._security_governance_target(book, scope, action_scope)
+            operation = "operation-"+sha(stable([self.identity, receipt]))[:48]
+            at = utc()
+            batch = [
+                {"id": "consume-"+operation[10:], "op": "security-consume", "scope": scope, "at": at,
+                 "data": {"receipt": receipt, "proposal": turn["proposal"], "action_scope": action_scope,
+                          "policy_epoch": current["policy_epoch"], "binding_epoch": current["binding_epoch"],
+                          "governance_frontier": current["governance_frontier"], "operation_id": operation}},
+                {"id": "governance-"+operation[10:], "op": "security-governance", "scope": scope, "at": at,
+                 "data": {"target": action_scope["target"], "action": action_scope["action"],
+                          "reason": action_scope["effect"], "previous": next(reversed(history.governance), None),
+                          "receipt": receipt, "operation_id": operation}},
+            ]
+            require(self.broker._current(stamp) and self.scope_active(scope), "controlled owner frontier changed")
+            self.broker.stores["private"]._commit_security(batch, expected=book.version)
+            return {"status": "recorded"}
 
     def owner(self, level, events, *, expected, expected_authority=None):
         """Versioned ordinary control-plane mutation. Never expose to a model."""

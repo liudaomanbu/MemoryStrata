@@ -70,6 +70,7 @@ class LocalBinding:
     itself. The broker must still verify the issued session and live epoch.
     """
     vault: str
+    scope: str
     principal_id: str
     device_id: str
     venue: str
@@ -112,7 +113,7 @@ class Broker:
 
     def __init__(self, paths, defaults, *, policy, admitted, floors=None, valid=None, destinations=None,
                  scope_valid=None, security_policy=None, security_locker=None,
-                 protection_by_partition=None):
+                 protection_by_partition=None, security_epoch=None, security_valid=None):
         require(type(paths) is dict and paths and paths.keys() <= set(ORDER), "invalid partitions")
         require(name(policy) and type(admitted) is bool, "policy identity")
         self.stores = {k: Journal(p) for k, p in paths.items()}
@@ -138,6 +139,8 @@ class Broker:
         require(security_policy is None or type(security_policy) is TierPolicy,
                 "invalid controlled local policy")
         self._security_policy = security_policy
+        self._security_epoch = security_epoch
+        self._security_valid = security_valid
         self._security_locker = security_locker
         self._security_protection = dict(protection_by_partition or {})
 
@@ -147,9 +150,11 @@ class Broker:
             if local_binding is not None:
                 require(type(local_binding) is LocalBinding
                         and type(self._security_policy) is TierPolicy
-                        and self._security_locker is not None
-                        and local_binding.policy_epoch == self.policy
+                        and self._security_locker is not None and self._security_valid is not None
+                        and local_binding.policy_epoch == self._security_epoch
+                        and profile.scopes == (local_binding.scope,)
                         and local_binding.device_id == profile.device_id
+                        and self._security_valid(local_binding, local_binding.scope)
                         and local_binding.venue == "local-bound"
                         and type(local_binding.route) is CompleteRoute,
                         "unverified controlled local binding")
@@ -556,8 +561,10 @@ class Broker:
         """Only the explicitly bound, locally controlled private ingress."""
         require(type(session) is Session, "unverified security session")
         binding = session._security_binding
-        require(type(binding) is LocalBinding and binding.policy_epoch == self.policy
+        require(type(binding) is LocalBinding and binding.scope == scope
+                and binding.policy_epoch == self._security_epoch
                 and type(self._security_policy) is TierPolicy and self._security_locker is not None
+                and self._security_valid is not None and self._security_valid(binding, scope)
                 and self.defaults.get(scope) == "private" and "private" in self.stores
                 and self._live(session, scope) and self._access(session, scope, "private") is None
                 and self._security_policy.resolve(binding.tier_id, new=assigning).physical_partition_id == "private",

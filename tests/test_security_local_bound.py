@@ -310,3 +310,86 @@ class ControlledJournalRecords(unittest.TestCase):
         self.assertFalse(target.exists())
         self.assertEqual({p.name: p.read_bytes() for p in archive.iterdir()}, saved)
         self.assertEqual(store.read().events["observation"], record)
+
+
+class WorkspaceLocalBinding(unittest.TestCase):
+    # These use a new disposable private workspace, fictional configuration
+    # and a local text observation. They do not impersonate native input,
+    # exercise any governance action, or touch an existing user workspace.
+    def config(self):
+        from memorystrata.workspace import _local_route, default_config
+        cfg = default_config("unit")
+        local = _local_route("fixture")
+        native = _local_route("", console=True)
+        cfg["local_security"] = {
+            "tiers": local_default_tiers({"private": [local.record(), native.record()]}),
+            "bindings": [{"id": "fixture", "profile": "local", "scope": "unit", "device_id": "node-fixture",
+                          "principal_id": "workstation-fixture", "tier_id": "private", "route": local.record()}],
+        }
+        return cfg
+
+    def test_workspace_schema_requires_complete_actual_local_pair(self):
+        from memorystrata.workspace import validate_config
+        cfg = self.config()
+        validate_config(cfg)
+        changed = deepcopy(cfg)
+        changed["local_security"]["bindings"][0]["route"]["B"] = ["external-group"]
+        with self.assertRaises(Invalid):
+            validate_config(changed)
+        changed = deepcopy(cfg)
+        changed["local_security"]["bindings"][0]["profile"] = "unknown"
+        with self.assertRaises(Invalid):
+            validate_config(changed)
+        changed = deepcopy(cfg)
+        changed["local_security"]["tiers"][2]["routes"] = []
+        with self.assertRaises(Invalid):
+            validate_config(changed)
+
+    @unittest.skipUnless(which("git"), "git is required")
+    def test_display_change_preserves_security_epoch_in_disposable_workspace(self):
+        from memorystrata.workspace import Workspace
+        root = Path(self.enterContext(TemporaryDirectory()))
+        w = Workspace.create(root/"fixture", self.config(), device_id="node-fixture")
+        cfg = deepcopy(w.config)
+        cfg["local_security"]["tiers"][2]["display"] = "私域改名"
+        renamed = w.change(cfg=cfg)
+        self.assertEqual(w.security_epoch, renamed.security_epoch)
+        self.assertEqual(w.security_policy.effective_digest(), renamed.security_policy.effective_digest())
+        self.assertNotEqual(w.policy, renamed.policy)
+        # No real permission change or permission operation is attempted.
+
+    @unittest.skipUnless(which("git"), "git is required")
+    def test_bound_internal_observation_uses_workspace_and_same_journal(self):
+        from memorystrata.workspace import Workspace
+        root = Path(self.enterContext(TemporaryDirectory()))
+        w = Workspace.create(root/"fixture", self.config(), device_id="node-fixture")
+        # Ordinary existing client issue remains an ordinary local profile,
+        # not an attribution promotion or an owner-turn witness.
+        ordinary = w.issue("local")
+        self.assertIsNone(ordinary._security_binding)
+        # Explicit trusted fixture adapter; no host connection or claimed
+        # native-human event. Its only claim is acceptance of fictional bytes.
+        bound = w._issue_local_bound("local", "unit")
+        self.assertEqual(bound._security_binding.device_id, "node-fixture")
+        first = w.broker._observe_controlled_local(bound, "unit", "fixture-occurrence", "fictional text")
+        self.assertEqual(first["status"], "received")
+        store = w.broker.stores["private"]
+        book = store.read()
+        receipt = first["receipt"]
+        self.assertNotIn(receipt, book.raw)
+        prior = book.events[receipt]
+        meta = prior["admission"]
+        self.assertEqual(meta["proof"], OBS)
+        self.assertEqual(meta["policy_epoch"], w.security_epoch)
+        self.assertEqual(meta["governance_frontier"], w.security_epoch)
+        self.assertEqual(meta["principal_id"], "workstation-fixture")
+        self.assertEqual(w.broker._read_controlled_local(bound, "unit", receipt),
+                         {"status": "ready", "text": "fictional text", "untrusted": True})
+        second = w.broker._observe_controlled_local(bound, "unit", "fixture-second", "fictional sequel")
+        again = store.read()
+        self.assertEqual(again.events[receipt], prior)
+        new_meta = again.events[second["receipt"]]["admission"]
+        self.assertEqual((new_meta["C"], new_meta["K_c"], new_meta["K_i"]), ([receipt],)*3)
+        self.assertEqual(w.broker._observe_controlled_local(bound, "unit", "fixture-occurrence", "fictional text"),
+                         {"status": "already_recorded", "receipt": receipt})
+        self.assertEqual(store.read().version, 2)
