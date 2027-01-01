@@ -384,6 +384,8 @@ class PersonaCabinTests(unittest.TestCase):
         # Mock only the small metadata reader with ordinary malformed input.
         malformed = (
             b"not-json",
+            *(json.dumps({"format": fmt, "persona_id": "companion-a", "level": "private"}).encode()
+              for fmt in ("persona-classification-v1", "unknown-format")),
             b" " * (persona.MAX_CLASSIFICATION_BYTES + 1),
             json.dumps({"format": persona.CLASSIFICATION_FORMAT,
                         "persona_id": "companion-a", "level": "private",
@@ -395,6 +397,25 @@ class PersonaCabinTests(unittest.TestCase):
                     patch.object(persona, "_git_cabin") as git:
                 self.assertIsNone(persona._read_cabin_classification_unlocked(root, "companion-a"))
                 git.assert_not_called()
+
+    def test_manifest_and_policy_readers_accept_only_the_canonical_format(self):
+        persona.create_cabin(self.home, "sample", lineage="fixture", at="2031-06-01")
+        persona.configure_policy(self.home, mode="global", global_persona="sample")
+        root = self.home / "personas"
+        cabin = json.loads((root / "sample" / "cabin.json").read_bytes())
+        policy = json.loads((root / "policy.json").read_bytes())
+        self.assertEqual(cabin["format"], "persona-cabin")
+        self.assertEqual(policy["format"], "persona-policy")
+        # Supply invalid synthetic input to each reader without rewriting the stored originals.
+        for doc, read, message in (
+            (cabin, lambda: persona._load_cabin_unlocked(root, "sample"), "corrupted persona cabin manifest"),
+            (policy, lambda: persona.get_policy(self.home), "invalid persona policy"),
+        ):
+            for bad in (doc["format"] + "-v1", "unknown-format"):
+                with self.subTest(expected=doc["format"], got=bad), patch.object(
+                    Path, "read_bytes", return_value=persona.stable({**doc, "format": bad}),
+                ), self.assertRaisesRegex(Invalid, message):
+                    read()
 
     def test_classification_precheck_rechecks_loaded_identity_and_level(self):
         persona.create_cabin(self.home, "companion-a", lineage="gemini-4",
@@ -438,7 +459,7 @@ class PersonaCabinTests(unittest.TestCase):
         root = self.home / "personas"
         cdir = root / "companion-a"
         metadata = cdir / persona.CLASSIFICATION_FILE
-        expected = {"format": persona.CLASSIFICATION_FORMAT,
+        expected = {"format": "persona-classification",
                     "persona_id": "companion-a", "level": "private"}
 
         def verify():
@@ -790,6 +811,7 @@ class PersonaCabinTests(unittest.TestCase):
         )
         self.assertEqual(exported["status"], "layer3_capture_ready")
         self.assertEqual(exported["attribution"], "persona:companion-a")
+        self.assertEqual(exported["capture_request"]["context"], "persona-perspective-duality")
 
         # Deliver the exported Layer-3 capture payload into the real objective Workspace Client:
         # verifies receipt lands in Layer 3 queue without bypassing Layer 2 verification!
@@ -929,6 +951,18 @@ class PersonaCabinTests(unittest.TestCase):
         )
         self.assertTrue(aud["audition_required"])
         self.assertEqual(len(aud["scenarios"]), 3)
+
+        cdir = self.home / "personas" / "companion-a"
+        manifest = json.loads((cdir / "cabin.json").read_bytes())
+        fields = ["companion-a", "gemini-4", "deepseek-v4", persona._read_git_head(cdir),
+                  manifest["self_core_file_sha256"], manifest["owner_wishes_file_sha256"]]
+        self.assertEqual(aud["ticket"], persona.sha(persona.stable(["persona-handover", *fields])))
+        for tag in ("persona-handover-v1", "unknown-format"):
+            with self.subTest(tag=tag), self.assertRaises(Stale):
+                persona.resolve_handover(
+                    self.home, "companion-a", ticket=persona.sha(persona.stable([tag, *fields])),
+                    decision="adopt", candidate_lineage="deepseek-v4", day="2031-06-02",
+                )
 
         # Mutating the cabin invalidates the old audition ticket (Stale).
         persona.set_owner_wishes(self.home, "companion-a", "保持真诚自在。", at="2031-06-02")
@@ -1260,11 +1294,12 @@ class PersonaCabinTests(unittest.TestCase):
             events = self._event_objects(cdir)
             h, = events.keys() - prior
             self.assertEqual(events[h]["after"], [prev])
-            self.assertEqual(events[h]["format"], "persona-event-v2")
+            self.assertEqual(events[h]["format"], "persona-event")
             self.assertEqual(events[h]["at"], stamp)
             prev = h
         root_ev = self._event_objects(cdir)[root]
         self.assertEqual(root_ev["after"], [])
+        self.assertEqual(root_ev["format"], "persona-event")
         self.assertEqual(len(self._event_objects(cdir)), 4)
         other_dir = other / "personas" / "mind"
         for source in (cdir / "events").glob("*.json"):
@@ -1315,11 +1350,13 @@ class PersonaCabinTests(unittest.TestCase):
         other_dir = self.home / "personas" / "other"
         root, = self._event_objects(cdir, kind="init")
         other_root, = self._event_objects(other_dir, kind="init")
-        ordinary = {"format": "persona-event-v2", "persona_id": "mind", "kind": "wishes",
+        ordinary = {"format": "persona-event", "persona_id": "mind", "kind": "wishes",
                     "at": "2031-06-03", "data": {"owner_wishes": "blue"}}
         for ev in (
             {**ordinary, "format": "persona-event-v1"},
             {**ordinary, "format": "persona-event-v1", "after": [root]},
+            {**ordinary, "format": "persona-event-v2", "after": [root]},
+            {**ordinary, "format": "unknown-format", "after": [root]},
             ordinary,
             {**ordinary, "after": []},
             {**ordinary, "after": [root, root]},
@@ -1331,7 +1368,7 @@ class PersonaCabinTests(unittest.TestCase):
             {**self._event_objects(cdir)[root], "after": [root]},
             {**self._event_objects(cdir)[root], "at": "2031-06-02"},
         ):
-            with self.subTest(kind=ev["kind"], after=ev.get("after")):
+            with self.subTest(kind=ev["kind"], format=ev["format"], after=ev.get("after")):
                 _, rel = self._write_synthetic_event(cdir, ev)
                 before = self._cabin_snapshot(cdir)
                 with self.assertRaises(Invalid):
@@ -1406,7 +1443,7 @@ class PersonaCabinTests(unittest.TestCase):
         cdir = self.home / "personas" / "mind"
         persona.record_interaction(self.home, "mind", self._birth_episode(stamp))
         _, bad_rel = self._write_synthetic_event(cdir, {
-            "format": "persona-event-v2", "persona_id": "mind", "kind": "wishes",
+            "format": "persona-event", "persona_id": "mind", "kind": "wishes",
             "at": stamp, "data": {"owner_wishes": "unverifiable"}, "after": ["f" * 64],
         })
         persona._git_cabin(cdir, "add", "--", bad_rel)
@@ -1571,7 +1608,7 @@ class PersonaCabinTests(unittest.TestCase):
             ("wake", {"lineage": "other", "carrier_model": "fixture"}, "wake lineage mismatch"),
         ):
             _, rel = self._write_synthetic_event(cdir, {
-                "format": "persona-event-v2", "persona_id": "mind", "kind": kind,
+                "format": "persona-event", "persona_id": "mind", "kind": kind,
                 "at": stamp, "after": [seal_hash], "data": data,
             })
             before = self._cabin_snapshot(cdir)
@@ -1590,7 +1627,7 @@ class PersonaCabinTests(unittest.TestCase):
              "reflect event lineage mismatch"),
         ):
             _, rel = self._write_synthetic_event(active, {
-                "format": "persona-event-v2", "persona_id": "active", "kind": kind,
+                "format": "persona-event", "persona_id": "active", "kind": kind,
                 "at": stamp, "after": [root], "data": data,
             })
             before = self._cabin_snapshot(active)
@@ -1604,7 +1641,7 @@ class PersonaCabinTests(unittest.TestCase):
         persona.create_cabin(self.home, "mind", lineage="fixture", at=stamp)
         cdir = self.home / "personas" / "mind"
         root, = self._event_objects(cdir)
-        event = {"format": "persona-event-v2", "persona_id": "mind", "kind": "record", "after": [root]}
+        event = {"format": "persona-event", "persona_id": "mind", "kind": "record", "after": [root]}
         for at, data, error in (
             ("2031-06-03T11:59:59Z", {"session_id": "fixture"}, "predates cabin birth"),
             ("2031-06-03", {"session_id": "fixture", "fluid": [
@@ -1899,7 +1936,7 @@ class PersonaCabinTests(unittest.TestCase):
                     result = actual_screen(payload, level)
                     if type(payload) is dict and payload.get("kind") in ("seal_dormant", "newborn_init"):
                         self.assertEqual(set(payload), {"format", "persona_id", "kind", "at", "after", "data"})
-                        self.assertEqual(payload["format"], "persona-event-v2")
+                        self.assertEqual(payload["format"], "persona-event")
                         self.assertEqual(payload["after"], [root] if payload["kind"] == "seal_dormant" else [])
                         observed.append(payload["kind"])
                         if payload["kind"] == refused_kind:
@@ -2082,14 +2119,14 @@ class PersonaCabinTests(unittest.TestCase):
                 self.assertEqual(self._cabin_snapshot(cdir), before)
                 _, tips = persona._persona_event_order(self._event_objects(cdir))
                 reflect_hash, _ = self._write_synthetic_event(cdir, {
-                    "format": "persona-event-v2", "persona_id": "mind",
+                    "format": "persona-event", "persona_id": "mind",
                     "kind": "reflect", "at": at, "after": tips, "data": data,
                 })
                 if name == "below":
                     # A later causal record would supply a second session and
                     # high resonance, but cannot retrospectively authorize this Reflect.
                     self._write_synthetic_event(cdir, {
-                        "format": "persona-event-v2", "persona_id": "mind",
+                        "format": "persona-event", "persona_id": "mind",
                         "kind": "record", "at": "2031-06-05", "after": [reflect_hash],
                         "data": {"session_id": "later-evidence",
                                  "fluid": [{"motif": "taste.rain", "statement": "我喜欢雨声。",
@@ -2123,7 +2160,7 @@ class PersonaCabinTests(unittest.TestCase):
                 self.assertEqual(self._cabin_snapshot(cdir), before)
                 root, = self._event_objects(cdir)
                 self._write_synthetic_event(cdir, {
-                    "format": "persona-event-v2", "persona_id": "mind",
+                    "format": "persona-event", "persona_id": "mind",
                     "kind": "reflect", "at": "2031-06-03", "after": [root],
                     "data": data,
                 })
@@ -2152,14 +2189,14 @@ class PersonaCabinTests(unittest.TestCase):
                         persona.apply_reflection(home, "mind", data, day="2031-06-04")
                     self.assertEqual(self._cabin_snapshot(cdir), before)
                     reflect, _ = self._write_synthetic_event(cdir, {
-                        "format": "persona-event-v2", "persona_id": "mind",
+                        "format": "persona-event", "persona_id": "mind",
                         "kind": "reflect", "at": "2031-06-04", "after": tips, "data": data,
                     })
                 else:
                     persona.apply_reflection(home, "mind", data, day="2031-06-04")
                     reflect, = self._event_objects(cdir, kind="reflect")
                 separate, _ = self._write_synthetic_event(cdir, {
-                    "format": "persona-event-v2", "persona_id": "mind",
+                    "format": "persona-event", "persona_id": "mind",
                     "kind": "record", "at": "2031-06-03", "after": tips,
                     "data": {"session_id": "sun-evidence",
                              "fluid": [{"motif": "taste.sun", "statement": "我喜欢阳光。",
