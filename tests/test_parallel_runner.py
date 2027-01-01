@@ -1,7 +1,7 @@
 """Unit tests for the stdlib parallel unittest runner."""
 
 from contextlib import redirect_stderr, redirect_stdout
-from io import StringIO
+from io import BytesIO, StringIO, TextIOWrapper
 import json
 import os
 from pathlib import Path
@@ -145,6 +145,73 @@ class ParallelRunnerTests(unittest.TestCase):
                     self.assertEqual(results[0]["reason"], "invalid_result")
                     self.assertEqual(Path(results[0]["file"]).name, "test_worker.py")
                     self.assertIn(expected, results[0]["output"])
+
+    def test_parent_display_preserves_encodable_text_and_worker_results(self):
+        root = Path("café_合成")
+        path = root / "test_好.py"
+        output = "café 成功\n下一行"
+        record = dict(file=path.as_posix(), output=output, ok=True, complete=True,
+                      returncode=0, ran=2, skipped=1, reason=None, elapsed=1.0)
+        for encoding, verbose in (("cp1252", True), ("ascii", False), ("utf-8", True)):
+            with self.subTest(encoding=encoding, verbose=verbose):
+                data = BytesIO()
+                with (TextIOWrapper(data, encoding=encoding, errors="strict", newline="\n") as out,
+                      redirect_stdout(out),
+                      patch.object(runner, "discover_test_files", return_value=[path]),
+                      patch.object(runner, "run_one_file", return_value=record),
+                      patch.object(runner.time, "monotonic", return_value=0)):
+                    code, results = runner.run_all(root, workers=1, verbose=verbose)
+                    expected = (f"Running 1 test files under {root} with 1 workers...\n"
+                                f"[PASS] {path.as_posix()} (2 tests, skipped=1, 1.0s)\n"
+                                + (output + "\n" if verbose else "")
+                                + "\nSummary: 1/1 files passed, 2 tests ran, 1 skipped "
+                                  "in 0.0s wall (1.0s cumulative).\n")
+                    self.assertEqual(data.getvalue(), expected.encode(encoding, "backslashreplace"))
+                self.assertEqual(code, 0)
+                self.assertEqual([r["output"] for r in results], [output])
+
+    def test_strict_stderr_reports_complete_and_incomplete_without_mutation(self):
+        paths = [Path("test_失败.py"), Path("test_超时.py")]
+        records = {
+            paths[0]: dict(file=paths[0].as_posix(), output="café 诊断", ok=False, complete=True,
+                           returncode=1, ran=3, skipped=1, reason="test_failed", elapsed=1.0),
+            paths[1]: dict(file=paths[1].as_posix(), output="超时", ok=False, complete=False,
+                           returncode=None, ran=0, skipped=0, reason="timeout", elapsed=2.0),
+        }
+        data, out = BytesIO(), StringIO()
+        with (TextIOWrapper(data, encoding="cp1252", errors="strict", newline="\n") as err,
+              redirect_stderr(err), redirect_stdout(out),
+              patch.object(runner, "discover_test_files", return_value=paths),
+              patch.object(runner, "run_one_file", side_effect=lambda p, *a, **kw: records[p])):
+            code, results = runner.run_all(Path("."), workers=2)
+            err.flush()
+            expected = ("\n=== FAILED TEST FILES ===\n"
+                        "\n--- test_失败.py (exit=1, ran=3, reason=test_failed) ---\ncafé 诊断\n"
+                        "\n--- test_超时.py (exit=None, ran=unknown, reason=timeout) ---\n超时\n")
+            self.assertEqual(data.getvalue(), expected.encode("cp1252", "backslashreplace"))
+        self.assertEqual(code, 1)
+        self.assertEqual({r["file"]: r["output"] for r in results},
+                         {paths[0].as_posix(): "café 诊断", paths[1].as_posix(): "超时"})
+        self.assertIn("0/2 files passed, 3 tests ran, 1 skipped (verified final counts only)",
+                      out.getvalue())
+        self.assertIn("Incomplete files (unknown counts): 1.", out.getvalue())
+
+    def test_empty_discovery_on_strict_stream_and_unrelated_io_errors(self):
+        root = Path("空")
+        data = BytesIO()
+        with (patch.object(runner, "discover_test_files", return_value=[]),
+              TextIOWrapper(data, encoding="ascii", errors="strict", newline="\n") as err,
+              redirect_stderr(err)):
+            self.assertEqual(runner.run_all(root), (1, []))
+            err.flush()
+            self.assertEqual(data.getvalue(), b"No test files matching 'test*.py' found under \\u7a7a\n")
+        for error in (OSError("synthetic I/O error"), BrokenPipeError("synthetic closed pipe")):
+            with (self.subTest(error=type(error)), patch("sys.stderr") as err,
+                  patch.object(runner, "discover_test_files", return_value=[])):
+                err.write.side_effect = error
+                with self.assertRaises(type(error)) as failure:
+                    runner.run_all(root)
+                self.assertIs(failure.exception, error)
 
     @staticmethod
     def _successful_worker(cmd, stream):
