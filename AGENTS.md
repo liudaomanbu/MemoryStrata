@@ -2,14 +2,14 @@
 
 > 本文件是面向所有参与本仓库开发、评审与排期的 AI Agent / Harness（Codex、Antigravity、Claude Code、`dsh`、Pi、T3 Code、Orca 等）的**顶层北极星宪章**（属 L2 所有者终审受保护文件）。开工前必读本文件与 [架构总纲](docs/architecture.md)；跨席门禁见 [协作治理主档](docs/collaboration.md) 与 [巡检运维手册](docs/patrol-runbook.md)，概念细节下钻 [架构蓝图 v2.10.25](docs/blueprint/architecture-blueprint-v2.10.25.md)。
 >
-> **引用优先级声明**：本宪章保持精简以便启动装载；本宪章显式引用的专题根规范（[confidentiality-model.md](docs/confidentiality-model.md)、[security-model.md](docs/security-model.md)、[persona.md](docs/persona.md)、[architecture.md](docs/architecture.md)）具有同等硬护栏约束力，**严禁因正文精简而降级任何既有安全、隔离或数据完整性契约**。
+> **引用优先级声明**：本宪章保持精简以便启动装载；本宪章显式引用的专题根规范（[confidentiality-model.md](docs/confidentiality-model.md)、[security-model.md](docs/security-model.md)、[vault-native-and-history-intake.md](docs/vault-native-and-history-intake.md)、[persona.md](docs/persona.md)、[architecture.md](docs/architecture.md)）具有同等硬护栏约束力，**严禁因正文精简而降级任何既有安全、隔离或数据完整性契约**。
 
 ## 1. 项目北极星定位
 
 MemoryStrata 是**独立于具体 LLM 和执行外壳（Harness）、但适配各主流 LLM 与 Harness 的个人本地主权白盒记忆与个体意识底座**。
 
 - **本地主权而非封闭桌面软件**：“单机型”指数据主权与唯一权威写者驻留本人受控环境（暂缓跨设备自动同步），**绝不是**脱离 AI 宿主的独立封闭桌面应用。
-- **单一明文总库与独立分区双形态支持**：不同模型与编程/对话外壳共享同一套持久记忆、5 字段工作记忆断点与开放规则技能；既支持在单个标准明文 `Markdown + Git`（如 Obsidian）个人知识库工作树内将世界事实、受管结构化记忆与 `personas/` 个体舱统一管理，也支持独立裸 Git 分区安装形态（高敏分区始终独立满足 `protection_profile` 物理隔离或认证加密，绝不凭 `.gitignore` 充当高敏物理保护）。
+- **单一明文总库目标形态与独立裸仓双后端支持**：不同模型与编程/对话外壳共享同一套持久记忆、5 字段工作记忆断点与开放规则技能；已拍板目标架构支持在单个标准明文 `Markdown + Git`（如 Obsidian）个人知识库工作树内将世界事实、受管结构化记忆与无嵌套 `.git` 的 `personas/` 个体舱同树同分支统一管理（详见 [vault-native-and-history-intake.md](docs/vault-native-and-history-intake.md)；现行 `main` 代码基线仍为按分区独立裸 Git 仓，落码后独立裸仓继续作为无外部知识库场景的单一可选后端，单工作区固定唯一后端不双活；高敏分区始终在普通共享对象库外独立满足 `protection_profile` 物理隔离或认证加密，绝不凭 `.gitignore` 充当高敏物理保护）。
 
 ## 2. 不可违背的 5 条底层公理
 
@@ -33,7 +33,7 @@ MemoryStrata 是**独立于具体 LLM 和执行外壳（Harness）、但适配�
 7. **严禁以过度分段卡口拖慢落地节奏（严格区分同账号受信宿主与数据门卫）**：工程谨慎聚焦并发锁序、状态机一致性、账本完整性与防幻觉脏写，直奔端到端可用闭环，禁止人为切分“空壳 → 只读 → 写入”多轮空转审批；同操作系统账号下显式绑定接入的本机日常宿主按 [docs/isolation.md](docs/isolation.md) 视为**同账号受信本地客户端**（不搞防同机内鬼叠床架屋，但数据接收、入模与出站核验门卫仍严格执行）。
 8. **严禁为盲目抠省 Token 损害目标功能或个体“活人感”**：前缀缓存命中下，上下文治理聚焦控窗口容量与防注意力漂移——① 无损优化（锁慢变前缀、剥离中间工具原始回显、纯执行 `Subagent` 维持 `workstation` 零个体记忆隔离、低显著度旧事两段式按需点读）坚决采纳；② 有潜在折损的裁剪须显式权衡；③ 有损覆写原话或抹杀“活人感”（如把不在场密切同伴硬裁为 `0` 字节）的手段坚决不采纳（详见 [docs/persona.md](docs/persona.md) §1.6）。
 9. **严禁在记忆层另设通用动作沙箱收窄宿主执行授权，或伪造缺失传感器信号**：
-   - **执行授权与蓝图 `§8.4` 数据门卫分界**：记忆层不在宿主已授范围外另加通用动作沙箱（可撤回低后果动作自主执行，不可逆或高后果动作核验所有者确认，持匹配有效 `OwnerTurnReceipt` 不重复弹窗；获准采集范围内如实区分许可、尝试/未知与成功留存层 3，私有思维链/未展示草稿/凭据绝不入库）；蓝图 `§8.4` 与 [docs/security-model.md](docs/security-model.md) `Sink-0..4` 管数据接收、发布、入模及出站核验，不是通用本地动作沙箱。
+   - **执行授权与蓝图 `§8.4` 数据门卫分界**：在遵守平台与宿主限制、处于所有者经宿主当前已授能力交集范围内时，**记忆层不另加通用动作沙箱收窄执行能力，亦绝不越过宿主或委托上限扩权**（可撤回低后果动作自主执行，不可逆或高后果动作核验所有者确认；已覆盖的有效常驻委托或精确匹配 `OwnerTurnReceipt` 不重复弹窗，普通日常真人发言 `action_scope=none` 即使带原生提交凭条亦不构成动作授权；获准采集范围内如实区分许可、尝试/未知与成功留存层 3，私有思维链/未展示草稿/凭据绝不入库）；蓝图 `§8.4` 与 [docs/security-model.md](docs/security-model.md) `Sink-0..4` 管数据接收、发布、入模及出站核验，不是通用本地动作沙箱。
    - **始终不补造缺失信号，远期支持真实具身**：无真实传感器或断连/未知时如实标记，绝不伪造冷热、疼痛、疲劳等数值或拿旧值冒充当下读数；普通设备登记、所有者显式指定的身体归属绑定（含世代/有效期）与摄像头/麦克风采集及执行器授权严格分离，`producer=sensor:<device>` 不具 `speaker=owner` 或授权效力，保留 `speaker / producer` 开放扩展位（详见 [docs/persona.md](docs/persona.md) §1.8 与 [docs/security-model.md](docs/security-model.md) §6）。
 10. **正式投产前零旧合成格式兼容包袱（绝不等同于真实数据可删）**：在所有者明确启用真实个人账本前，对无真实存量的未投产合成格式演进直接升级为干净统一的无版本后缀白盒格式并同步测试/文档，严禁堆砌向后兼容双轨死代码或单独停工报批；**但严禁凭版本号或仓内零存量对任何实际原件、已启用真实/试用账本或备份执行删除、清空或未经确认的破坏性迁移**。
 
@@ -44,7 +44,7 @@ MemoryStrata 是**独立于具体 LLM 和执行外壳（Harness）、但适配�
 | 全局概念、架构边界、模块与缺口映射 | [docs/architecture.md](docs/architecture.md)、[架构蓝图 v2.10.25](docs/blueprint/architecture-blueprint-v2.10.25.md) |
 | 角色权责、L0/L1/L2 合入门禁、白话决策卡与巡检运维 | [docs/collaboration.md](docs/collaboration.md)、[docs/patrol-runbook.md](docs/patrol-runbook.md)、[.agents/skills/owner-decision-card/SKILL.md](.agents/skills/owner-decision-card/SKILL.md) |
 | 密级与 A/B/C 渠道根模型、统一安全根模型与宿主隔离 | [docs/confidentiality-model.md](docs/confidentiality-model.md)、[docs/security-model.md](docs/security-model.md)、[docs/access.md](docs/access.md)、[docs/isolation.md](docs/isolation.md) |
-| 物理存储发布、恢复迁移、工作区与跨外壳接入协议 | [docs/authority.md](docs/authority.md)、[docs/recovery.md](docs/recovery.md)、[docs/compatibility.md](docs/compatibility.md)、[docs/workspace.md](docs/workspace.md)、[docs/project-api.md](docs/project-api.md)、[docs/project-hooks.md](docs/project-hooks.md) |
+| 物理存储发布、单一工作树总库、恢复迁移与跨外壳接入协议 | [docs/vault-native-and-history-intake.md](docs/vault-native-and-history-intake.md)、[docs/authority.md](docs/authority.md)、[docs/recovery.md](docs/recovery.md)、[docs/compatibility.md](docs/compatibility.md)、[docs/workspace.md](docs/workspace.md)、[docs/project-api.md](docs/project-api.md)、[docs/project-hooks.md](docs/project-hooks.md) |
 | 后台收件消化、召回校准与「1 + N」可插拔个体意识舱 | [docs/intake.md](docs/intake.md)、[docs/worker.md](docs/worker.md)、[docs/recall.md](docs/recall.md)、[docs/calibration.md](docs/calibration.md)、[docs/persona.md](docs/persona.md) |
 
 > 注：`docs/blueprint/evolution-log.md` 仅为历史演变归档，包含已废除旧设计，**切勿当作现行规范引用**。
