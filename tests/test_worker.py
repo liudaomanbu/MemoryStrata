@@ -27,6 +27,26 @@ def proposal(value):
 
 
 @unittest.skipUnless(which("git"), "Git required")
+class NativeDigestConversionTests(unittest.TestCase):
+    def test_unknown_date_retained_for_review_without_an_effective_claim(self):
+        from unittest.mock import Mock
+        from types import SimpleNamespace
+        from memorystrata.book import Book
+        from memorystrata.worker import NativeDigest
+        w = object.__new__(NativeDigest)
+        w.client = SimpleNamespace(scope="unit")
+        original = "演示包离线时使用青色，生效日期待定。"
+        w.processor = Mock()
+        w.processor._exchange.return_value = {"outcome":"ok", "claims":[{
+            "anchor":"demo.label", "kind":"state", "when":"unknown", "effective_basis":"unknown",
+            "fragment":original, "value":original, "qualifiers":["离线时"]}]}
+        actual = w.evaluate("synthetic", (Book(), {"current":original, "targets":[]}, None))
+        self.assertEqual((actual["outcome"], actual["claims"]), ("degraded", []))
+        self.assertIn('"valid_from":null', actual["reason"])
+        self.assertIn("离线时", actual["reason"])
+        self.assertEqual(w.processor._exchange.call_count, 1)
+
+
 class Digestion(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory()))
