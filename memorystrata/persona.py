@@ -41,10 +41,12 @@ from .ledger import day as valid_day, effective_time, ids, instant
 from .security import ORDER, highest, rank, screen
 from .wire import Invalid, Stale, require, sha
 
-CABIN_FORMAT = "persona-cabin-v1"
-EVENT_FORMAT = "persona-event-v2"
-POLICY_FORMAT = "persona-policy-v1"
-CLASSIFICATION_FORMAT = "persona-classification-v1"
+CABIN_FORMAT = "persona-cabin"
+EVENT_FORMAT = "persona-event"
+POLICY_FORMAT = "persona-policy"
+CLASSIFICATION_FORMAT = "persona-classification"
+PERSPECTIVE_CONTEXT = "persona-perspective-duality"
+HANDOVER_CONTEXT = "persona-handover"
 CLASSIFICATION_FILE = "classification.json"
 MAX_CLASSIFICATION_BYTES = 512
 MAX_EVENT_BYTES = 8 * 1024 * 1024  # Serialized UTF-8 event, including the trailing LF.
@@ -2117,7 +2119,7 @@ def export_objective_experience(home: Path | str, persona_id: str, payload: dict
             "capture_request": {
                 "action": "capture",
                 "id": export_id,
-                "context": "persona-perspective-duality-v1",
+                "context": PERSPECTIVE_CONTEXT,
                 "text": formatted,
             },
         }
@@ -2157,7 +2159,7 @@ def prepare_handover_audition(
                 "audition_required": False,
             }
         ticket = sha(stable([
-            "persona-handover-v1",
+            HANDOVER_CONTEXT,
             persona_id,
             cabin["active_lineage"],
             candidate_lineage,
@@ -2217,7 +2219,7 @@ def resolve_handover(
         require(candidate_lineage != cabin["active_lineage"],
                 "candidate_lineage matches active_lineage; cross-lineage handover not needed")
         expected_ticket = sha(stable([
-            "persona-handover-v1",
+            HANDOVER_CONTEXT,
             persona_id,
             cabin["active_lineage"],
             candidate_lineage,
