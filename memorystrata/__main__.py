@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 
 from . import __version__, authority
 from .ledger import Invalid, replay
-from .wire import ORDER, decode, encode, require, sha
+from .wire import project_policy, ORDER, decode, encode, require, sha
 
 MAX_INPUT = 64 * 1024 * 1024
 
@@ -181,7 +181,7 @@ def _run(args):
         return store.restore(path, read_file(args.input))
     if cmd == "apply":
         mutation = decode(read_file(args.input))
-        require(type(mutation) is dict and mutation.get("policy") != "project-v1",
+        require(type(mutation) is dict and not project_policy(mutation.get("policy")),
                 "use the project intake boundary")
         return store.commit(path, mutation)
     if cmd == "export":

@@ -516,8 +516,15 @@ class WorkspaceTests(unittest.TestCase):
         prior = [req]+receipt("a", "A")+[review("a", ["a"])]
         later = receipt("b", "B", when="2032-01-02", day=2)
         done = task("finish", "completed", "begin", confirm=True, day=2)
-        # The old format allowed publishing finish with a historical value.
-        snapshot, _, _ = reconstruct("private", prior+later+[done])
+        # Complete the task with reviewed day-level evidence through the
+        # current writer, then receive later unreviewed competing evidence.
+        store = self.w.broker.stores["private"]
+        self.w.owner("private", prior+[done], expected=0)
+        self.w.owner("private", later, expected=len(prior)+1)
+        recorded = store.read()
+        self.assertNotIn("acceptance_clock", recorded.events["finish"]["data"])
+        snapshot, _, _ = reconstruct("private", [recorded.events[e["id"]]
+                                                   for e in prior+[done]+later])
         contents = package(snapshot)
         clean, _, b = read_snapshot(unpackage(contents))
         self.assertEqual(package(clean), contents)

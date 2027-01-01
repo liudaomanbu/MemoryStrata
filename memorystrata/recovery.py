@@ -10,7 +10,7 @@ from time import perf_counter
 from . import authority
 from .book import exact, names
 from .git_bridge import REF, _git, _verified_archive, archive_bytes
-from .journal import parse, read_snapshot, recovery_packet, stable
+from .journal import parse, read_snapshot, recovery_packet, stable, verified_journal
 from .security import ORDER, protected, utc
 from .wire import Invalid, require, sha
 from .workspace import Workspace, atomic, locked, validate_config
@@ -105,7 +105,7 @@ class Kit:
             require(broker.floors.keys() <= broker.stores.keys(), "incomplete workspace")
             stamp = {}
             version = catalog["generation"]+1
-            plan = {"format": "workspace-1", "vault": workspace.identity, "generation": version,
+            plan = {"format": "workspace", "vault": workspace.identity, "generation": version,
                     "date": utc(), "identity": token_hex(16), "files": {}, "levels": {}}
             data = {}
             for level, store in broker.stores.items():
@@ -156,7 +156,7 @@ class Kit:
         key, catalog = self._read()
         plan = _read(key, src/"manifest")
         require(catalog["latest"] == sha(stable(plan)) and plan["vault"] == catalog["vault"]
-                and plan["format"] == "workspace-1", "old, revoked or unrelated backup")
+                and plan["format"] == "workspace", "old, revoked or unrelated backup")
         if ordinary_only:
             require(set(plan["levels"]) == {"private"} and set(plan["files"]) == {"policy", "private"},
                     "preflight requires an ordinary private backup")
@@ -176,8 +176,8 @@ class Kit:
         validate_config(cfg)
         require(set(parts) == set(plan["levels"]) == set(cfg["levels"]), "incomplete partition set")
         for level, packet in parts.items():
-            obj = packet["journal"]
-            require(obj["level"] == level and sha(stable(obj)) == packet["sha256"]
+            obj = verified_journal(packet)
+            require(obj["level"] == level
                     and len(obj["events"]) == plan["levels"][level]["count"]
                     and _sign(key, obj["events"]) == plan["levels"][level]["prefix"],
                     "event package mismatch")
@@ -260,7 +260,7 @@ class Kit:
                     if event["scope"] not in scopes and event["op"] != "signal":
                         kept.append(event)
                 store = fresh.broker.stores[level]
-                store._recover_empty(kept, filtered=True)
+                store._recover_empty(kept)
                 floors[level] = store.read().version
             # Retire all admitted backups in this kit before allowing use
             # of the clean copy. Uncontrolled copies remain a human concern.

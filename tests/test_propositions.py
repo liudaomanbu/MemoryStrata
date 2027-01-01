@@ -61,7 +61,13 @@ def legacy():
 
 class PropositionContract(unittest.TestCase):
     def test_coexist_revision_and_original_only_full_reconstruction(self):
-        start = legacy()
+        from memorystrata.journal import attestation
+
+        start = []
+        for row in legacy():
+            if row["op"] == "review":
+                row["data"]["attestation"] = attestation(reconstruct("private", start)[2], row, "private")
+            start.append(row)
         base, _, before = reconstruct("private", start)
         rows = start + [pattern("one-r1", "one"),
                         pattern("two-r1", "two", patch={"statement": {"receipt": "original",

@@ -7,7 +7,7 @@ from .wire import require
 
 PHASES = ("exploring", "planned", "active", "awaiting_evidence", "paused", "completed", "dropped")
 TERMINAL = ("completed", "dropped")
-EXACT_ACCEPTANCE = "utc-second-v1"
+EXACT_ACCEPTANCE = "utc-second"
 
 
 def validate_report(data):
@@ -70,15 +70,13 @@ def update(book, uid, scope, data, *, publish=False):
     if phase == "awaiting_evidence":
         require(task["requirements"], "name the expected evidence")
     modern_clock = "acceptance_clock" in data
-    if modern_clock or (publish and uses_exact_acceptance(book, scope, data)):
+    if modern_clock or uses_exact_acceptance(book, scope, data):
         require(data.get("acceptance_clock") == EXACT_ACCEPTANCE and uses_exact_acceptance(book, scope, data),
                 "invalid task acceptance clock")
     if phase == "completed":
         require(data.get("confirm") is True, "a milestone does not complete the task")
         at = book.events[uid]["at"]
-        # Older events keep their original date-only replay. New precise
-        # acceptances are pinned to the actual publication second, not to a
-        # date supplied by the tool caller. Date-only dependencies stay coarse.
+        # New writes and replay use the same exact evidence boundary.
         require(not missing(book, task, at[:10], for_use=publish or modern_clock,
                             observed_at=at[:19]+"Z" if modern_clock else None),
                 "acceptance criteria not met")
@@ -161,7 +159,7 @@ def _round_view(workspace, parent, task):
     # The public event ID identifies the original, not a grant, side table or
     # newly parsed payload. Same-named tasks reopened in a later generation
     # cannot receive conclusions from an earlier generation.
-    identity = ["work-round-v1", parent.scope, parent.level, parent.task, loop["generation"], task]
+    identity = ["work-round", parent.scope, parent.level, parent.task, loop["generation"], task]
     opening = "round-" + digest(identity)[:56]
     return book.version, loop, book.tasks.get((parent.scope, task)), opening
 
@@ -196,7 +194,7 @@ def prepare_round_finish(workspace, parent, task, *, event, phase, reason, confi
     if conclusion is not None:
         require(text(conclusion) and loop["phase"] not in TERMINAL,
                 "explicit milestone and nonterminal parent required")
-        uid = "stage-" + digest(["round-stage-v1", opening, event])[:56]
+        uid = "stage-" + digest(["round-stage", opening, event])[:56]
         require(uid != event, "milestone and round must have distinct event IDs")
         # Same-phase task receipts are already supported by the ledger and
         # loops.phase_intervals. Do not transition, reopen, confirm or attach evidence.
