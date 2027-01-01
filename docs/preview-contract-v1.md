@@ -1,4 +1,4 @@
-# 预览契约：memorystrata.p12/1
+# 预览契约：memorystrata.p12
 
 > 本页保留旧版底层回放与迁移试验背景，不是当前项目入口的说明。正式工作区默认使用 Markdown + Git；运行中的项目操作见[项目接口](project-api.md)。
 
@@ -6,7 +6,7 @@
 
 ## 1. 交换包和字段
 
-`{snapshot, sha256}` 是一个 UTF-8 JSON 对象，不是 JSONL，也不是 Git commit。快照为 `format`（固定 `memorystrata.p12/1`）、`level`（预览中的 `private` 或 `sensitive`）及可省略的有序 `history`。历史中一项就是一次逻辑发布的 `{request, receipt}`。空历史相当于第 0 版。
+`{snapshot, sha256}` 是一个 UTF-8 JSON 对象，不是 JSONL，也不是 Git commit。快照为 `format`（固定 `memorystrata.p12`）、`level`（预览中的 `private` 或 `sensitive`）及可省略的有序 `history`。历史中一项就是一次逻辑发布的 `{request, receipt}`。空历史相当于第 0 版。
 
 | 对象 | 必填字段 | 可选字段及说明 |
 | --- | --- | --- |
@@ -49,7 +49,7 @@
 
 ## 4. 兼容性边界与复测
 
-- 已发布的 v1 向量和规范包校验值必须继续可读。整个记录或其他对象的未知核心字段，以及未知 `format`，目前拒绝。没有未经验证的降级；如果将来要改变含义或格式，另定版本和转换测试。
+- 当前合成向量与规范包校验值可重复核对；不读取已废弃的旧合成格式。整个记录或其他对象的未知核心字段，以及未知 `format`，目前拒绝。没有未经验证的降级；如果将来要改变含义或格式，另定版本和转换测试。
 - `record.extensions` 是专用不解释的扩展容器。非空扩展对象在两种载体往返；嵌套 JSON、数组顺序、精确数字词法（如 `1e+02`、`-0`、超出原生精确范围的整数）保留，扩展对象第一层按键排序。不承诺保留输入 JSON 的空白或字符串转义写法。包括扩展在内的重复键（含只差大小写）和非法 UTF-8 JSON 不接受。正文不同于 JSON 序列化：测试会核对 Markdown 换行和字节。
 - **未实现或未定案**：完整记忆原语、综合页/导览层、来源或模型可靠性参数、权重、各作用域转正阈值、跨级链接及鉴权、生产清除/恢复、真正增量索引、正式的长期源布局、适配器 API 及 schema。SQLite 是此 CLI 的试跑默认；不代表生产存储选型。仓库中的 [应用内隔离演示](isolation.md) 不等于 OS 隔离。
 
@@ -64,7 +64,7 @@ python3 -m memorystrata demo --git
 
 ## 5. 项目日志的可选原语：独立命题与综合页
 
-这是同一项目 Git 账本上的两个显式事件，不是新库、另一个应用或一种 v1 迁移。由本地受信操作员通过现有 `project admin` 的 `submit` 写入，`receipt` 可按事件 ID 复核原始提交。旧的 `assess.kind=pattern` 继续按历史槽位重放，**不静默改义**。已发布 v1 向量、原子状态的双时序和点事件不变。旧版本对不认识的新项目事件不会重建为已确认事实。未增加 MCP 工具、身份认证或生产环境验收。
+这是同一项目 Git 账本上的两个显式事件，不是新库、另一个应用或一种 v1 迁移。由本地受信操作员通过现有 `project admin` 的 `submit` 写入，`receipt` 可按事件 ID 复核原始提交。旧的 `assess.kind=pattern` 继续按历史槽位重放，**不静默改义**。当前合成向量覆盖原子状态的双时序和点事件。旧版本对不认识的新项目事件不会重建为已确认事实。未增加 MCP 工具、身份认证或生产环境验收。
 
 - **`pattern-revision`**：`pattern` 是作用域内稳定逻辑 ID，不是现实状态的锚点；`previous` 必须是前一修订事件 ID（首次为 `null`）。`patch.statement` 是一个 `{receipt,fragment}`；`conditions` 和 `exceptions` 是这种引用的列表。只替换提交的字段，未提交字段照旧，因此补例外不会抹去条件；显式传空列表才清空该字段。每次变动的 `basis` 也必须是本作用域已处理、可用的原件原文片段。维护初次记录和最后修订时间，无虚构的现实起止日期，可并存多条命题。层 3 原件保留每次补充、更正、退池与撤回。
 - **确权**：`status` 为 `candidate / accepted / retracted`。人工终审须附 `decision={actor,reason,snapshot}`；`snapshot` 必须精确包含此次 `pattern,previous,status,fields,basis`（`fields` 是补丁应用后的完整陈述、全部条件与例外及其原文引用）。受人工终审保护的版本即便只改一条例外或退池也须重新明确复核；模型不能撤销该决定。这里沿用受信操作员入口，不把 `actor` 字符串当作身份凭据。

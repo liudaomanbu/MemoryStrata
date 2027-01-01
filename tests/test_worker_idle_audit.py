@@ -277,7 +277,8 @@ class IdleAudit(unittest.TestCase):
         pin = self.read()["pin"]
         self.settle("ready-sample")
         self.w.owner("private", [{"id": "change", "scope": SCOPE, "at": utc(), "op": "capture",
-                                 "data": {"origin": "local", "edition": "v1", "targets": [FIELD],
+                                 "data": {"origin": "local", "edition": self.c.session.profile.edition,
+                                          "targets": [FIELD],
                                           "text": f"remember {DAY} {FIELD}: fictional green"}}],
                      expected=self.book().version)
         before = self.book().version

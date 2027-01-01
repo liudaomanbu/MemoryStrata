@@ -9,7 +9,7 @@ from io import BytesIO
 import re
 
 from .wire import (
-    FORMAT, OWNER_REVIEW_FORMAT, LEVELS, Invalid, Reuse, Stale, canonical, decode, digest, encode,
+    FORMAT, OWNER_REVIEW_FORMAT, REJECTION_FORMAT, project_policy, LEVELS, Invalid, Reuse, Stale, canonical, decode, digest, encode,
     receipt, require, sha,
 )
 
@@ -194,7 +194,7 @@ class Ledger:
         event = decode(attachment(source))
         detail = event.get("data") if isinstance(event, dict) else None
         proof = detail.get("attestation") if isinstance(detail, dict) else None
-        if not isinstance(proof, dict) or proof.get("format") != "rejection-1":
+        if not isinstance(proof, dict) or proof.get("format") != REJECTION_FORMAT:
             return False
         if (current.get("status") != "ready" or current.get("value") != new.get("value")
                 or "selected" not in proof or not isinstance(proof.get("sources"), list)):
@@ -267,7 +267,7 @@ class Ledger:
         # snapshot writers reuse them for the enclosing manifest, not raw blobs.
         if m["base"] != self.version:
             raise Stale("base version is stale")
-        project = m["policy"] == "project-v1"
+        project = project_policy(m["policy"])
         require(self.project is None or self.project == project, "cannot mix project and legacy streams")
         self.project = project
         t = instant(m["published_at"])

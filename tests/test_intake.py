@@ -64,6 +64,19 @@ class Import(unittest.TestCase):
         cfg.update(levels=["sensitive"], scopes={"unit": "sensitive"}, admitted=True)
         return Workspace.create(self.root/"protected", cfg)
 
+    def test_explicit_source_edition_is_not_relabelled_as_the_default(self):
+        self.file.write_text("Fictional reference edition.", encoding="utf-8")
+        args = dict(path=self.file, external="edition-check")
+        default = intake(self.w, "unit", **args)
+        explicit_default = intake(self.w, "unit", **args, edition="default")
+        external = intake(self.w, "unit", **args, edition="v1")
+        self.assertEqual(default, explicit_default)
+        self.assertNotEqual(default["approve"], external["approve"])
+        for options, preview in (({}, default), ({"edition": "v1"}, external)):
+            ack = intake(self.w, "unit", **args, **options, approve=preview["approve"])
+            raw = self.w.broker.stores["private"].read().raw[ack["receipt"]]
+            self.assertEqual(raw["edition"], preview["edition"])
+
     def test_utf8_selection_checksum_and_retries(self):
         self.file.write_bytes("测试\r\n保留换行".encode())
         args = dict(path=self.file, external="article")

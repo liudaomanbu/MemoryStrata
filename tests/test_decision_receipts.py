@@ -88,18 +88,33 @@ class ReviewReceipts(unittest.TestCase):
         also.commit(receipt("a", "A")+receipt("copy", "A")+[review("a", ["a", "copy"]), remove])
         self.assertEqual(answer(also.read())["value"], "A")
 
-    def test_legacy_projection_stays_replayable_but_no_old_answer_escapes(self):
+    def test_legacy_projection_is_rejected_and_current_answer_needs_support(self):
         events = receipt("a", "A")+[review("a", ["a"])]+receipt("other", "A")
         remove = event("withdraw", "withdraw", actor="owner", reason="misread", claims=["a"])
-        snap = reconstruct("private", events+[remove])[0]
-        authority.restore(self.root/"prior.git", package(snap))
-        old = Journal(self.root/"prior.git")
-        book = old.read()
-        self.assertEqual(book.cards["unit", "channel", DAY]["status"], "ready")
+        prior = self.root/"prior.git"
+        with self.assertRaisesRegex(Invalid, "missing review receipt"):
+            snap = reconstruct("private", events+[remove])[0]
+            authority.restore(prior, package(snap))
+        self.assertFalse(prior.exists())
+
+        # The current writer provides the review receipt; reconstruction
+        # preserves it and the reviewed-support boundary after withdrawal.
+        self.journal.commit(events)
+        self.assertEqual(self.journal.read().cards["unit", "channel", DAY]["status"], "ready")
+        self.journal.commit([remove])
+        recorded = self.journal.read()
+        replay_events = [recorded.events[e["id"]] for e in events+[remove]]
+        snap = reconstruct("private", replay_events)[0]
+        authority.restore(prior, package(snap))
+        restored = Journal(prior)
+        book = restored.read()
+        self.assertEqual(book.cards["unit", "channel", DAY]["status"], "disputed")
+        self.assertIn("review_support_withdrawn", book.cards["unit", "channel", DAY]["causes"])
         self.assertEqual(answer(book)["status"], "disputed")
-        self.assertNotIn("attestation", book.events["review"]["data"])
-        old.commit([review("other", ["a", "other"], uid="new")])
-        self.assertEqual(answer(old.read())["status"], "ready")
+        self.assertEqual(book.events["review"]["data"]["attestation"],
+                         recorded.events["review"]["data"]["attestation"])
+        restored.commit([review("other", ["a", "other"], uid="new")])
+        self.assertEqual(answer(restored.read())["status"], "ready")
 
     def test_rejection_records_no_choice(self):
         self.journal.commit(receipt("a", "A")+[review(None, ["a"])])

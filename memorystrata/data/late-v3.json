@@ -1,6 +1,6 @@
 {
   "snapshot": {
-    "format": "memorystrata.p12/1",
+    "format": "memorystrata.p12",
     "level": "private",
     "history": [
       {
@@ -9,13 +9,13 @@
           "base": 0,
           "level": "private",
           "published_at": "2031-03-01T10:00:00Z",
-          "policy": "synthetic-v1",
+          "policy": "synthetic",
           "sources": [
             {
               "receipt_id": "r-a",
               "seq": 1,
               "origin": "dispatch",
-              "edition": "v1",
+              "edition": "default",
               "issued": "unknown",
               "received": "2031-03-01T10:00:00Z",
               "sha256": "8027ab286d0c481fd4d05024905de599b36511272e416d2ccb4cc128080dbd1a",
@@ -56,7 +56,7 @@
           "operation_id": "o-1",
           "version": 1,
           "previous_receipt_sha256": "",
-          "payload_sha256": "785b8b4eeb6042838a69dfba4778899e5e21b16e44c7f4662d4ba156a0e84236",
+          "payload_sha256": "880c91326ce9d20e41d8bb70b6d070aa490823c4b36ab4031787c3670f95441c",
           "affected": [
             "record:a@1",
             "scan",
@@ -70,13 +70,13 @@
           "base": 1,
           "level": "private",
           "published_at": "2031-03-08T10:00:00Z",
-          "policy": "synthetic-v1",
+          "policy": "synthetic",
           "sources": [
             {
               "receipt_id": "r-c",
               "seq": 2,
               "origin": "dispatch",
-              "edition": "v1",
+              "edition": "default",
               "issued": "unknown",
               "received": "2031-03-08T10:00:00Z",
               "sha256": "b63bee1fdad2eb05e942b15d65b2ca466a7c4015eef48ef27d036f6c01fa29a8",
@@ -116,8 +116,8 @@
         "receipt": {
           "operation_id": "o-2",
           "version": 2,
-          "previous_receipt_sha256": "dfb7b5ee42bd89a33f6f2a1d2de37492f15092d67b521d93613b02ff3c1fb2e2",
-          "payload_sha256": "fa7ddfe4ad9a4a4d180220a59565d436af70bbdc8c61ddeb1b63c4268c363786",
+          "previous_receipt_sha256": "ab8936cad0ca8690f60cff5ce4c7e747696aec0e0bebfdc9a3000966299a9b9a",
+          "payload_sha256": "9faf7937007cff28d4b017dbfadcd20c3fd98ac48c3e9860e4749c2c028b0540",
           "affected": [
             "record:c@1",
             "scan",
@@ -131,13 +131,13 @@
           "base": 2,
           "level": "private",
           "published_at": "2031-03-10T10:00:00Z",
-          "policy": "synthetic-v1",
+          "policy": "synthetic",
           "sources": [
             {
               "receipt_id": "r-b",
               "seq": 3,
               "origin": "dispatch",
-              "edition": "v1",
+              "edition": "default",
               "issued": "unknown",
               "received": "2031-03-10T10:00:00Z",
               "sha256": "91847a6ea6e9f66064c278b0b060c234669aa457916f042edf642c80d15fc3c8",
@@ -203,8 +203,8 @@
         "receipt": {
           "operation_id": "o-3",
           "version": 3,
-          "previous_receipt_sha256": "a8c9ea733ae93e8c7ea666cc276949b726811ad6bec3de7f312e573bd3f64b72",
-          "payload_sha256": "44e4896830e9ab48c63ad2d87dc48f761b2768eaee929e9afece1c77e358fcd1",
+          "previous_receipt_sha256": "eb086bd0c01b288818adb866dc01b0d88b2cffad51d27a58f0d4f97603809af6",
+          "payload_sha256": "3a0a10962b22e836629f0478f6755edc4fdd5994d4a7b30388410c6aeb6cba1a",
           "affected": [
             "decision:confirm-b",
             "record:b@1",
@@ -215,5 +215,5 @@
       }
     ]
   },
-  "sha256": "dff86f2e0d39d91e8b3a8c4251d834063fff239e63a0dd8f5c6c03d5b0f99ef3"
+  "sha256": "50637f7c80bfbdcdf71bb3363361ebc0ae52e6ac1d4087fc4d41610771af3246"
 }

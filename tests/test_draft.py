@@ -60,6 +60,15 @@ class Edit(unittest.TestCase):
         self.assertEqual(self.client.call(dict(action="check", day=DAY, pin=before["pin"]))["status"], "pending")
         self.assertEqual(self.client.call(dict(action="draft", **SLOT))["status"], "denied")
 
+    def test_retired_draft_tag_refused_before_matching_a_request(self):
+        self.prepare()
+        raw = self.file.read_bytes().replace(b'"format":"state"', b'"format":"state-1"')
+        self.file.write_bytes(raw)
+        with self.assertRaisesRegex(Invalid, "draft identity changed"):
+            self.review()
+        self.assertEqual(self.file.read_bytes(), raw)
+        self.assertEqual(self.store.read().version, self.version)
+
     def test_no_implicit_changes(self):
         self.prepare()
         data = self.file.read_bytes()

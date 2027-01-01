@@ -8,10 +8,10 @@ from uuid import uuid4
 
 from . import demo, git_bridge, storage
 from .ledger import Invalid, Reuse, Stale, ids, instant, package, replay, unpackage
-from .wire import canonical, decode, digest, encode, require, sha
+from .wire import DEFAULT_EDITION, canonical, decode, digest, encode, require, sha
 
 MARKER = "memorystrata-synthetic-manual"
-MARKER_BYTES = b"synthetic-manual-workbench/1\n"
+MARKER_BYTES = b"synthetic-manual-workbench\n"
 OP_ID = re.compile(r"manual-[0-9a-f]{32}\Z")
 CONFLICT_LINE = re.compile(rb"^(?:<{7}|>{7}|\|{7})(?:[ \t]|$)")
 META_KEYS = {"format", "scope", "record_id", "revision", "base", "base_receipt", "operation", "published_at"}
@@ -85,7 +85,7 @@ def stage(repo, directory, *, record_id, scope, published_at, operation=None):
     op = operation or "manual-" + uuid4().hex
     require(OP_ID.fullmatch(op) is not None, "invalid draft operation ID")
     meta = {
-        "format": "manual-preview/1", "scope": scope,
+        "format": "manual-preview", "scope": scope,
         "record_id": r["id"], "revision": r["revision"],
         "base": view.version, "base_receipt": view.previous,
         "operation": op, "published_at": published_at,
@@ -99,7 +99,7 @@ def stage(repo, directory, *, record_id, scope, published_at, operation=None):
 def _draft(path):
     path = Path(path)
     meta = decode(_read_file(path / "review.json"))
-    require(type(meta) is dict and meta.keys() == META_KEYS and meta["format"] == "manual-preview/1",
+    require(type(meta) is dict and meta.keys() == META_KEYS and meta["format"] == "manual-preview",
             "malformed draft descriptor")
     raw = _read_file(path / "draft.md")
     require(not any(CONFLICT_LINE.match(line) for line in raw.splitlines()), "unresolved conflict marker")
@@ -156,11 +156,11 @@ def _prepare(repo, directory, scope):
     sid = "r-" + op
     did = "d-" + op
     seq = len(view.sources) + 1
-    shared = {"level": "private", "policy": "manual-preview-v1", "published_at": at}
+    shared = {"level": "private", "policy": "manual-preview", "published_at": at}
     intake = canonical({
         **shared, "operation_id": op + "-receive", "base": base,
         "sources": [{
-            "receipt_id": sid, "seq": seq, "origin": "synthetic-operator", "edition": "v1",
+            "receipt_id": sid, "seq": seq, "origin": "synthetic-operator", "edition": DEFAULT_EDITION,
             "issued": at, "received": at, "sha256": sha(raw_proof),
             "bytes": b64encode(raw_proof).decode("ascii"),
         }],

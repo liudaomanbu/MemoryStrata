@@ -25,8 +25,8 @@ EXTENSION_EXPECTED = (
 )
 BODY = "公开合成示例 β\r\n---\r\n\r\n保持末尾的空格  "
 RAW = b"\x00\xffSynthetic attachment\r\n"
-ARCHIVED_V1_SHA = "7fec3a28ce8f44b77140710908cea7d980a7a0e04915647aa3651a6c407ed956"
-CONTRACT_SHA = "724d3e126a5ca28d52c35bfb97108469eb554012a628fbb7f8acec079c221cf0"
+SYNTHETIC_VECTOR_SHA = "b68fda2339bb51e39a22b5b6d0a200e71b40074578b2559f85c924c6d802862a"
+CONTRACT_SHA = "d15c5579587e0452a81d4e0db95b091bde279892cfc3f6c124b8e1c8ac1ce606"
 LANDING = {"scope": "release", "anchor": "release.channel", "valid_at": "2034-04-06"}
 
 
@@ -123,13 +123,13 @@ class PreviewV1Contract(unittest.TestCase):
         for m in self.ops[:n]:
             storage.commit(self.db, m)
 
-    def test_archived_v1_survives_native_restore(self):
-        # This is the already published/interoperable fixture, not regenerated
+    def test_current_synthetic_vector_survives_native_restore(self):
+        # This is the checked-in synthetic fixture, not regenerated
         # using current writer code. Transport whitespace may differ.
         raw = files("memorystrata").joinpath("data/late-v3.json").read_bytes()
         self.assertEqual(storage.restore(self.db, raw), {"published": 3, "level": "private"})
         portable = storage.export(self.db)
-        self.assertEqual(sha(portable), ARCHIVED_V1_SHA)
+        self.assertEqual(sha(portable), SYNTHETIC_VECTOR_SHA)
         self.assertEqual(unpackage(portable)["format"], FORMAT)
         self.assertEqual(portable, package(unpackage(raw)))
 
@@ -233,6 +233,15 @@ class PreviewV1Contract(unittest.TestCase):
         # Prove the unmodified operation would have committed on this base.
         self.assertEqual(storage.commit(self.db, self.ops[1])["version"], 2)
 
+    def test_reserved_old_and_unknown_project_policy_do_not_fall_back_to_generic(self):
+        self.create(1)
+        before = storage.export(self.db)
+        for policy in ("project-v1", "project-next", "project-"):
+            mutation = {**self.ops[1], "policy": policy}
+            with self.subTest(policy=policy), self.assertRaisesRegex(Invalid, "unknown project policy"):
+                storage.commit(self.db, mutation)
+            self.assertEqual(before, storage.export(self.db))
+
     def test_reviewed_replacement_stale_reuse_and_illegal_first_revision(self):
         self.create(2)
         before = storage.export(self.db)
@@ -255,6 +264,7 @@ class PreviewV1Contract(unittest.TestCase):
 
     def test_unknown_format_and_bad_extension_reject_not_drop_fields(self):
         for case, why, mutate in [
+            ("retired", "unsupported protocol", lambda s: s.update(format="memorystrata.p12/1")),
             ("future", "unsupported protocol", lambda s: s.update(format="memorystrata.p12/2")),
             ("unknown-top", "unrecognized snapshot field", lambda s: s.update(extension_at_wrong_level={})),
             ("bad-extension", "expected an object for extensions",

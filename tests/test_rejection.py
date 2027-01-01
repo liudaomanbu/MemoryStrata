@@ -30,7 +30,7 @@ class Rejection(unittest.TestCase):
         self.j.commit([self.no])
         rejected = self.j.read()
         self.assertEqual(answer(rejected)["status"], "absent")
-        self.assertEqual(rejected.events["review"]["data"]["attestation"]["format"], "rejection-1")
+        self.assertEqual(rejected.events["review"]["data"]["attestation"]["format"], "rejection")
         self.j.commit(self.both)
         b = self.j.read()
         value = answer(b)
@@ -106,16 +106,18 @@ class Rejection(unittest.TestCase):
             event("gone", "withdraw", claims=["a"], actor="owner", reason="misread")])
         self.assertEqual(answer(self.j.read())["status"], "disputed")
 
-    def test_prior_receipts_and_prior_read_results_are_preserved(self):
-        old = deepcopy(self.no)
-        old["data"]["attestation"] = {"format": "decision-2"}
-        old["data"]["attestation"] = attestation(self.j.read(), old, "private")
-        self.j.commit([old]+self.both)
-        self.assertEqual(answer(self.j.read())["status"], "disputed")
-        # Even a prior follow-up receipt retains its original prior_state.
+    def test_wrong_outcome_and_old_tags_leave_original_intact(self):
+        before = authority.export(self.j.path)
+        for tag in ("decision-2", "rejection-1", "decision", "unknown"):
+            old = deepcopy(self.no)
+            old["data"]["attestation"] = {**attestation(self.j.read(), old, "private"), "format": tag}
+            with self.subTest(tag=tag), self.assertRaisesRegex(Invalid, "review receipt"):
+                self.j.commit([old])
+            self.assertEqual(authority.export(self.j.path), before)
+        self.j.commit([self.no]+self.both)
         self.j.commit([review("b1", ["a", "b1", "b2"], uid="followup")])
         s = self.j.read()
-        self.assertEqual(s.events["followup"]["data"]["attestation"]["prior_state"], "disputed")
+        self.assertEqual(s.events["followup"]["data"]["attestation"]["prior_state"], "ready")
         self.assertEqual(answer(s)["value"], "B")
-        fresh = Journal.rebuild(self.root/"old.git", self.j.inputs())
+        fresh = Journal.rebuild(self.root/"current.git", self.j.inputs())
         self.assertEqual(authority.export(fresh.path), authority.export(self.j.path))

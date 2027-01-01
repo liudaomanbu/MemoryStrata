@@ -8,16 +8,27 @@ import math
 import re
 from decimal import Decimal
 
-FORMAT = "memorystrata.p12/1"
+PROJECT_POLICY = "project"
+DEFAULT_EDITION = "default"
+DECISION_FORMAT = "decision"
+REJECTION_FORMAT = "rejection"
+FORMAT = "memorystrata.p12"
 # An opt-in transport fence. Older parsers must reject both this snapshot
 # and any generic same-path writer that doesn't enforce its pending state.
-OWNER_REVIEW_FORMAT = "memorystrata.p12/owner-review-1"
+OWNER_REVIEW_FORMAT = "memorystrata.p12/owner-review"
 ORDER = ("public", "private", "sensitive", "restricted")
 LEVELS = frozenset(ORDER)
 
 
 class Invalid(ValueError):
     """Input or snapshot cannot be verified."""
+
+
+def project_policy(policy):
+    """Recognize only the current project policy; obsolete reserved names are not generic."""
+    if not isinstance(policy, str) or policy.startswith("project-"):
+        raise Invalid("unknown project policy")
+    return policy == PROJECT_POLICY
 
 
 class Reuse(Invalid):
