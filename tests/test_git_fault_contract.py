@@ -335,14 +335,16 @@ class OrdinaryStorageContractTests(unittest.TestCase):
                                binding_id="fixture-binding", scope="unit")
         frame = {"hook_event_name": "UserPromptSubmit", "session_id": "fictional-session",
                  "turn_id": "fictional-turn", "prompt": ORIGINAL}
-        output = BytesIO()
+        output, errors = BytesIO(), BytesIO()
         # The already registered ordinary preflight is real. Only the reply
         # to the single business RPC is substituted; no actual connection.
         with patch.object(engine_cli, "_request", return_value=UNAVAILABLE) as send:
-            code = engine_cli.run_cli(args, stream=BytesIO(stable(frame)), output=output)
+            code = engine_cli.run_cli(args, stream=BytesIO(stable(frame)), output=output,
+                                      errors=errors)
             send.assert_called_once()
         self.assertEqual(code, 1)
-        self.assertEqual(json.loads(output.getvalue()), UNAVAILABLE)
+        self.assertEqual(output.getvalue(), b"")
+        self.assertEqual(errors.getvalue(), b'{"status":"unavailable"}\n')
 
     def test_intake_cli_distinguishes_unknown_storage_from_refusal(self):
         from memorystrata.__main__ import main
