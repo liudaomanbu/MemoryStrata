@@ -1130,20 +1130,42 @@ class Worker:
                         break
                 self._defer_audit()
                 return dict(counts)
-        if focus is not None:
-            # Scope, profile and freshness were checked before this stable sort.
-            # Never infer priority from the source text or reorder human review.
-            current.sort(key=lambda rid: focus not in book.raw[rid]["targets"])
-        slots = current[:limit]+failures[:max(0, limit-len(current))]
-        if slots:
-            counts = Counter()
-            for rid in slots:
-                if rid in failures:
-                    self.retry_before_sample = False
-                    self.last_retry = rid
-                counts[self._one(rid)] += 1
-            return dict(counts)
-        return {}
+        counts = Counter()
+        remaining = set(current)
+        # Reserve one fresh original at a time, rather than advancing a
+        # batch cursor past work that has not started. Recheck the admitted
+        # order under the same short lock on every selection.
+        for _ in range(min(limit, len(current))):
+            c = self.client
+            with locked(c.w.lockfile), c.gate.lock:
+                fresh, ids = self._snapshot(held=True)
+                order = ids
+                if focus is not None:
+                    order = sorted(ids, key=lambda rid: focus not in fresh.raw[rid]["targets"])
+                eligible = remaining.intersection(self._fresh(fresh, ids))
+
+                def check(_rid):
+                    require(not c.gate._access(c.session, c.scope, "private"),
+                            "worker paused or revoked")
+
+                rid = c._reserve_intake("private", "worker_fresh", order, eligible,
+                                        focus=focus, check=check)
+            if rid is None:
+                break
+            remaining.remove(rid)
+            result = self._one(rid)
+            counts[result] += 1
+            if result == "unavailable":
+                return dict(counts)
+        # Keep the existing independent retry rotation and idle sample logic.
+        for rid in failures[:limit-sum(counts.values())]:
+            self.retry_before_sample = False
+            self.last_retry = rid
+            result = self._one(rid)
+            counts[result] += 1
+            if result == "unavailable":
+                break
+        return dict(counts)
 
 
 class NativeDigest(Worker):

@@ -18,7 +18,7 @@ from memorystrata.security import utc
 from memorystrata.worker import LocalModel, Worker
 from memorystrata.workspace import Workspace, default_config
 from memorystrata.wire import Invalid
-from test_journal import event
+from test_journal import event, policy
 
 
 def proposal(value):
@@ -107,6 +107,146 @@ class Digestion(unittest.TestCase):
         self.assertEqual(self.book().version, n)
         self.assertEqual(self.book().query("unit", "channel", "2020-05-02")["status"], "pending")
         self.assertEqual(Worker(self.c, lambda item: {"outcome": "ok", "claims": []}).step(), {"ok": 1})
+
+    def test_intake_rotation_cold_instances_preserves_pending_and_budget(self):
+        cfg = default_config("unit")
+        cfg["profiles"]["local"]["source"] = "pair"
+        w = Workspace.create(self.root/"fair-vault", cfg)
+        rows = policy()
+        for row in rows:
+            row["at"] = utc()
+        w.owner("private", rows, expected=0)
+        seed = Client(w, "unit")
+        raw = ["A first", "A second", "B third", "B fourth"]
+        ids = [seed.call({"action": "capture", "id": f"note-{i}", "text": text})["receipt"]
+               for i, text in enumerate(raw)]
+        seed.close()
+        seen = []
+        corrected = False
+
+        def run(item):
+            original = item["current"]
+            seen.append(original)
+            claim = proposal(original.split()[0])
+            claim["claims"][0]["grade"] = ("direct" if corrected or original.startswith("B")
+                                          else "reported")
+            return claim
+
+        def cold(limit):
+            c = Client(Workspace(w.root), "unit")
+            try:
+                return Worker(c, run).step(limit)
+            finally:
+                c.close()
+
+        store = w.broker.stores["private"]
+        before = store.read()
+        self.assertEqual(cold(1), {"denied": 1})
+        self.assertEqual(cold(1), {"denied": 1})
+        self.assertEqual(store.read().version, before.version)
+        self.assertEqual(store.read().raw, before.raw)
+        self.assertEqual(cold(1), {"ok": 1})
+        # The previous anchor is no longer pending; still rotate beyond it.
+        self.assertEqual(cold(1), {"ok": 1})
+        self.assertEqual(seen, raw)
+        after = store.read()
+        self.assertEqual(set(after.queue), set(ids[:2]))
+        self.assertTrue(after.pending("unit", "channel"))
+        self.assertEqual(after.raw, before.raw)
+        corrected = True
+        self.assertEqual(cold(2), {"ok": 2})
+        self.assertEqual(seen[-2:], raw[:2])
+        self.assertFalse(store.read().queue)
+
+    def test_intake_structured_cli_once_cold_processes(self):
+        cfg = default_config("unit")
+        cfg["profiles"]["paired"] = {**cfg["profiles"]["local"], "source": "pair"}
+        w = Workspace.create(self.root/"cli-vault", cfg)
+        paired, ordinary = Client(w, "unit", "paired"), Client(w, "unit")
+        ids = []
+        for collector, key, value in ((paired, "first", "blue"), (paired, "second", "green"),
+                                       (ordinary, "third", "white")):
+            capture = collector.call({"action": "capture", "id": key,
+                                      "text": f"remember 2020-05-02 channel: {value}"})
+            self.assertEqual(capture["status"], "received")
+            ids.append(capture["receipt"])
+        paired.close()
+        ordinary.close()
+        store = w.broker.stores["private"]
+        before = store.read()
+        cmd = [sys.executable, "-B", "-m", "memorystrata", "project", "worker",
+               "--home", str(w.root), "--scope", "unit", "--once", "--batch", "1"]
+        # The first two fictional originals belong to another measurement
+        # channel, and ordinary structured assessment cannot settle them.
+        for expected in ("denied", "denied", "ok"):
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(json.loads(result.stdout), {"status": "checked", "results": {expected: 1}})
+        after = store.read()
+        self.assertEqual(set(after.queue), set(ids[:2]))
+        self.assertEqual(after.raw, before.raw)
+        self.assertEqual(after.version, before.version + 1)
+
+    def test_intake_interleaved_reservations_do_not_rewind_on_late_completion(self):
+        from unittest.mock import patch
+        ids = [self.send(f"note-{i}", f"fictional {i}") for i in range(3)]
+        seen = []
+        peer = Client(Workspace(self.w.root), "unit")
+        self.addCleanup(peer.close)
+
+        def second(item):
+            seen.append(item["current"])
+            return {"outcome": "ok", "claims": []}
+
+        def first(item):
+            seen.append(item["current"])
+            with patch.object(peer.gate, "assess", return_value={"status": "denied"}):
+                self.assertEqual(Worker(peer, second).step(1), {"denied": 1})
+            return {"outcome": "ok", "claims": []}
+
+        self.assertEqual(Worker(self.c, first).step(1), {"ok": 1})
+        self.assertEqual(Worker(peer, second).step(1), {"ok": 1})
+        self.assertEqual(seen, ["fictional 0", "fictional 1", "fictional 2"])
+        self.assertEqual(set(self.book().queue), {ids[1]})
+
+    def test_intake_reservation_error_does_not_start_extraction(self):
+        from unittest.mock import patch
+        rid = self.send("note", "fictional note")
+        seen = []
+
+        def run(item):
+            seen.append(item["current"])
+            return {"outcome": "ok", "claims": []}
+
+        worker = Worker(self.c, run)
+        before = self.book().version
+        with patch("memorystrata.client.atomic", side_effect=OSError("fixture write failed")):
+            with self.assertRaisesRegex(Invalid, "intake scheduler unavailable"):
+                worker.step(1)
+        self.assertFalse(seen)
+        self.assertEqual(self.book().version, before)
+        self.assertIn(rid, self.book().queue)
+        self.assertEqual(worker.step(1), {"ok": 1})
+        self.assertEqual(seen, ["fictional note"])
+
+    def test_intake_rotation_unknown_result_stops_batch_without_replay(self):
+        from unittest.mock import patch
+        ids = [self.send("one", "fictional one"), self.send("two", "fictional two")]
+        seen = []
+        def run(item):
+            seen.append(item["current"])
+            return {"outcome": "ok", "claims": []}
+
+        before = self.book().version
+        worker = Worker(self.c, run)
+        with patch.object(self.c.gate, "assess", return_value={"status": "unavailable"}) as assess:
+            self.assertEqual(worker.step(2), {"unavailable": 1})
+            self.assertEqual(assess.call_count, 1)
+        self.assertEqual(self.book().version, before)
+        self.assertEqual(seen, ["fictional one"])
+        self.assertEqual(worker.step(1), {"ok": 1})
+        self.assertEqual(seen, ["fictional one", "fictional two"])
+        self.assertEqual(set(self.book().queue), {ids[0]})
 
     def test_focus_prefers_explicit_targets_with_fifo_bounded_and_still_pending(self):
         scope, key, day = "unit", "focus.channel", "2020-05-02"
