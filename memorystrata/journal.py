@@ -14,7 +14,7 @@ from pathlib import Path
 from . import authority, git_bridge
 from .book import Book, POLICY, exact, name
 from .ledger import Ledger, attachment, empty, instant, package
-from .security import protected, rank, screen
+from .security import SECURITY_OPS, protected, rank, screen
 from .wire import DECISION_FORMAT, REJECTION_FORMAT, LEVELS, FORMAT, OWNER_REVIEW_FORMAT, Invalid, Reuse, Stale, canonical, decode, digest, encode, require, sha
 
 
@@ -94,6 +94,10 @@ def same_submission(event, recorded):
         recorded = deepcopy(recorded)
         if isinstance(event.get("data"), dict) and fields[op] not in event["data"]:
             recorded["data"].pop(fields[op], None)
+    # Source acceptance metadata is server-authored. An exact retry of the
+    # earlier input may omit it but never replace or reinterpret it.
+    if "admission" not in event and "admission" in recorded:
+        recorded = {k: v for k, v in recorded.items() if k != "admission"}
     return stable(event) == stable(recorded)
 
 
@@ -165,6 +169,13 @@ def _append(snapshot, head, book, event, *, publish=False, expected_entry=None):
             # other field still retain their original validation.
             inspected = {**event, "data": {**event["data"], "attestation": {
                 k: v for k, v in expected.items() if k != "basis"}}}
+    if event.get("op") in SECURITY_OPS:
+        require(head.level == "private", "security control originals require the private partition")
+    # The protocol metadata has its own strict shape/value validation in
+    # SecurityHistory. Do not interpret the key authorization as a password.
+    # All business payload bytes remain screened by the existing boundary.
+    if "admission" in inspected:
+        inspected = {k: v for k, v in inspected.items() if k != "admission"}
     require(rank(screen(inspected)) <= rank(head.level), "requires a higher partition")
     if event.get("op") == "capture" and isinstance(event.get("data"), dict) and "attachment" in event["data"]:
         require(protected(head.level) and event["data"].get("authority") is True,
@@ -293,7 +304,35 @@ class Journal:
         _, snapshot = git_bridge.pinned_snapshot(self.path)
         return read_snapshot(snapshot, version=version, known_at=known_at)[2]
 
+    def security_view(self, *, accepted, governance):
+        """Project historical security visibility from the verified *full* head.
+
+        Do not first truncate the journal: a later tombstone must still mask
+        an earlier view. This returns metadata/status only, never raw turns
+        or payloads and never an action capability.
+        """
+        book = self.read()
+        require(type(accepted) is int and type(governance) is int
+                and 0 <= accepted <= book.version and 0 <= governance <= book.version,
+                "invalid security cutoffs")
+        return book.security_history.view(accepted=accepted, governance=governance)
+
     def commit(self, events, *, expected=None):
+        """Ordinary trusted operator entry; never an owner-turn issuance API."""
+        require(type(events) is list and events and all(type(event) is dict
+                and event.get("op") not in SECURITY_OPS and "admission" not in event
+                for event in events), "security originals require a controlled entry")
+        return self._commit(events, expected=expected)
+
+    def _commit_security(self, events, *, expected):
+        """Internal controlled-engine publication; not a CLI or model tool."""
+        require(type(expected) is int and type(events) is list and events
+                and all(type(item) is dict and (item.get("op") in SECURITY_OPS
+                    or (item.get("op") == "capture" and "admission" in item))
+                        for item in events), "invalid controlled security batch")
+        return self._commit(events, expected=expected)
+
+    def _commit(self, events, *, expected=None):
         require(type(events) is list and events, "batch required")
         oid, raw_snapshot = git_bridge.pinned_snapshot(self.path)
         snapshot, head, book = read_snapshot(raw_snapshot)

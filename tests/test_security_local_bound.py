@@ -1,0 +1,268 @@
+"""V0 security-root tests. All identities and content are fictional.
+
+These tests are deterministic data/ledger checks, not an OS/host/identity
+probe. They neither contact a service nor exercise a real privileged action.
+"""
+from copy import deepcopy
+from pathlib import Path
+from shutil import which
+from tempfile import TemporaryDirectory
+import unittest
+
+from memorystrata.security import (
+    CompleteRoute, PHYSICAL_MINIMUM, SecurityHistory, TierPolicy, local_default_tiers,
+    owner_turn_matches, route_allowed, validate_admission, validate_owner_turn,
+)
+from memorystrata.wire import Invalid, sha
+
+BASE = "2031-05-01T00:00:00Z"
+LATER = "2031-05-01T01:00:00Z"
+HEAD = "a" * 40
+OBS = {"observation": "local_bound", "producer": "unverified",
+       "authorization": "unverified", "execution": "unverified"}
+PUBLIC = frozenset()
+PRIVATE = PHYSICAL_MINIMUM["private"]
+
+
+def route(a="local-harness-bound", b="group-alpha", c="private-store"):
+    return CompleteRoute.parse({"A": None if a is None else [a],
+                                "B": None if b is None else [b],
+                                "C": None if c is None else [c],
+                                "purpose": "read-note", "shape": "paraphrase",
+                                "retention": "local-session"})
+
+
+def admission(position, ident, *, after=(), C=(), K_c=(), K_i=(), lock=None):
+    return {"principal_id": "agent:workstation", "device_id": "node-fixture",
+            "venue": "local-bound", "binding_id": "binding-fixture", "binding_epoch": "epoch-1",
+            "policy_epoch": "policy-1", "governance_frontier": "policy-anchor",
+            "acceptance_position": position, "occurrence_id": ident,
+            "roles": {"observer": "agent:workstation", "producer": "unknown", "signer": None,
+                      "authorizer": None, "executor": None},
+            "p_hist": [], "proof": deepcopy(OBS), "tier_id": "private",
+            "after": list(after), "C": list(C), "K_c": list(K_c), "K_i": list(K_i), "W_lock": lock}
+
+
+def action(route_value=None, head=HEAD, target="proposal-fixture", kind="confirm-scope", effect="first option"):
+    return {"action": kind, "target": target, "head": head,
+            "effect": effect, "route": (route_value or route()).record(),
+            "tier_id": "private", "expires_at": LATER, "uses": 1, "revocation": "policy-bound"}
+
+
+def turn(*, authorized=True, ident="native-one", scope_action=None):
+    text = "1" if authorized else "A fictional ordinary turn"
+    scope_action = scope_action or action()
+    return {"ingress": "console", "principal_id": "owner", "device_id": "node-fixture",
+            "binding_epoch": "epoch-1", "policy_epoch": "policy-1",
+            "governance_frontier": "policy-anchor", "native_id": ident,
+            "text": text, "text_sha256": sha(text.encode()),
+            "proposal": {"title": "Fictional proposal", "target": scope_action["target"],
+                         "head": scope_action["head"], "options": [scope_action["effect"], "second option"], "chosen": 0}
+            if authorized else None, "action_scope": scope_action if authorized else "none"}
+
+
+def event(uid, op, data, **more):
+    return {"id": uid, "at": BASE, "scope": "unit", "op": op, "data": data, **more}
+
+
+def consume(receipt, turn_data, operation="operation-one"):
+    return {"receipt": receipt, "proposal": turn_data["proposal"],
+            "action_scope": turn_data["action_scope"], "policy_epoch": "policy-1",
+            "binding_epoch": "epoch-1", "governance_frontier": "policy-anchor",
+            "operation_id": operation}
+
+
+def governance_events(uid, target, kind, reason, previous):
+    fixture = turn(ident=uid+"-native", scope_action=action(target=target, kind=kind, effect=reason))
+    receipt, op = uid+"-turn", uid+"-operation"
+    return [event(receipt, "security-owner-turn", fixture),
+            event(uid+"-consume", "security-consume", consume(receipt, fixture, op)),
+            event(uid, "security-governance",
+                  {"target": target, "action": kind, "reason": reason, "previous": previous,
+                   "receipt": receipt, "operation_id": op})]
+
+
+class RouteContract(unittest.TestCase):
+    def test_complete_pair_not_independent_columns_and_display_rename(self):
+        one, two = route(), route("approved-cloud", "group-beta")
+        rows = local_default_tiers({"private": [one.record(), two.record()]})
+        policy = TierPolicy(rows)
+        def can(actual, payload="fictional note", sources=None, closure=None, **args):
+            return route_allowed(policy, actual, own_tier="private", payload=payload,
+                                 sources=sources or {}, source_closure=closure or {"C": [], "K_c": [], "K_i": []},
+                                 live=args.get("live", True), evidence_ok=args.get("evidence_ok", True),
+                                 authority_ok=args.get("authority_ok", True),
+                                 sink=args.get("sink", "sink-1"),
+                                 protection_by_partition={"private": PRIVATE})
+        self.assertTrue(can(one))
+        self.assertTrue(can(two))
+        self.assertFalse(can(route("approved-cloud", "group-alpha")))
+        for flag in ("live", "evidence_ok", "authority_ok"):
+            self.assertFalse(can(one, **{flag: False}))
+        self.assertFalse(can(route(a=None)))
+        with self.assertRaises(Invalid):
+            route(a="unknown")
+        renamed = deepcopy(rows)
+        renamed[2]["display"] = "公开"
+        self.assertEqual(policy.effective_digest(), TierPolicy(renamed).effective_digest())
+        swapped = deepcopy(renamed)
+        swapped[2]["routes"] = [route("approved-cloud", "group-alpha").record(),
+                                route("local-harness-bound", "group-beta").record()]
+        delta = policy.changes(TierPolicy(swapped))
+        self.assertEqual((len(delta["added"]), len(delta["removed"])), (2, 2))
+        self.assertEqual(policy.resolve("mentionable").physical_partition_id,
+                         policy.resolve("private").physical_partition_id)
+
+    def test_transitive_sources_and_explicit_route_lock(self):
+        one, two = route(), route("approved-cloud", "group-beta")
+        policy = TierPolicy(local_default_tiers({"private": [one.record(), two.record()]}))
+        sources = {"old": {"status": "admitted", "admission": admission(1, "old", lock=[one.record()])},
+                   "new": {"status": "admitted", "admission": admission(2, "new", K_c=["old"])}}
+        check = lambda actual, closure, sink="sink-1": route_allowed(
+            policy, actual, own_tier="private", payload="fictional note", sources=sources,
+            source_closure=closure, live=True, evidence_ok=True, authority_ok=True,
+            sink=sink, protection_by_partition={"private": PRIVATE})
+        closure = {"C": ["new"], "K_c": [], "K_i": []}
+        self.assertTrue(check(one, closure))
+        self.assertFalse(check(two, closure))  # inherited route lock
+        self.assertFalse(check(one, {"C": [], "K_c": [], "K_i": ["new"]}, "sink-4"))
+        self.assertTrue(check(one, {"C": [], "K_c": [], "K_i": ["new"]}))
+        sources["old"]["status"] = "isolated"
+        self.assertFalse(check(one, closure))
+
+    def test_missing_physical_evidence_and_unknown_or_retired_tier(self):
+        one = route()
+        policy = TierPolicy(local_default_tiers({"private": [one.record()]}))
+        kwargs = dict(own_tier="private", payload="fictional", sources={},
+                      source_closure={"C": [], "K_c": [], "K_i": []},
+                      live=True, evidence_ok=True, authority_ok=True,
+                      sink="sink-1", protection_by_partition={"private": PUBLIC})
+        self.assertFalse(route_allowed(policy, one, **kwargs))
+        with self.assertRaises(Invalid):
+            policy.resolve("unknown")
+        rows = local_default_tiers({"private": [one.record()]})
+        rows[2]["retired"] = True
+        newer = TierPolicy(rows)
+        self.assertTrue(newer.resolve("private").retired)
+        with self.assertRaises(Invalid):
+            newer.resolve("private", new=True)
+        with self.assertRaises(Invalid):
+            newer.changes(policy)
+
+
+class LocalSecurityHistory(unittest.TestCase):
+    def test_non_authorizing_observation_and_portable_disabled(self):
+        data = admission(1, "fixture-turn")
+        self.assertEqual(validate_admission(data)["proof"]["producer"], "unverified")
+        for claim in ("producer", "observation", "authorization"):
+            invalid = deepcopy(data)
+            invalid["proof"][claim] = "portable_verified"
+            with self.assertRaises(Invalid):
+                validate_admission(invalid)
+
+    def test_displayed_choice_and_ordinary_turn_are_distinct(self):
+        valid = turn()
+        validate_owner_turn(valid)
+        match = lambda obj, proposal, scope: owner_turn_matches(
+            obj, proposal=proposal, action_scope=scope, policy_epoch="policy-1",
+            binding_epoch="epoch-1", governance_frontier="policy-anchor", now=BASE)
+        self.assertTrue(match(valid, valid["proposal"], valid["action_scope"]))
+        normal = turn(authorized=False)
+        validate_owner_turn(normal)
+        self.assertFalse(match(normal, valid["proposal"], valid["action_scope"]))
+        changed = deepcopy(valid["proposal"])
+        changed["options"].reverse()
+        changed["chosen"] = 1
+        self.assertFalse(match(valid, changed, valid["action_scope"]))
+        self.assertFalse(match(valid, valid["proposal"], action(head="b"*40)))
+        relayed = {**valid, "ingress": "user"}
+        with self.assertRaises(Invalid):
+            validate_owner_turn(relayed)
+
+    def test_same_own_receipt_cannot_be_consumed_twice_in_pure_replay(self):
+        h = SecurityHistory()
+        original = turn()
+        h.accept(event("owner-turn", "security-owner-turn", original), 1)
+        h.accept(event("receipt-use", "security-consume", consume("owner-turn", original)), 2)
+        with self.assertRaises(Invalid):
+            h.accept(event("receipt-use-two", "security-consume",
+                           consume("owner-turn", original, "operation-two")), 3)
+
+    def test_bad_backing_proof_isolated_without_erasing_earlier_observation(self):
+        from memorystrata.security import SecurityHistory
+        h = SecurityHistory()
+        original = event("fact-a", "security-observe", {"payload": "fictional observed value"},
+                         admission=admission(1, "occurrence-a"))
+        h.accept(original, 1)
+        after = deepcopy(h.view(accepted=1, governance=1))
+        invalid = {"target_event_id": "fact-a", "purpose": "cross-check", "claim": "producer",
+                   "requested_kind": "portable_verified", "status": "verification_failed",
+                   "material_sha256": sha(b"fictional certificate material")}
+        h.accept(event("failed-proof", "security-proof", invalid), 2)
+        self.assertEqual(h.view(accepted=2, governance=2), after)
+        self.assertEqual(h.proofs["failed-proof"]["data"]["status"], "verification_failed")
+
+    def test_two_cutoffs_dependencies_and_latest_tombstone(self):
+        h = SecurityHistory()
+        for i, (uid, sources) in enumerate((("a", []), ("x", ["a"]), ("y", ["x"]), ("z", ["a"])), 1):
+            h.accept(event(uid, "security-observe", {"payload": "fictional "+uid},
+                           admission=admission(i, "occurrence-"+uid, C=sources)), i)
+        for i, step in enumerate(governance_events("g1", "x", "invalidate",
+                                      "fictional suspect window", None), 5):
+            h.accept(step, i)
+        self.assertEqual(h.view(accepted=4, governance=4)["y"]["status"], "admitted")
+        self.assertEqual(h.view(accepted=4, governance=7)["y"]["status"], "isolated")
+        self.assertEqual(h.view(accepted=4, governance=7)["z"]["status"], "admitted")
+        for i, step in enumerate(governance_events("g2", "a", "tombstone",
+                                      "fictional new tombstone", "g1"), 8):
+            h.accept(step, i)
+        self.assertEqual(h.view(accepted=4, governance=1)["z"]["status"], "isolated")
+        self.assertEqual(h.view(accepted=4, governance=7), h.view(accepted=4, governance=7))
+
+
+@unittest.skipUnless(which("git"), "ordinary local Git fixture required")
+class ControlledJournalRecords(unittest.TestCase):
+    def test_security_observation_and_failed_proof_rebuild_same_bytes(self):
+        from memorystrata import authority
+        from memorystrata.journal import Journal
+        root = Path(self.enterContext(TemporaryDirectory()))
+        store = Journal.create(root/"journal.git")
+        record = event("fact-a", "security-observe", {"payload": "fictional local input"},
+                       admission=admission(1, "occurrence-a"))
+        with self.assertRaises(Invalid):
+            store.commit([record], expected=0)  # not an ordinary submit shape
+        first = store._commit_security([record], expected=0)
+        self.assertEqual(store._commit_security([record], expected=0), first)
+        self.assertEqual(store.read().version, 1)
+        self.assertEqual(store.read().raw, {})
+        self.assertEqual(store.security_view(accepted=1, governance=1)["fact-a"]["status"], "admitted")
+        bad = event("bad-proof", "security-proof",
+                    {"target_event_id": "fact-a", "purpose": "cross-check", "claim": "producer",
+                     "requested_kind": "portable_verified", "status": "verification_failed",
+                     "material_sha256": sha(b"fictional unsupported proof")})
+        store._commit_security([bad], expected=1)
+        self.assertEqual(store.read().events["fact-a"], record)
+        tomb = governance_events("g1", "fact-a", "tombstone", "fictional deletion marker", None)
+        store._commit_security(tomb, expected=2)
+        self.assertEqual(store.security_view(accepted=1, governance=1), {"fact-a": {"status": "isolated"}})
+        # Only the test's newly created synthetic Git stores are compared.
+        saved = store.inputs()
+        reconstructed = Journal.rebuild(root/"reconstructed.git", saved)
+        self.assertEqual(authority.export(reconstructed.path), authority.export(store.path))
+        self.assertEqual(reconstructed.security_view(accepted=1, governance=1),
+                         store.security_view(accepted=1, governance=1))
+
+    def test_ordinary_journal_submit_cannot_mint_owner_turn_or_admission(self):
+        from memorystrata.journal import Journal
+        root = Path(self.enterContext(TemporaryDirectory()))
+        store = Journal.create(root/"journal.git")
+        forged = event("self-claimed", "security-owner-turn", turn())
+        false_admission = event("fake-capture", "capture",
+                                {"origin": "fictional", "edition": "default",
+                                 "text": "fictional note", "targets": []},
+                                admission=admission(1, "fake"))
+        before = store.inputs()
+        for proposed in (forged, false_admission):
+            with self.assertRaises(Invalid):
+                store.commit([proposed], expected=0)
+            self.assertEqual(store.inputs(), before)

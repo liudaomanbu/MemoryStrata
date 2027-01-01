@@ -17,7 +17,8 @@ from .git_bridge import GitProcessError, REF, _git, archive_bytes, snapshot_arch
 from .journal import Journal, read_snapshot, stable
 from .wire import DEFAULT_EDITION, Invalid, require, sha
 
-from .security import DENIED, PENDING, ORDER, highest, protected, rank, screen, utc
+from .security import (DENIED, PENDING, ORDER, CompleteRoute, TierPolicy,
+                       highest, protected, rank, screen, utc, route_allowed, validate_admission)
 
 MAX_VERIFIED_TREE_BYTES = 16 * 1024 * 1024
 MAX_DIRECT_ENTRIES = 32
@@ -61,6 +62,25 @@ class Profile:
         return min(self.model_limit, self.environment_limit, self.clearance, key=rank)
 
 
+@dataclass(frozen=True)
+class LocalBinding:
+    """Declared identity from the trusted local workspace, never model input.
+
+    This is not a portable signature, human credential or a capability by
+    itself. The broker must still verify the issued session and live epoch.
+    """
+    vault: str
+    principal_id: str
+    device_id: str
+    venue: str
+    binding_id: str
+    binding_epoch: str
+    policy_epoch: str
+    governance_frontier: str
+    tier_id: str
+    route: CompleteRoute
+
+
 @dataclass
 class Session:
     profile: Profile
@@ -79,6 +99,8 @@ class Session:
     active_note: str | None = None
     started_at: str = field(default_factory=utc)
     updated_at: str = field(default_factory=utc)
+    _security_binding: LocalBinding | None = None
+    _security_seen: set = field(default_factory=set)
 
     @property
     def thread_id(self) -> str:
@@ -89,7 +111,8 @@ class Broker:
     """One serialized broker per workspace. Acquire a fresh head at each use."""
 
     def __init__(self, paths, defaults, *, policy, admitted, floors=None, valid=None, destinations=None,
-                 scope_valid=None):
+                 scope_valid=None, security_policy=None, security_locker=None,
+                 protection_by_partition=None):
         require(type(paths) is dict and paths and paths.keys() <= set(ORDER), "invalid partitions")
         require(name(policy) and type(admitted) is bool, "policy identity")
         self.stores = {k: Journal(p) for k, p in paths.items()}
@@ -112,11 +135,25 @@ class Broker:
         self.approvals = {}
         self.audit = {}
         self._verified = {}
+        require(security_policy is None or type(security_policy) is TierPolicy,
+                "invalid controlled local policy")
+        self._security_policy = security_policy
+        self._security_locker = security_locker
+        self._security_protection = dict(protection_by_partition or {})
 
-    def issue(self, profile):
+    def issue(self, profile, *, local_binding=None):
         require(isinstance(profile, Profile), "trusted profile required")
         with self.lock:
-            session = Session(profile)
+            if local_binding is not None:
+                require(type(local_binding) is LocalBinding
+                        and type(self._security_policy) is TierPolicy
+                        and self._security_locker is not None
+                        and local_binding.policy_epoch == self.policy
+                        and local_binding.device_id == profile.device_id
+                        and local_binding.venue == "local-bound"
+                        and type(local_binding.route) is CompleteRoute,
+                        "unverified controlled local binding")
+            session = Session(profile, _security_binding=local_binding)
             self.sessions[session.nonce] = session
             return session
 
@@ -128,6 +165,7 @@ class Broker:
             session.snapshots.clear()
             session.mounts.clear()
             session.direct_reads.clear()
+            session._security_seen.clear()
             self.approvals = {k: v for k, v in self.approvals.items() if v[0] != session.nonce}
 
     def authorize(self, session, scope, level, *, allow):
@@ -513,6 +551,111 @@ class Broker:
         # unrelated global counters, physical IDs and other receipt metadata.
         self.stores[level].commit([event], expected=b.version)
         return {"status": "received" if op == "capture" else data["outcome"], "receipt": uid}
+
+    def _security_local_scope(self, session, scope):
+        """Only the explicitly bound, locally controlled private ingress."""
+        require(type(session) is Session, "unverified security session")
+        binding = session._security_binding
+        require(type(binding) is LocalBinding and binding.policy_epoch == self.policy
+                and type(self._security_policy) is TierPolicy and self._security_locker is not None
+                and self.defaults.get(scope) == "private" and "private" in self.stores
+                and self._live(session, scope) and self._access(session, scope, "private") is None
+                and self._security_policy.resolve(binding.tier_id, new=True).physical_partition_id == "private",
+                "controlled local ingress unavailable")
+        return binding
+
+    def _observe_controlled_local(self, session, scope, occurrence, payload):
+        """Trusted local adapter entry, not part of the model-facing protocol.
+
+        The session must have been explicitly issued with a complete local
+        binding; no caller-selected route, author, evidence grade or privileged
+        action. This stores the observation and receipt in one Git publication.
+        """
+        require(self._security_locker is not None, "controlled local lock unavailable")
+        with self._security_locker(scope), self.lock:
+            binding = self._security_local_scope(session, scope)
+            require(session.profile.collect and name(occurrence) and text(payload)
+                    and len(payload) <= 65536 and screen(payload) == "public",
+                    "controlled observation unavailable")
+            books, stamp = self._snapshot()
+            book = books["private"]
+            frontier = next(reversed(book.security_history.governance), binding.policy_epoch)
+            require(frontier == binding.governance_frontier, "controlled governance frontier changed")
+            uid = "observe-" + sha(stable([binding.vault, binding.principal_id, scope, occurrence]))[:52]
+            require(not any(uid in other.events for level, other in books.items() if level != "private"),
+                    "observation identity crossed partitions")
+            existing = book.events.get(uid)
+            if existing is not None:
+                require(existing["op"] == "security-observe" and existing["scope"] == scope
+                        and existing["data"] == {"payload": payload}
+                        and existing.get("admission", {}).get("occurrence_id") == occurrence,
+                        "observation identity changed")
+                # A retry returns the old acceptance fact, never an action
+                # authorization or an assertion of fresh producer identity.
+                return {"status": "already_recorded", "receipt": uid}
+            source_index = book.security_history.view(accepted=book.version, governance=book.version)
+            sources = {"C": sorted(session._security_seen), "K_c": sorted(session._security_seen), "K_i": []}
+            require(route_allowed(self._security_policy, binding.route, own_tier=binding.tier_id,
+                                  payload=payload, sources=source_index, source_closure=sources,
+                                  live=True, evidence_ok=True, authority_ok=True,
+                                  sink="sink-1", protection_by_partition=self._security_protection),
+                    "controlled observation route denied")
+            admission = {"principal_id": binding.principal_id, "device_id": binding.device_id,
+                         "venue": binding.venue, "binding_id": binding.binding_id,
+                         "binding_epoch": binding.binding_epoch, "policy_epoch": binding.policy_epoch,
+                         "governance_frontier": binding.governance_frontier,
+                         "acceptance_position": book.version+1, "occurrence_id": occurrence,
+                         "roles": {"observer": binding.principal_id, "producer": "unknown",
+                                   "signer": None, "authorizer": None, "executor": None},
+                         "p_hist": [], "proof": {"observation": "local_bound", "producer": "unverified",
+                                                   "authorization": "unverified", "execution": "unverified"},
+                         "tier_id": binding.tier_id,
+                         "after": [prior] if (prior := next((key for key, row in
+                                    reversed(book.security_history.admissions.items())
+                                    if row["scope"] == scope and row["admission"]["binding_id"] == binding.binding_id),
+                                    None)) is not None else [],
+                         **sources, "W_lock": None}
+            validate_admission(admission)
+            require(self._current(stamp) and self._security_local_scope(session, scope) == binding,
+                    "controlled acceptance frontier changed")
+            self.stores["private"]._commit_security(
+                [{"id": uid, "op": "security-observe", "scope": scope, "at": utc(),
+                  "data": {"payload": payload}, "admission": admission}], expected=book.version)
+            return {"status": "received", "receipt": uid}
+
+    def _read_controlled_local(self, session, scope, receipt):
+        """Internal read of the new observation type, never a generic raw lookup."""
+        if self._security_locker is None:
+            return DENIED.copy()
+        with self._security_locker(scope), self.lock:
+            try:
+                binding = self._security_local_scope(session, scope)
+                books, stamp = self._snapshot()
+                book = books["private"]
+                require(next(reversed(book.security_history.governance), binding.policy_epoch) ==
+                        binding.governance_frontier, "controlled governance frontier changed")
+                view = book.security_history.view(accepted=book.version, governance=book.version)
+                actual = book.events.get(receipt)
+                if (not actual or actual["scope"] != scope or actual["op"] != "security-observe"
+                        or view.get(receipt, {}).get("status") != "admitted"):
+                    return DENIED.copy()
+                # Include the source itself AND all prior data in this bound
+                # isolated context. A changed route cannot cleanse earlier input.
+                closure = {"C": sorted(session._security_seen | {receipt}),
+                           "K_c": sorted(session._security_seen), "K_i": []}
+                payload = actual["data"]["payload"]
+                require(route_allowed(self._security_policy, binding.route,
+                                      own_tier=view[receipt]["admission"]["tier_id"],
+                                      payload=payload, sources=view, source_closure=closure,
+                                      live=True, evidence_ok=True, authority_ok=True, sink="sink-0",
+                                      protection_by_partition=self._security_protection),
+                        "controlled observation route denied")
+                require(self._current(stamp) and self._security_local_scope(session, scope) == binding,
+                        "controlled read frontier changed")
+                session._security_seen.add(receipt)
+                return {"status": "ready", "text": payload, "untrusted": True}
+            except (Invalid, KeyError, TypeError, OSError):
+                return DENIED.copy()
 
     def approve(self, session, scope, action, destination, target_level, payload, *, ttl):
         """Owner-side, single use. Not an instruction to perform the action."""

@@ -16,6 +16,7 @@ from .ledger import effective_time
 from .client import Client
 from .operator import operate
 from .wire import DEFAULT_EDITION, Invalid, require
+from .security import screen, validate_action_scope
 from .workspace import Workspace, locked
 
 
@@ -84,6 +85,7 @@ class Console:
         self.w, self.scope = workspace, scope
         self.ask, self.say, self.secret = ask, say, secret
         self._redaction = None  # one verified logical copy per console invocation
+        self._native_console = False  # only run_console opens the trusted interactive ingress
         require(scope in workspace.config["scopes"] and workspace.config["levels"] == ["private"],
                 "interactive console is for a single private partition; use protected operator controls")
 
@@ -104,6 +106,70 @@ class Console:
 
     def agree(self, question):
         return self.ask(question+" 输入 YES 确认，其他输入取消：").strip() == "YES"
+
+    def _require_native_console(self):
+        # A callable injected into a unit test, a CLI argument or a model role
+        # string is not a native human submission. This is the same-account
+        # trusted app boundary, not hardware presence or portable identity.
+        require(self._native_console and self.ask is input and self.say is print
+                and sys.stdin.isatty() and sys.stdout.isatty()
+                and getattr(self.w, "security_enabled", False),
+                "native owner control plane not available")
+
+    def owner_turn(self):
+        """Direct native ordinary statement; it never grants any action."""
+        self._require_native_console()
+        raw = self.ask("输入本轮原话，留空取消：")
+        if not raw.strip():
+            return None
+        result = self.w._record_console_turn(
+            self.scope, native_id=uid(), text=raw, proposal=None, action_scope="none")
+        self.say("已记录原生提交；此凭条不授权任何动作。")
+        return result
+
+    def _confirm_security_proposal(self, proposal, action_scope):
+        """Render the actual trusted snapshot, then bind the exact selection.
+
+        The caller supplies a pending proposal from the trusted control plane,
+        never a model-facing arbitrary text approval RPC. It still has no
+        authority until the committed turn is looked up and consumed against
+        the actual current target and policy by that same control plane.
+        """
+        self._require_native_console()
+        validate_action_scope(action_scope)
+        require(type(action_scope) is dict and type(proposal) is dict
+                and proposal.keys() == {"title", "target", "head", "options"}
+                and proposal["target"] == action_scope["target"]
+                and proposal["head"] == action_scope["head"]
+                and type(proposal["title"]) is str and bool(proposal["title"].strip())
+                and type(proposal["options"]) is list and 2 <= len(proposal["options"]) <= 32
+                and all(type(opt) is str and opt.strip() and len(opt) <= 8192
+                        for opt in proposal["options"]),
+                "invalid presented security proposal")
+        # Freeze and render the exact actual order/target/head, including actual
+        # effects/route/expiry, before the native response arrives. JSON quoted
+        # rendering preserves content while neutralizing terminal controls.
+        shown = deepcopy(proposal)
+        scope_snapshot = deepcopy(action_scope)
+        require(screen([shown["title"], *shown["options"]]) == "public",
+                "controlled proposal requires prior redaction")
+        self.say(show({"title": shown["title"], "target": shown["target"], "head": shown["head"],
+                       "action_scope": scope_snapshot}))
+        for i, option in enumerate(shown["options"], 1):
+            self.say(f"{i}. "+show(option))
+        raw = self.ask("输入实际确认的编号，留空取消：")
+        chosen = raw.strip()
+        if not chosen:
+            return None
+        require(chosen.isascii() and chosen.isdigit() and len(chosen) <= 2
+                and 1 <= int(chosen) <= len(shown["options"]),
+                "invalid native selection")
+        index = int(chosen)-1
+        require(shown["options"][index] == scope_snapshot["effect"],
+                "selection does not authorize the displayed action scope")
+        shown["chosen"] = index
+        return self.w._record_console_turn(self.scope, native_id=uid(), text=raw,
+                                           proposal=shown, action_scope=scope_snapshot)
 
     def version(self):
         return self.owner("status")["version"]
@@ -748,6 +814,8 @@ class Console:
                 state = self.owner("status")
                 self.say(f"{self.scope}：版本 {state['version']}，待处理原件 {state['progress']['pending']} 条。")
                 self.say("1 待审  2 新增或纠错  3 查日期与撤回  4 待处理原件  5 检索  6 任务  7 备份  8 暂停  9 本机模型  10 人工保留原文  11 应急净化与墓碑（逻辑副本）")
+                if getattr(self.w, "security_enabled", False):
+                    self.say("12 记录原生普通发言（不是动作授权）")
             else:
                 self.say("已暂停，不能读写记忆。8 重新启用")
             option = self.ask("输入编号，留空退出：").strip()
@@ -763,6 +831,8 @@ class Console:
                     self.redaction()
                 elif not paused and option == "10":
                     self.reserved()
+                elif not paused and option == "12" and getattr(self.w, "security_enabled", False):
+                    self.owner_turn()
                 elif not paused and option in "1234567" and len(option) == 1:
                     [self.queue, self.intake, self.inspect, self.pending, self.search,
                      self.task, self.backup][int(option)-1]()
@@ -773,6 +843,8 @@ class Console:
 def run_console(w, scope):
     require(sys.stdin.isatty() and sys.stdout.isatty(), "interactive terminal required")
     try:
-        Console(w, scope).loop()
+        console = Console(w, scope)
+        console._native_console = True
+        console.loop()
     except (EOFError, KeyboardInterrupt):
         print("\n已退出。先前确认写入的内容保留。")

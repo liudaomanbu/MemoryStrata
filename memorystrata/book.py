@@ -13,6 +13,7 @@ from .calibration import Calibration, name
 from .ledger import (EFFECTIVE_UTC_ZONES, ZONE, cites_effective, day, effective_tick,
                      effective_time, exact_effective, instant, synthesis_inputs)
 from .wire import DEFAULT_EDITION, PROJECT_POLICY as POLICY, REJECTION_FORMAT, Invalid, encode, require
+from .security import SECURITY_OPS, SecurityHistory
 
 BASE_GRADES = ("direct", "reported", "inferred")
 
@@ -154,6 +155,7 @@ class Book:
 
     def __init__(self):
         self.events = {}
+        self.security_history = SecurityHistory()
         self._review_prefixes = _ReviewPrefixes()
         self.raw = {}
         # Only new, explicit events use these views. Never feed them to state slots.
@@ -195,7 +197,7 @@ class Book:
 
     def accept(self, event, *, publish=False):
         """Mutates a private candidate only. On exception discard the book."""
-        exact(event, "id at op scope data")
+        exact(event, "id at op scope data", "admission")
         uid, scope, at, arg = (event[k] for k in ("id", "scope", "at", "data"))
         require(name(uid) and uid not in self.events and name(scope), "event identity or scope")
         require(type(at) is str and (self.last is None or instant(at) >= self.last), "publication order")
@@ -208,8 +210,12 @@ class Book:
                     "owner-intake-review": self._owner_intake_review,
                     "owner-intake-date": self._owner_intake_date}
         op = event["op"]
-        require(name(op) and op in handlers, "unsupported project event")
-        touched = (self._task(uid, scope, arg, publish=publish) if op == "task"
+        require(name(op) and (op in handlers or op in SECURITY_OPS), "unsupported project event")
+        self.security_history.accept(event, self.version)
+        # Security originals are journaled but do not become a factual claim,
+        # a normal raw-receipt queue item or an executable instruction.
+        touched = (set() if op in SECURITY_OPS else
+                   self._task(uid, scope, arg, publish=publish) if op == "task"
                    else handlers[op](uid, scope, arg))
         if op != "signal":
             prefix = self._review_prefixes.get(scope)
