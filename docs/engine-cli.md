@@ -21,8 +21,8 @@
 | `skill list --home ABS_VAULT [--scope NAME]` | 只列指定范围的技能描述，结果键 `skills`。 |
 | `skill remove --home ABS_VAULT --name NAME [--scope NAME]` | 显式删除一个准确的受管技能，交由原组件核对完整清单和删除已登记文件；不会递归删除其他文件。 |
 | `skill map --home ABS_VAULT [--scope NAME] --mode plan` | 只输出候选入口 `entry`；不登记目标或修改宿主。此处的模型身份未知，不能用自报模型排除技能。 |
-| `skill map --home ABS_VAULT [--scope NAME] --mode directory --target ABS_TARGET [--kind skills\|rules]` | 将选定作用域的技能目录（默认）或规则目录映射到显式目标；不复制源件、不自动查找宿主目录。 |
-| `skill map --home ABS_VAULT [--scope NAME] --mode antigravity --target ABS_TARGET/skills.json` | 仅接受 `skills`，在指定普通 JSON 中登记选定作用域的技能项，保留无关字段及用户条目。 |
+| `skill map --home ABS_VAULT [--scope NAME] --mode directory --target ABS_TARGET [--kind skills\|rules] --preview` | 只读核对选定作用域的完整静态候选闭包，不复制源件、不创建链接、不自动查找宿主目录。 |
+| `skill map --home ABS_VAULT [--scope NAME] --mode antigravity --target ABS_TARGET/skills.json --preview` | 仅接受 `skills`，只读核对完整静态候选闭包，不修改 JSON。 |
 | `skill unlink --home ABS_VAULT --target ABS_TARGET` | 只撤回本库对该目标登记且重验一致的链接或配置项，不删除权威指导树。 |
 | `rule read --home ABS_VAULT [--scope NAME]` | 返回所选范围规则文本 `text`。 |
 | `rule set --home ABS_VAULT [--scope NAME]` | 从 stdin 显式设定公共规则（同内容保持 unchanged）。 |
@@ -41,9 +41,11 @@ python3 -m memorystrata skill map --home /ABS_VAULT --mode plan
 
 `skill add --input-format json` 使用仅含两个字段的对象：`{"text":"完整 SKILL.md","resources":{"references/note.md":"合成说明"}}`。资源键不是文件读取路径；它是原技能清单内的逻辑相对名称，所有内容由 stdin 提供，再由既有安全校验接收。不能读取任意脚本/外部文档，也不执行任何脚本。
 
-写映射时，目标父目录须已存在且由操作者控制；目标必须是位于总库之外的明确绝对路径。已存在但未登记的目录目标、配置中的用户同路径项或登记后被人工改动的配置均拒绝接管。对同一受管映射重复调用返回 `unchanged`；新建返回 `mapped`；若此前通过已核模型登记的受管项带有排除项，本次按未知模型重新同步会清除该项的排除清单，返回 `updated`。成功响应中的 `host_load_verified: false` 表示只核实了本机映射，不证明外壳发现、加载或获准执行技能。Antigravity 分支固定使用 `verified_model=None`，不接受自报模型来生成排除项。目录链接不是只读屏障；只显式选择可向该目标披露的指导作用域。
+目标父目录须已存在且由操作者控制；目标位于总库之外且必须是显式绝对路径。静态候选只接受经过完整清单重验的 `procedure` 技能与规则，拒绝 `capability`、非受管条目及尚未接入完整执行授权的附属脚本；规则父目录也不能连带暴露这些内容。原通用 `--mode plan` 保持只读展示，未知模型不排除能力技能，这种展示不是静态启用。Antigravity 固定使用 `verified_model=None`，不接收模型自报。
 
-例如，在已初始化的合成总库及独立的普通临时目录上，运行两次 `skill map --home ABS_VAULT --mode antigravity --target ABS_FIXTURE/skills.json`，再运行 `skill unlink --home ABS_VAULT --target ABS_FIXTURE/skills.json`。这复用指导目录既有的映射登记，不为插件建立跨进程安装回执（#319 B 仍暂缓）。命令分派及普通隔离 JSON 文件的证据不等于 Windows 真实 junction/重解析点、商业宿主自动发现或实际业务验收；这些仍归口 #88。
+例如，在已经初始化的合成总库与独立普通临时目录中，`skill map --home ABS_VAULT --mode antigravity --target ABS_FIXTURE/skills.json --preview` 返回本次候选的 `expected_closure` 及清单摘要，覆盖 vault、目标、模式、作用域、规则、全部 procedure 正文、元数据与受管资源。在同一作用域锁内重新核对该摘要；缺失、改变或越界内容均拒绝。**摘要是内容身份，不是授权**。在 #385/#381 真正的受控 `Sink-4 OwnerTurnReceipt` 签验及路线核实接入之前，两种静态映射实写入口都不会激活；即使带正确 `--expected-closure`，仍返回 `{"status":"unavailable","reason":"owner_receipt_not_wired","owner_receipt_verified":false,"host_load_verified":false}`，退出码 1。不存在合成路径名字或调用者参数绕过。
+
+已经登记的静态映射保持精确 `unlink` 撤回；不删除权威源件，已有普通 JSON 的无关字段及用户项保留。任何作用域存在登记时，`add_skill / remove_skill / set_rule` 会改变其闭包的操作均拒绝；幂等无改动仍可成功。先准确撤回本作用域全部登记才能继续修改。该锁只管受管接口并发，不是防同帐号程序直接改磁盘的 OS 隔离；不从旧目录属主或映射记录推断新授权。未引入 #319 B 或完整 Q3 动态投影；真正激活与完整运行时防漂移待 #385/#381 对接及 #88 真机验收。便携包实际普通合成证据仅涵盖只读候选、拒绝实写及已有登记精确撤回；未验证物理链接、真实品牌加载或真实业务闭环。
 
 ## 3. 插件隔离预览
 
