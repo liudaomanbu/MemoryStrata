@@ -19,7 +19,7 @@ from .security import screen
 from .skills_open import MAX_BYTES, MAX_ENTRIES, _directory, _parse, _part, _skill, _text, _windows_check_handle, visible
 from .wire import Invalid, require, sha
 
-FORMAT = "memorystrata.guidance/1"
+FORMAT = "memorystrata.guidance"
 ROOT_FILE = "manifest.json"
 LOCK_FILE = ".guidance-lock"
 MAPPINGS_FILE = "mappings.json"
@@ -368,10 +368,15 @@ def _lock(root):
             yield folder
 
 
+def _require_format(value):
+    require(value["format"] == FORMAT, "unsupported guidance format")
+
+
 def _meta(folder):
     result = _json_value(_read(folder, ROOT_FILE))
     exact(result, "format owner scope")
-    require(result["format"] == FORMAT and type(result["owner"]) is str
+    _require_format(result)
+    require(type(result["owner"]) is str
             and len(result["owner"]) == 32, "unmanaged guidance directory")
     return result
 
@@ -484,7 +489,8 @@ def _skill_inventory(path, owner, name):
         raw = _read(folder, ROOT_FILE)
         meta = _json_value(raw)
         exact(meta, "format owner name kind satisfied_by files")
-        require(meta["format"] == FORMAT and meta["owner"] == owner and meta["name"] == name
+        _require_format(meta)
+        require(meta["owner"] == owner and meta["name"] == name
                 and meta["kind"] in ("procedure", "capability") and names(meta["satisfied_by"])
                 and type(meta["files"]) is dict and SKILL_FILE in meta["files"],
                 "unmanaged skill")
@@ -606,7 +612,8 @@ class CanonicalGuidance:
             with _folder(skill) as folder:
                 meta = _json_value(_read(folder, ROOT_FILE))
                 exact(meta, "format owner name kind satisfied_by files")
-                require(meta["format"] == FORMAT and meta["owner"] == owner and meta["name"] == key
+                _require_format(meta)
+                require(meta["owner"] == owner and meta["name"] == key
                         and meta["kind"] in ("procedure", "capability") and names(meta["satisfied_by"])
                         and type(meta["files"]) is dict, "unmanaged skill")
                 if not visible(meta, verified_model):
@@ -737,7 +744,8 @@ def _records(folder):
     raw = _read(folder, MAPPINGS_FILE)
     registry = _json_value(raw)
     exact(registry, "format entries")
-    require(registry["format"] == FORMAT and type(registry["entries"]) is list
+    _require_format(registry)
+    require(type(registry["entries"]) is list
             and len(registry["entries"]) <= MAX_ENTRIES, "invalid managed mappings")
     seen = set()
     for item in registry["entries"]:

@@ -8,6 +8,7 @@ import sys
 
 def freeze(workspace, scope, *, profile, port, limit, timeout, review_undated=False):
     from memorystrata.client import Client
+    from memorystrata.extraction_evidence import MODEL_RUN_FORMAT
     from memorystrata.journal import stable
     from memorystrata.wire import require, sha
     from memorystrata.worker import LocalModel, Worker
@@ -40,7 +41,7 @@ def freeze(workspace, scope, *, profile, port, limit, timeout, review_undated=Fa
                 if trace[eid] and ev["scope"] == scope and ev["op"] == "assess" and ev["data"]["receipt"] in fresh:
                     model_rows.append({"event": eid, "sha256": sha(stable(ev))})
             require(model_rows, "no validated results attributable to the local model")
-            proof = {"format": "model-run-proof-v1", "workspace": workspace.identity, "scope": scope,
+            proof = {"format": MODEL_RUN_FORMAT, "workspace": workspace.identity, "scope": scope,
                      "snapshot": stamp["private"], "assessments": model_rows,
                      "model": client.session.profile.model, "review_undated": review_undated}
             return proof, result
