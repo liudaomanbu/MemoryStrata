@@ -474,6 +474,13 @@ SECURITY_OPS = frozenset(("security-observe", "security-owner-turn", "security-c
 GOVERNANCE_ACTIONS = frozenset(("invalidate", "tombstone"))
 
 
+def has_security_originals(events):
+    """Presence is not a live frontier or a portable trust assertion."""
+    return any(type(event) is dict and
+               (event.get("op") in SECURITY_OPS or "admission" in event)
+               for event in events)
+
+
 class SecurityHistory:
     """Deterministic projection of additional, append-only security originals.
 

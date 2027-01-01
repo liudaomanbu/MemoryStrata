@@ -246,11 +246,20 @@ class ControlledJournalRecords(unittest.TestCase):
         store._commit_security(tomb, expected=2)
         self.assertEqual(store.security_view(accepted=1, governance=1), {"fact-a": {"status": "isolated"}})
         # Only the test's newly created synthetic Git stores are compared.
+        from memorystrata.journal import parse, reconstruct
+        from memorystrata.ledger import package
         saved = store.inputs()
-        reconstructed = Journal.rebuild(root/"reconstructed.git", saved)
-        self.assertEqual(authority.export(reconstructed.path), authority.export(store.path))
-        self.assertEqual(reconstructed.security_view(accepted=1, governance=1),
+        snapshot, _, reconstructed = reconstruct("private", parse(saved)["journal"]["events"])
+        self.assertEqual(package(snapshot), authority.export(store.path))
+        self.assertEqual(reconstructed.security_history.view(accepted=1, governance=1),
                          store.security_view(accepted=1, governance=1))
+        # Deterministic historical bytes do not authorize use of a restored
+        # copy with an unverified current governance frontier.
+        target = root/"reconstructed.git"
+        with self.assertRaisesRegex(Invalid, "security frontier unverified"):
+            Journal.rebuild(target, saved)
+        self.assertFalse(target.exists())
+        self.assertEqual(store.inputs(), saved)
 
     def test_ordinary_journal_submit_cannot_mint_owner_turn_or_admission(self):
         from memorystrata.journal import Journal
@@ -266,3 +275,25 @@ class ControlledJournalRecords(unittest.TestCase):
             with self.assertRaises(Invalid):
                 store.commit([proposed], expected=0)
             self.assertEqual(store.inputs(), before)
+
+    def test_new_security_backup_preserves_archive_but_not_unknown_future_authority(self):
+        from memorystrata.recovery import Kit
+        from memorystrata.workspace import Workspace, default_config
+        root = Path(self.enterContext(TemporaryDirectory()))
+        w = Workspace.create(root/"ordinary-fixture", default_config("unit"))
+        store = w.broker.stores["private"]
+        record = event("observation", "security-observe", {"payload": "fictional private observation"},
+                       admission=admission(1, "new-native"))
+        store._commit_security([record], expected=0)
+        kit = Kit.create(root/"independent-fixture", w)
+        archive = root/"synthetic-archive"
+        kit.backup(w, archive)
+        saved = {p.name: p.read_bytes() for p in archive.iterdir()}
+        self.assertEqual(kit.verify_backup(archive)["status"],
+                         "preflight_security_frontier_unverified")
+        target = root/"not-created"
+        with self.assertRaisesRegex(Invalid, "security frontier unverified"):
+            kit.restore(archive, target)
+        self.assertFalse(target.exists())
+        self.assertEqual({p.name: p.read_bytes() for p in archive.iterdir()}, saved)
+        self.assertEqual(store.read().events["observation"], record)
