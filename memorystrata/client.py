@@ -115,11 +115,38 @@ class Client:
     """Per transport connection. Do not reissue it to evade a taint or revoke."""
 
     def __init__(self, workspace, scope, profile="local", *, triage_source=None, mount_scopes=(), harness=None):
+        session = workspace.issue(profile, harness=harness)
+        self._initialize(workspace, scope, profile, session, triage_source=triage_source,
+                         mount_scopes=mount_scopes, harness=harness)
+
+    @classmethod
+    def _from_native_binding(cls, workspace, scope, *, binding_id, host, generation, current, native_session):
+        """Only the trusted owner dispatcher calls this, never a wire field."""
+        require(cls is Client and workspace.security_enabled, "native security binding unavailable")
+        session = workspace._issue_local_bound("local", scope, binding_id=binding_id, host=host,
+                                                generation=generation, current=current,
+                                                native_session=native_session)
+        result = cls.__new__(cls)
+        try:
+            result._initialize(workspace, scope, "local", session, harness=host)
+        except Exception:
+            workspace.broker.revoke(session)
+            raise
+        return result
+
+    def _native_capture_level(self, offer, *, current, context=None):
+        return self.gate._native_capture_level(self.session, self.scope, offer, current=current, context=context)
+
+    def _commit_native_capture(self, offer, *, current, context=None, owner_evidence=None):
+        return self.gate._commit_native_capture(self.session, self.scope, offer, current=current,
+                                                context=context, owner_evidence=owner_evidence)
+
+    def _initialize(self, workspace, scope, profile, session, *, triage_source=None, mount_scopes=(), harness=None):
         self.w = workspace
         self.profile = profile
         self.scope = scope
         self.harness = harness
-        self.session = workspace.issue(profile, harness=harness)
+        self.session = session
         self.gate = workspace.broker
         require(name(scope) and self.gate._live(self.session, scope), "scope not admitted")
         self.nav = Navigator(self.gate)

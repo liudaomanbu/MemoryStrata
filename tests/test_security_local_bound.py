@@ -504,6 +504,72 @@ class WorkspaceLocalBinding(unittest.TestCase):
         self.assertEqual(w.broker.stores["private"].read().version, 0)
 
     @unittest.skipUnless(which("git"), "git is required")
+    def test_native_dispatcher_contract_one_raw_receipt_unverified_producer(self):
+        from memorystrata.client import Client
+        from memorystrata.harness_plugins import Binding, CaptureOffer
+        from memorystrata.workspace import Workspace, _local_route
+        from dataclasses import replace
+
+        cfg = self.config()
+        rows = cfg["local_security"]["bindings"]
+        for ident, host in (("native-codex", "codex"), ("native-agy", "agy")):
+            native_route = _local_route(ident).record()
+            rows.append({**rows[0], "id": ident, "host": host, "route": native_route})
+            cfg["local_security"]["tiers"][2]["routes"].append(native_route)
+        root = Path(self.enterContext(TemporaryDirectory()))
+        w = Workspace.create(root/"fixture", cfg, device_id="node-fixture")
+        state = {"current":True}
+        current = lambda: state["current"]
+        generation = "d"*32
+        opts = dict(binding_id="native-codex", host="codex", generation=generation,
+                    current=current, native_session="fictional-session")
+        with self.assertRaises(Invalid):
+            Client._from_native_binding(w, "unit", **{**opts,"host":"agy"})
+        c = Client._from_native_binding(w, "unit", **opts)
+        self.addCleanup(c.close)
+        self.assertEqual(c.session._security_binding.binding_id, "native-codex")
+        self.assertEqual(c.call({"action":"capture","id":"wire-in","text":"fictional"}),
+                         {"status":"denied"})
+        # Explicitly fictional in-process adapter contract; no native host,
+        # human verification or caller-selected proof is simulated as real.
+        b = Binding("codex","unit","native-codex","fictional-session",True,True)
+        from memorystrata.journal import stable
+        def occurrence(turn):
+            return "h-" + sha(stable(["native-capture","unit","native-codex","codex",
+                                      "fictional-session",turn]))[:52]
+        offer = CaptureOffer(occurrence("turn-one"),b,int(generation,16),"turn-one",
+                             "fictional same text",object())
+        with self.assertRaises(Invalid):
+            c._native_capture_level(replace(offer,binding=replace(b,session="other-session")),current=current)
+        with self.assertRaises(Invalid):
+            c._native_capture_level(replace(offer,epoch=1),current=current)
+        with self.assertRaises(Invalid):
+            c._native_capture_level(replace(offer,capture_id="h-fictional-other"),current=current)
+        self.assertEqual(c._native_capture_level(offer,current=current),"private")
+        store = w.broker.stores["private"]
+        self.assertEqual(store.read().version,0)
+        first = c._commit_native_capture(offer,current=current)
+        self.assertEqual(first["status"],"received")
+        record = store.read().events[first["receipt"]]
+        self.assertEqual(record["data"]["text"],"fictional same text")
+        self.assertEqual(record["admission"]["proof"],OBS)
+        self.assertEqual(record["admission"]["occurrence_id"],offer.capture_id)
+        self.assertEqual(store.read().security_history.turns,{})
+        self.assertEqual(c._commit_native_capture(offer,current=current),
+                         {"status":"already_recorded","receipt":first["receipt"]})
+        second = c._commit_native_capture(replace(offer,capture_id=occurrence("turn-two"),turn="turn-two"),
+                                          current=current)
+        self.assertEqual(second["status"],"received")
+        self.assertNotEqual(first["receipt"],second["receipt"])
+        self.assertEqual(store.read().events[second["receipt"]]["admission"]["C"],[first["receipt"]])
+        state["current"]=False
+        with self.assertRaises(Invalid):
+            c._native_capture_level(offer,current=current)
+        self.assertEqual(c._commit_native_capture(offer,current=current), {"status":"denied"})
+        self.assertEqual(store.read().version,2)
+        self.assertEqual(store.read().events[first["receipt"]],record)
+
+    @unittest.skipUnless(which("git"), "git is required")
     def test_non_native_console_cannot_supply_governance_selection(self):
         from memorystrata.console import Console
         from memorystrata.workspace import Workspace

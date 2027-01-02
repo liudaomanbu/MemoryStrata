@@ -80,6 +80,11 @@ class LocalBinding:
     governance_frontier: str
     tier_id: str
     route: CompleteRoute
+    native_host: str | None = None
+    native_generation: str | None = None
+    native_session: str | None = field(default=None, repr=False)
+    owner_turns: bool = False
+    registration_current: object = field(default=None, compare=False, repr=False)
 
 
 @dataclass
@@ -589,6 +594,11 @@ class Broker:
                 return PENDING.copy()
 
     def _capture_fields(self, session, scope, external_id, content, *, targets=None, edition=DEFAULT_EDITION, context=None):
+        require(self._security_policy is None, "ordinary capture route not available under controlled security")
+        return self._capture_record(session, scope, external_id, content,
+                                    targets=targets, edition=edition, context=context)
+
+    def _capture_record(self, session, scope, external_id, content, *, targets=None, edition=DEFAULT_EDITION, context=None):
         require(name(scope) and self._live(session, scope) and session.profile.collect
                 and name(external_id) and name(edition) and text(content) and len(content) <= 65536
                 and (targets is None or names(targets)) and (context is None or name(context)),
@@ -723,6 +733,104 @@ class Broker:
                 "controlled local ingress unavailable")
         return binding
 
+    def _native_capture_details(self, session, scope, offer, *, current, context=None):
+        """Valid only under the original workspace -> Broker locks."""
+        from .harness_plugins import CaptureOffer, _opaque
+        binding = self._security_local_scope(session, scope)
+        require(type(offer) is CaptureOffer and binding.native_host is not None
+                and offer.binding.target == binding.native_host
+                and offer.binding.binding_id == binding.binding_id
+                and offer.binding.scope == scope
+                and offer.binding.session == binding.native_session
+                and offer.binding.auto_capture and offer.binding.levels == ("private",)
+                and _opaque(offer.turn)
+                and offer.capture_id == "h-" + sha(stable(["native-capture", scope, binding.binding_id,
+                                                            binding.native_host, binding.native_session,
+                                                            offer.turn]))[:52]
+                and type(offer.epoch) is int and offer.epoch == int(binding.native_generation, 16)
+                and callable(current) and current() is True,
+                "native capture binding unavailable")
+        level, uid, data = self._capture_record(session, scope, offer.capture_id, offer.original,
+                                                edition=session.profile.edition, context=context)
+        require(level == "private" and not self._access(session, scope, level),
+                "native capture outside controlled route")
+        books, stamp = self._snapshot()
+        book = books["private"]
+        frontier = next(reversed(book.security_history.governance), binding.policy_epoch)
+        require(frontier == binding.governance_frontier
+                and not any(uid in other.events for k, other in books.items() if k != level),
+                "native capture frontier changed")
+        existing = book.events.get(uid)
+        if existing is not None:
+            require(existing["op"] == "capture" and existing["scope"] == scope
+                    and existing["data"] == data
+                    and existing.get("admission", {}).get("occurrence_id") == offer.capture_id
+                    and existing["admission"]["principal_id"] == binding.principal_id
+                    and existing["admission"]["binding_id"] == binding.binding_id,
+                    "native capture identity changed")
+        else:
+            index = book.security_history.view(accepted=book.version, governance=book.version)
+            seen = sorted(session._security_seen)
+            require(route_allowed(self._security_policy, binding.route, own_tier=binding.tier_id,
+                                  payload=data, sources=index,
+                                  source_closure={"C":seen,"K_c":seen,"K_i":seen},
+                                  live=True, evidence_ok=True, authority_ok=True, sink="sink-1",
+                                  protection_by_partition=self._security_protection),
+                    "native capture route denied")
+        require(self._current(stamp) and self._security_local_scope(session, scope) == binding
+                and current() is True, "native capture changed")
+        return binding, book, stamp, uid, data, existing
+
+    def _native_capture_level(self, session, scope, offer, *, current, context=None):
+        require(self._security_locker is not None, "native capture unavailable")
+        with self._security_locker(scope), self.lock:
+            self._native_capture_details(session, scope, offer, current=current, context=context)
+            return "private"
+
+    def _commit_native_capture(self, session, scope, offer, *, current, context=None, owner_evidence=None):
+        """The sole typed native FIFO write input; never a Client wire action."""
+        try:
+            require(self._security_locker is not None, "native capture unavailable")
+            # Phase A interface accepts no unproved human evidence. The
+            # independent native-human evidence contract is not a Boolean
+            # or a self-reported label; only the actual verifier may supply it.
+            require(owner_evidence is None, "native owner evidence not integrated")
+            with self._security_locker(scope), self.lock:
+                binding, book, stamp, uid, data, existing = self._native_capture_details(
+                    session, scope, offer, current=current, context=context)
+                if existing is not None:
+                    # A true old acceptance is not a new write, authority or
+                    # additional assertion of human identity.
+                    return {"status": "already_recorded", "receipt": uid}
+                seen = sorted(session._security_seen)
+                previous = next((key for key, row in reversed(book.security_history.admissions.items())
+                                 if row["scope"] == scope
+                                 and row["admission"]["binding_id"] == binding.binding_id), None)
+                admission = {"principal_id":binding.principal_id, "device_id":binding.device_id,
+                             "venue":binding.venue, "binding_id":binding.binding_id,
+                             "binding_epoch":binding.binding_epoch, "policy_epoch":binding.policy_epoch,
+                             "governance_frontier":binding.governance_frontier,
+                             "acceptance_position":book.version+1, "occurrence_id":offer.capture_id,
+                             "roles":{"observer":binding.principal_id, "producer":"unknown",
+                                      "signer":None, "authorizer":None, "executor":None},
+                             "p_hist":[], "proof":{"observation":"local_bound", "producer":"unverified",
+                                                     "authorization":"unverified", "execution":"unverified"},
+                             "tier_id":binding.tier_id, "after":[previous] if previous else [],
+                             "C":seen, "K_c":seen, "K_i":seen, "W_lock":None}
+                validate_admission(admission)
+                require(self._current(stamp) and self._security_local_scope(session, scope) == binding
+                        and current() is True, "native capture changed before write")
+                self.stores["private"]._commit_security(
+                    [{"id":uid,"op":"capture","scope":scope,"at":utc(),"data":data,
+                      "admission":admission}], expected=book.version)
+                session._security_seen.add(uid)
+                session.taint = highest(session.taint, "private")
+                return {"status":"received","receipt":uid}
+        except GitProcessError:
+            return {"status":"unavailable"}
+        except (Invalid, OSError, TypeError, KeyError, ValueError, AttributeError):
+            return DENIED.copy()
+
     def _observe_controlled_local(self, session, scope, occurrence, payload):
         """Trusted local adapter entry, not part of the model-facing protocol.
 
@@ -825,6 +933,7 @@ class Broker:
     def approve(self, session, scope, action, destination, target_level, payload, *, ttl):
         """Owner-side, single use. Not an instruction to perform the action."""
         with self.lock:
+            require(self._security_policy is None, "controlled outbound approval route not integrated")
             require(self._live(session, scope) and name(action) and text(destination)
                     and type(ttl) is int and 0 < ttl <= 3600 and text(payload), "invalid approval")
             require(self.destinations.get(destination) == target_level and target_level in ORDER, "unknown destination")
@@ -837,7 +946,8 @@ class Broker:
     def release(self, session, scope, action, destination, target_level, payload, *, approval=None):
         """Final-byte permit for a trusted host. Does NOT transmit anything."""
         with self.lock:
-            if not self._live(session, scope) or not name(action) or not text(destination) or not text(payload):
+            if (self._security_policy is not None or not self._live(session, scope)
+                    or not name(action) or not text(destination) or not text(payload)):
                 return DENIED.copy()
             try:
                 require(self.destinations.get(destination) == target_level, "incorrect destination level")

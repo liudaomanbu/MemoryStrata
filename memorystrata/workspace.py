@@ -126,10 +126,15 @@ def _security_config(cfg):
             "native owner route must be explicitly configured")
     seen, pairs = set(), set()
     for b in raw["bindings"]:
-        exact(b, "id profile scope device_id principal_id tier_id route")
+        exact(b, "id profile scope device_id principal_id tier_id route", "host owner_turns")
+        host, owner_turns = b.get("host"), b.get("owner_turns", False)
         require(all(name(b[k]) and b[k] != "unknown" for k in ("id", "profile", "scope",
                     "device_id", "principal_id", "tier_id")) and b["id"] not in seen
-                and (b["profile"], b["scope"]) not in pairs and b["scope"] in cfg["scopes"]
+                and (host is None or (host in ("agy", "codex", "claude-code") and b["profile"] == "local"))
+                and type(owner_turns) is bool
+                and (not owner_turns or host is not None and b["principal_id"] == "owner")
+                and (host is not None or (b["profile"], b["scope"]) not in pairs)
+                and b["scope"] in cfg["scopes"]
                 and cfg["scopes"][b["scope"]] == "private", "invalid local security binding")
         profile = profile_for(cfg, b["profile"])
         require(b["scope"] in profile.scopes and profile.environment == "local"
@@ -141,7 +146,8 @@ def _security_config(cfg):
                 and _local_route(b["id"]) in tier.routes,
                 "binding must name its complete private local route")
         seen.add(b["id"])
-        pairs.add((b["profile"], b["scope"]))
+        if host is None:
+            pairs.add((b["profile"], b["scope"]))
     return policy, deepcopy(raw["bindings"])
 
 
@@ -450,9 +456,9 @@ class Workspace:
         except OSError:
             raise Invalid("node identity unavailable") from None
 
-    def _security_binding_epoch(self, scope, device, binding_id):
+    def _security_binding_epoch(self, scope, device, binding_id, *, host=None, generation=None):
         return sha(stable([self.identity, self.security_epoch, scope,
-                          self.context_epochs.get(scope), device, binding_id]))
+                          self.context_epochs.get(scope), device, binding_id, host, generation]))
 
     def _security_binding_live(self, binding, scope):
         # Called within the workspace lock by the trusted Broker. No new
@@ -468,35 +474,57 @@ class Workspace:
                         and configured["tier_id"] == binding.tier_id and binding.venue == "local-bound"
                         and binding.route == _local_route(configured["id"])
                         and binding.policy_epoch == self.security_epoch
-                        and binding.binding_epoch == self._security_binding_epoch(scope, device, configured["id"]))
-        except (Invalid, OSError, KeyError, TypeError):
+                        and configured.get("host") == binding.native_host
+                        and configured.get("owner_turns", False) == binding.owner_turns
+                        and (binding.native_host is None or (callable(binding.registration_current)
+                             and binding.registration_current() is True))
+                        and binding.binding_epoch == self._security_binding_epoch(scope, device, configured["id"],
+                            host=binding.native_host, generation=binding.native_generation))
+        except Exception:  # verifier failures must be closed, never disclose an exception
             return False
 
     def _security_frontier(self, book):
         return next(reversed(book.security_history.governance), self.security_epoch)
 
-    def _issue_local_bound(self, profile, scope):
-        """Internal adapter entry. Generic Client/CLI profile selection never calls it.
+    def _issue_local_bound(self, profile, scope, *, binding_id=None, host=None,
+                           generation=None, current=None, native_session=None):
+        """Trusted selection of the exact declared local or live native binding.
 
-        The trusted host selects its explicit configured binding, not a
-        model-supplied self declaration. Actual external-host adoption waits
-        until its data routes are integrated; no portable identity is asserted.
+        Generic Client/CLI profile selection never calls this method. Native
+        identity is an actual dispatcher registration, not a proof of a human.
         """
         with self._security_locked(scope):
+            native = binding_id is not None
+            if native:
+                from .harness_plugins import _opaque
+                require(name(binding_id) and host in ("agy", "codex", "claude-code")
+                        and type(generation) is str and len(generation) == 32
+                        and all(c in "0123456789abcdef" for c in generation)
+                        and callable(current) and current() is True and _opaque(native_session),
+                        "native registration unavailable")
+            else:
+                require(host is generation is current is native_session is None,
+                        "incomplete native registration")
             configured = next((x for x in self._security_bindings
-                               if (x["profile"], x["scope"]) == (profile, scope)), None)
+                               if (x["profile"], x["scope"]) == (profile, scope)
+                               and (x["id"] == binding_id and x.get("host") == host if native
+                                    else x.get("host") is None)), None)
             device = self._security_device()
             require(configured is not None and configured["device_id"] == device,
                     "local binding unavailable")
             p = profile_for(self.config, profile)
-            bound = replace(p, scopes=(scope,), device_id=device)
+            bound = replace(p, scopes=(scope,), device_id=device,
+                            harness=host if native else p.harness)
             books, stamp = self.broker._snapshot()
             binding = LocalBinding(
                 vault=self.identity, scope=scope, principal_id=configured["principal_id"], device_id=device,
                 venue="local-bound", binding_id=configured["id"],
-                binding_epoch=self._security_binding_epoch(scope, device, configured["id"]),
+                binding_epoch=self._security_binding_epoch(scope, device, configured["id"],
+                                                           host=host, generation=generation),
                 policy_epoch=self.security_epoch, governance_frontier=self._security_frontier(books["private"]),
                 tier_id=configured["tier_id"], route=_local_route(configured["id"]),
+                native_host=host, native_generation=generation, native_session=native_session,
+                owner_turns=configured.get("owner_turns", False), registration_current=current,
             )
             require(self.broker._current(stamp) and self._security_binding_live(binding, scope),
                     "controlled local generation changed")
