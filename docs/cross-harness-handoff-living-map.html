@@ -1,0 +1,1996 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>跨 AI 外壳无缝断点接棒、5 字段工作记忆与上下文压缩防失忆活地图 · MemoryStrata</title>
+  <style>
+    :root {
+      --bg: #f4f7fb;
+      --surface: #ffffff;
+      --surface-alt: #edf2f9;
+      --surface-elevated: #f8fafd;
+      --text: #142033;
+      --text-muted: #4f5f78;
+      --border: #d5dfee;
+      --border-strong: #b0c2dc;
+      --primary: #2563eb;
+      --primary-soft: #dbeafe;
+      --primary-text: #1d4ed8;
+      --ok-bg: #ecfdf5;
+      --ok-border: #34d399;
+      --ok-text: #065f46;
+      --warn-bg: #fffbeb;
+      --warn-border: #fbbf24;
+      --warn-text: #92400e;
+      --block-bg: #fef2f2;
+      --block-border: #f87171;
+      --block-text: #991b1b;
+      --info-bg: #eff6ff;
+      --info-border: #60a5fa;
+      --info-text: #1e40af;
+      --purple-bg: #f5f3ff;
+      --purple-border: #a78bfa;
+      --purple-text: #5b21b6;
+      --svg-lane: #f1f5fb;
+      --svg-card: #ffffff;
+      --shadow: 0 6px 22px rgba(15, 23, 42, 0.06);
+      --radius: 14px;
+      --base-size: 15px;
+    }
+
+    html[data-theme="dark"] {
+      --bg: #0b1120;
+      --surface: #121b2e;
+      --surface-alt: #19253d;
+      --surface-elevated: #162136;
+      --text: #e6edf7;
+      --text-muted: #98a7c0;
+      --border: #263654;
+      --border-strong: #3b527d;
+      --primary: #3b82f6;
+      --primary-soft: rgba(37, 99, 235, 0.28);
+      --primary-text: #93c5fd;
+      --ok-bg: rgba(6, 95, 70, 0.32);
+      --ok-border: #10b981;
+      --ok-text: #6ee7b7;
+      --warn-bg: rgba(146, 64, 14, 0.32);
+      --warn-border: #f59e0b;
+      --warn-text: #fde68a;
+      --block-bg: rgba(153, 27, 27, 0.32);
+      --block-border: #ef4444;
+      --block-text: #fca5a5;
+      --info-bg: rgba(30, 64, 175, 0.32);
+      --info-border: #3b82f6;
+      --info-text: #93c5fd;
+      --purple-bg: rgba(91, 33, 182, 0.32);
+      --purple-border: #8b5cf6;
+      --purple-text: #ddd6fe;
+      --svg-lane: #162136;
+      --svg-card: #111a2c;
+      --shadow: 0 8px 28px rgba(0, 0, 0, 0.38);
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; font-size: var(--base-size); }
+    body.font-lg { --base-size: 16.5px; }
+
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.62;
+    }
+
+    code, .mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.87em;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      padding: 0.08rem 0.38rem;
+      border-radius: 6px;
+    }
+
+    /* Top Sticky Bar */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 60;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      box-shadow: 0 2px 12px rgba(15, 23, 42, 0.05);
+      padding: 0.62rem 1.2rem;
+    }
+    .topbar-inner {
+      max-width: 1320px;
+      margin: 0 auto;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.65rem;
+    }
+    .brand-group {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.55rem;
+    }
+    .lifecycle-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      background: var(--primary);
+      color: #ffffff;
+      font-size: 0.76rem;
+      font-weight: 700;
+      padding: 0.22rem 0.68rem;
+      border-radius: 999px;
+      letter-spacing: 0.01em;
+    }
+    .brand-title {
+      font-weight: 700;
+      font-size: 0.98rem;
+    }
+    .nav-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.3rem;
+      align-items: center;
+    }
+    .nav-links a {
+      text-decoration: none;
+      color: var(--text-muted);
+      font-size: 0.84rem;
+      font-weight: 600;
+      padding: 0.26rem 0.58rem;
+      border-radius: 8px;
+      transition: background 0.15s, color 0.15s;
+    }
+    .nav-links a:hover {
+      background: var(--surface-alt);
+      color: var(--primary-text);
+    }
+    .ctrl-group {
+      display: flex;
+      gap: 0.42rem;
+      align-items: center;
+    }
+    .btn-ctrl {
+      cursor: pointer;
+      background: var(--surface-alt);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.28rem 0.66rem;
+      font-size: 0.8rem;
+      font-weight: 600;
+      transition: border-color 0.15s, color 0.15s;
+    }
+    .btn-ctrl:hover {
+      border-color: var(--primary);
+      color: var(--primary-text);
+    }
+
+    .container {
+      max-width: 1320px;
+      margin: 0 auto;
+      padding: 1.35rem 1.2rem 3.8rem;
+    }
+
+    .module-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1.4rem 1.55rem;
+      box-shadow: var(--shadow);
+      margin-bottom: 1.45rem;
+    }
+
+    .module-tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      font-size: 0.76rem;
+      font-weight: 700;
+      padding: 0.18rem 0.6rem;
+      border-radius: 999px;
+      background: var(--primary-soft);
+      color: var(--primary-text);
+      margin-bottom: 0.55rem;
+    }
+
+    /* Module 1 */
+    .hero-head h1 {
+      margin: 0 0 0.55rem;
+      font-size: 1.56rem;
+      line-height: 1.32;
+    }
+    .core-question {
+      background: var(--surface-alt);
+      border-left: 4px solid var(--primary);
+      border-radius: 10px;
+      padding: 0.85rem 1.05rem;
+      margin-bottom: 0.85rem;
+    }
+    .core-question strong {
+      color: var(--primary-text);
+    }
+    .core-question p {
+      margin: 0;
+      font-size: 0.96rem;
+    }
+    .authority-notice {
+      font-size: 0.82rem;
+      color: var(--text-muted);
+      background: var(--surface-elevated);
+      border: 1px dashed var(--border-strong);
+      border-radius: 9px;
+      padding: 0.52rem 0.85rem;
+      margin-bottom: 1.1rem;
+    }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 1rem;
+      margin-bottom: 1.1rem;
+    }
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 1rem;
+    }
+    @media (max-width: 960px) {
+      .grid-2, .grid-3 { grid-template-columns: 1fr; }
+    }
+
+    .water-box {
+      border-radius: 12px;
+      padding: 0.95rem 1.1rem;
+      border: 1.5px solid var(--border);
+    }
+    .water-lock {
+      background: var(--block-bg);
+      border-color: var(--block-border);
+    }
+    .water-lock h3 { color: var(--block-text); }
+    .water-sync {
+      background: var(--ok-bg);
+      border-color: var(--ok-border);
+    }
+    .water-sync h3 { color: var(--ok-text); }
+    .water-box h3 {
+      margin: 0 0 0.42rem;
+      font-size: 0.98rem;
+      display: flex;
+      align-items: center;
+      gap: 0.4rem;
+    }
+    .water-box p {
+      margin: 0;
+      font-size: 0.88rem;
+      line-height: 1.56;
+    }
+
+    .choice-box {
+      border-radius: 12px;
+      padding: 0.95rem 1.1rem;
+      background: var(--surface-elevated);
+      border: 1px solid var(--border-strong);
+    }
+    .choice-rec {
+      border-top: 4px solid var(--primary);
+    }
+    .choice-alt {
+      border-top: 4px solid var(--warn-border);
+    }
+    .choice-box h3 {
+      margin: 0 0 0.45rem;
+      font-size: 0.96rem;
+    }
+    .choice-list {
+      margin: 0;
+      padding-left: 1.15rem;
+      font-size: 0.87rem;
+    }
+    .choice-list li {
+      margin-bottom: 0.32rem;
+    }
+
+    .triad-title {
+      margin: 0.2rem 0 0.7rem;
+      font-size: 1.04rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 0.4rem;
+    }
+    .asset-card {
+      background: var(--surface-elevated);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1rem 1.1rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.45rem;
+    }
+    .asset-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.4rem;
+    }
+    .asset-head h4 {
+      margin: 0;
+      font-size: 0.98rem;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 0.14rem 0.54rem;
+      border-radius: 999px;
+      font-size: 0.74rem;
+      font-weight: 700;
+      border: 1px solid transparent;
+      white-space: nowrap;
+    }
+    .pill-ok { background: var(--ok-bg); border-color: var(--ok-border); color: var(--ok-text); }
+    .pill-warn { background: var(--warn-bg); border-color: var(--warn-border); color: var(--warn-text); }
+    .pill-block { background: var(--block-bg); border-color: var(--block-border); color: var(--block-text); }
+    .pill-info { background: var(--info-bg); border-color: var(--info-border); color: var(--info-text); }
+    .pill-purple { background: var(--purple-bg); border-color: var(--purple-border); color: var(--purple-text); }
+
+    .asset-card p {
+      margin: 0;
+      font-size: 0.86rem;
+      color: var(--text-muted);
+      line-height: 1.54;
+    }
+    .asset-meta {
+      margin-top: auto;
+      padding-top: 0.45rem;
+      border-top: 1px dashed var(--border);
+      font-size: 0.82rem;
+      font-weight: 600;
+    }
+
+    /* Module 2: Scenario Sandbox */
+    .section-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 0.5rem;
+      margin-bottom: 0.95rem;
+    }
+    .section-header h2 {
+      margin: 0;
+      font-size: 1.26rem;
+    }
+    .section-sub {
+      font-size: 0.86rem;
+      color: var(--text-muted);
+    }
+
+    .scenario-tabs {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 0.7rem;
+      margin-bottom: 0.85rem;
+    }
+    @media (max-width: 1020px) {
+      .scenario-tabs { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (max-width: 580px) {
+      .scenario-tabs { grid-template-columns: 1fr; }
+    }
+
+    .scen-btn {
+      cursor: pointer;
+      text-align: left;
+      background: var(--surface-elevated);
+      color: var(--text);
+      border: 1.5px solid var(--border);
+      border-radius: 12px;
+      padding: 0.78rem 0.92rem;
+      transition: all 0.16s ease;
+      display: flex;
+      flex-direction: column;
+      gap: 0.25rem;
+    }
+    .scen-btn:hover {
+      border-color: var(--primary);
+      transform: translateY(-1px);
+    }
+    .scen-btn.active {
+      background: var(--primary-soft);
+      border-color: var(--primary);
+      box-shadow: 0 3px 12px rgba(37, 99, 235, 0.14);
+    }
+    .scen-btn-title {
+      font-weight: 700;
+      font-size: 0.93rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.35rem;
+    }
+    .scen-btn.active .scen-btn-title {
+      color: var(--primary-text);
+    }
+    .scen-btn-desc {
+      font-size: 0.79rem;
+      color: var(--text-muted);
+      line-height: 1.42;
+    }
+
+    .step-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.6rem;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0.52rem 0.85rem;
+      margin-bottom: 0.85rem;
+    }
+    .step-group {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.4rem;
+      align-items: center;
+    }
+    .step-label {
+      font-size: 0.81rem;
+      font-weight: 700;
+      color: var(--text-muted);
+      margin-right: 0.2rem;
+    }
+    .step-pill {
+      cursor: pointer;
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border-strong);
+      border-radius: 999px;
+      padding: 0.22rem 0.72rem;
+      font-size: 0.8rem;
+      font-weight: 600;
+      transition: all 0.15s;
+    }
+    .step-pill:hover {
+      border-color: var(--primary);
+    }
+    .step-pill.active {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: #ffffff;
+    }
+    .svg-hint {
+      font-size: 0.79rem;
+      color: var(--text-muted);
+    }
+
+    /* SVG Stage */
+    .svg-stage {
+      background: var(--surface-elevated);
+      border: 1px solid var(--border-strong);
+      border-radius: 13px;
+      padding: 0.65rem;
+      overflow-x: auto;
+      margin-bottom: 0.75rem;
+    }
+    .topo-svg {
+      display: none;
+      width: 100%;
+      min-width: 820px;
+      height: auto;
+      user-select: none;
+    }
+    .topo-svg.active {
+      display: block;
+    }
+
+    .svg-lane-bg {
+      fill: var(--svg-lane);
+      stroke: var(--border);
+      stroke-width: 1.2;
+    }
+    .svg-lane-title {
+      fill: var(--text-muted);
+      font-size: 12.5px;
+      font-weight: 700;
+    }
+    .svg-node {
+      cursor: pointer;
+      transition: opacity 0.2s ease;
+    }
+    .svg-node rect.node-box {
+      fill: var(--svg-card);
+      stroke: var(--border-strong);
+      stroke-width: 1.8;
+      transition: stroke-width 0.15s, filter 0.15s;
+    }
+    .svg-node:hover rect.node-box,
+    .svg-node.selected rect.node-box {
+      stroke-width: 3.2;
+      filter: drop-shadow(0 4px 10px rgba(37, 99, 235, 0.22));
+    }
+    .svg-node.tone-ok rect.node-box { stroke: var(--ok-border); fill: var(--ok-bg); }
+    .svg-node.tone-warn rect.node-box { stroke: var(--warn-border); fill: var(--warn-bg); }
+    .svg-node.tone-block rect.node-box { stroke: var(--block-border); fill: var(--block-bg); }
+    .svg-node.tone-info rect.node-box { stroke: var(--info-border); fill: var(--info-bg); }
+    .svg-node.tone-purple rect.node-box { stroke: var(--purple-border); fill: var(--purple-bg); }
+
+    .svg-title {
+      fill: var(--text);
+      font-size: 14px;
+      font-weight: 700;
+    }
+    .svg-sub {
+      fill: var(--text-muted);
+      font-size: 12px;
+    }
+    .svg-inner-pill {
+      fill: var(--surface);
+      stroke: var(--border);
+      stroke-width: 1.1;
+    }
+
+    @keyframes flowDash {
+      to { stroke-dashoffset: -28; }
+    }
+    .flow-line {
+      fill: none;
+      stroke-width: 2.8;
+      stroke-linecap: round;
+      transition: opacity 0.2s ease;
+    }
+    .flow-anim {
+      stroke-dasharray: 9 5;
+      animation: flowDash 1.05s linear infinite;
+    }
+    .flow-ok { stroke: var(--ok-border); }
+    .flow-block { stroke: var(--block-border); }
+    .flow-warn { stroke: var(--warn-border); }
+    .flow-info { stroke: var(--info-border); }
+
+    .flow-label-bg {
+      fill: var(--surface);
+      stroke: var(--border-strong);
+      stroke-width: 1.1;
+    }
+    .flow-label {
+      fill: var(--text);
+      font-size: 11.5px;
+      font-weight: 700;
+    }
+
+    .dimmed {
+      opacity: 0.24 !important;
+    }
+
+    /* Node Spotlight Bar */
+    .node-spotlight {
+      background: var(--info-bg);
+      border: 1px solid var(--info-border);
+      border-radius: 10px;
+      padding: 0.65rem 0.95rem;
+      margin-bottom: 1rem;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 0.5rem;
+      font-size: 0.87rem;
+    }
+    .node-spotlight strong {
+      color: var(--info-text);
+    }
+
+    /* Live Workbench Lower Panels */
+    .workbench-panel {
+      background: var(--surface-elevated);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1rem 1.15rem;
+    }
+    .workbench-panel h3 {
+      margin: 0 0 0.6rem;
+      font-size: 0.98rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.45rem;
+    }
+    .sample-quote {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--primary);
+      border-radius: 8px;
+      padding: 0.62rem 0.85rem;
+      font-size: 0.86rem;
+      margin-bottom: 0.7rem;
+    }
+    .check-rows {
+      display: flex;
+      flex-direction: column;
+      gap: 0.42rem;
+    }
+    .check-row {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.48rem 0.75rem;
+      font-size: 0.84rem;
+      display: flex;
+      align-items: flex-start;
+      gap: 0.5rem;
+    }
+
+    /* 5-Field & Inspector Selector */
+    .field-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.38rem;
+      margin-bottom: 0.7rem;
+    }
+    .field-pill {
+      cursor: pointer;
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border-strong);
+      border-radius: 8px;
+      padding: 0.28rem 0.62rem;
+      font-size: 0.8rem;
+      font-weight: 600;
+      transition: all 0.14s;
+    }
+    .field-pill:hover {
+      border-color: var(--primary);
+    }
+    .field-pill.active {
+      background: var(--primary-soft);
+      border-color: var(--primary);
+      color: var(--primary-text);
+    }
+    .field-detail-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0.75rem 0.9rem;
+      font-size: 0.86rem;
+    }
+    .field-detail-card p {
+      margin: 0 0 0.45rem;
+    }
+    .field-detail-card p:last-child {
+      margin-bottom: 0;
+    }
+
+    /* Module 3: Red-Team Anti-Pitch Box */
+    .redteam-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 1.1rem;
+    }
+    @media (max-width: 920px) {
+      .redteam-grid { grid-template-columns: 1fr; }
+    }
+    .rt-col {
+      border-radius: 12px;
+      padding: 1.05rem 1.15rem;
+      border: 1.5px solid var(--border);
+    }
+    .rt-fail {
+      background: var(--block-bg);
+      border-color: var(--block-border);
+    }
+    .rt-fail h3 { color: var(--block-text); }
+    .rt-cost {
+      background: var(--warn-bg);
+      border-color: var(--warn-border);
+    }
+    .rt-cost h3 { color: var(--warn-text); }
+    .rt-col h3 {
+      margin: 0 0 0.7rem;
+      font-size: 1.02rem;
+    }
+    .rt-item {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0.72rem 0.88rem;
+      margin-bottom: 0.62rem;
+    }
+    .rt-item:last-child { margin-bottom: 0; }
+    .rt-item h4 {
+      margin: 0 0 0.28rem;
+      font-size: 0.91rem;
+    }
+    .rt-item p {
+      margin: 0;
+      font-size: 0.85rem;
+      color: var(--text-muted);
+      line-height: 1.54;
+    }
+
+    /* Module 4: Collapsed Audit Drawer */
+    details.audit-drawer {
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      overflow: hidden;
+    }
+    details.audit-drawer summary {
+      cursor: pointer;
+      padding: 1rem 1.4rem;
+      font-weight: 700;
+      font-size: 0.96rem;
+      background: var(--surface-alt);
+      color: var(--text);
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.6rem;
+    }
+    details.audit-drawer summary::-webkit-details-marker { display: none; }
+    .summary-hint {
+      font-size: 0.79rem;
+      font-weight: 600;
+      color: var(--primary-text);
+      background: var(--primary-soft);
+      padding: 0.18rem 0.6rem;
+      border-radius: 999px;
+    }
+    .audit-body {
+      padding: 1.2rem 1.4rem 1.4rem;
+      border-top: 1px solid var(--border);
+    }
+    .audit-table-wrap {
+      overflow-x: auto;
+      margin-bottom: 1rem;
+    }
+    table.audit-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.84rem;
+      min-width: 720px;
+    }
+    table.audit-table th,
+    table.audit-table td {
+      border: 1px solid var(--border);
+      padding: 0.58rem 0.75rem;
+      text-align: left;
+      vertical-align: top;
+    }
+    table.audit-table th {
+      background: var(--surface-alt);
+      font-weight: 700;
+    }
+    .doc-links-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.45rem;
+      font-size: 0.83rem;
+      align-items: center;
+    }
+    .doc-links-bar a {
+      color: var(--primary-text);
+      text-decoration: none;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      padding: 0.22rem 0.58rem;
+      border-radius: 7px;
+    }
+    .doc-links-bar a:hover {
+      border-color: var(--primary);
+    }
+  </style>
+</head>
+<body>
+  <!-- Sticky Topbar with Type B Lifecycle Identifier -->
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand-group">
+        <span class="lifecycle-badge">🗺️ 类型 B · 核心架构活地图 · 锚定 main@0fdf94d7</span>
+        <span class="brand-title">MemoryStrata · 跨外壳断点接棒与压缩防失忆全景</span>
+      </div>
+      <nav class="nav-links" aria-label="页面模块导航">
+        <a href="#mod-1">① 核心问题与资产三分</a>
+        <a href="#mod-2">② 动态接棒与压缩沙盘</a>
+        <a href="#mod-3">③ 红队翻车与诚实边界</a>
+        <a href="#mod-4">④ 源码与单号对账抽屉</a>
+      </nav>
+      <div class="ctrl-group">
+        <button type="button" class="btn-ctrl" id="btn-font" title="切换正文字号">Aa 大字号</button>
+        <button type="button" class="btn-ctrl" id="btn-theme" title="切换深浅色主题">🌙 深色模式</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- ==================== 模块 ①：开篇摘要、不可逆水位标与资产三分法 ==================== -->
+    <section class="module-card hero-head" id="mod-1">
+      <span class="module-tag">模块 ① · 机制痛点、不可逆水位标与资产三分法</span>
+      <h1>跨 AI 外壳无缝断点接棒、5 字段工作记忆与上下文压缩防失忆活地图</h1>
+
+      <div class="core-question">
+        <p>
+          <strong>核心待解问题：</strong>同一件施工任务在 <strong>Codex、Antigravity、Claude Code、T3 Code、Orca</strong> 等不同 AI 外壳间中途换手，或因长对话触发<strong>窗口自动压缩</strong>时，如何做到<strong>不丢施工现场、不洗白保密污点、不被旧窗口迟到写覆盖</strong>，且开机不被上百个技能塞爆上下文？
+        </p>
+      </div>
+
+      <div class="authority-notice">
+        📌 <strong>非第二权威与诚实边界声明：</strong>本页面全部交互均运行于本机离线合成样本，仅作 2～3 分钟看穿真实流向与取舍代价的辅助视图，绝不替代正式根规范与测试；未接线的目录门卫与缺原生轮次标识的宿主均在主画面如实标明退回手动或失败闭合，绝不包装为“已全自动交付”。
+      </div>
+
+      <!-- 不可逆水位标 -->
+      <div class="grid-2">
+        <div class="water-box water-lock">
+          <h3>🔒 不可逆底账 / 单调抬升的会话污点下界（严防死守层）</h3>
+          <p>
+            已沉淀入账的<strong>长期原始凭证与正式结论</strong>、<strong>只升不降的会话保密污点下界</strong>，以及跨出本机的外发或结果未知动作——一旦被压缩摘要“洗白”后违规外发，或被旧窗口盲目重放，覆水难收，必须纯代码硬锁拦截。
+          </p>
+        </div>
+        <div class="water-box water-sync">
+          <h3>🔄 任务完工即销毁的 5 字段现场 / 三级按需技能目录（轻量流转层）</h3>
+          <p>
+            仅服务当前单次施工的 <strong>5 字段工作记忆断点</strong>（暂停保留、结案即彻底销毁、不进常规备份）、跨进程活跃线程租约，以及<strong>三级按需展开的开放规则技能薄目录</strong>——随时可按现行授权快照重验或清理，零长期包袱。
+          </p>
+        </div>
+      </div>
+
+      <!-- 推荐方案 vs 备选方案 -->
+      <div class="grid-2">
+        <div class="choice-box choice-rec">
+          <h3>✅ 现行架构方案：5 字段显式交接 + 代次双锁 + 压缩保污点重绑</h3>
+          <ul class="choice-list">
+            <li><strong>核心做法：</strong>换手只交 5 字段高层现场并同锁核对“施工代次 + 断点版本”；可信压缩开始当场撤销旧连接与单次放行票，重绑新连接时强制继承原污点下界；规则技能启动只列“名称 + 触发语”。</li>
+            <li><strong>付出代价：</strong>无稳定原生事件流的外壳需手动触发交接或重验；压缩后不能无感静默续权，接棒端引用长期事实须独立重验。</li>
+          </ul>
+        </div>
+        <div class="choice-box choice-alt">
+          <h3>❌ 常见脆弱备选：全量对话搬家 / 无锁写回 / 压缩后当干净新会话</h3>
+          <ul class="choice-list">
+            <li><strong>看似省事：</strong>不用维护施工代次号与压缩配对状态机，也不用给技能做三级拆分与写前筛查。</li>
+            <li><strong>严重后果：</strong>卡顿旧终端恢复后直接覆盖两小时新进展；读过私密账本的长会话一压缩就“失忆降级”外泄敏感结论；未审外部技能开机即注入污染全局提示词。</li>
+          </ul>
+        </div>
+      </div>
+
+      <!-- 资产三分法直观对照 -->
+      <div class="triad-title">
+        <strong>🧭 系统资产三分法直观对照（严格按“是否属于记忆 × 是否随单次任务终结”划界）</strong>
+        <span class="section-sub">绝不把施工草稿塞进长期账本，也绝不给技能手册绑保密特权</span>
+      </div>
+      <div class="grid-3">
+        <div class="asset-card">
+          <div class="asset-head">
+            <h4>🗂️ 持久记忆（What &amp; Why）</h4>
+            <span class="pill pill-block">🔒 跨任务长期留存</span>
+          </div>
+          <p>回答<strong>“原件与现状是什么、过去为何这样决定”</strong>。包含只追加原始凭证、带有效期区间的长期事实、因果决策与活跃长期事务。</p>
+          <div class="asset-meta">保密等级硬隔离 · 换外壳不自动过户采信凭条</div>
+        </div>
+
+        <div class="asset-card">
+          <div class="asset-head">
+            <h4>🚧 5 字段工作记忆（Where）</h4>
+            <span class="pill pill-warn">🔄 单次施工期暂留</span>
+          </div>
+          <p>回答<strong>“手头这件活停在哪”</strong>：目标验收、断点下一步、已排雷死胡同、临时约束、环境与外部产物摘要（长日志/报错堆栈绝不入库）。</p>
+          <div class="asset-meta">暂停/换手保留 · 任务完工或中止即彻底清理</div>
+        </div>
+
+        <div class="asset-card">
+          <div class="asset-head">
+            <h4>🧰 规则与技能（How）</h4>
+            <span class="pill pill-info">🔄 与保密等级彻底解耦</span>
+          </div>
+          <p><strong>不属于记忆！</strong>回答<strong>“按什么纪律与手艺干活”</strong>。面向开放规范员工手册与工具箱，按作用域与已核模型能力做三级渐进披露。</p>
+          <div class="asset-meta">启动仅载薄目录 · 只读不授特权 · 禁自动跑脚本</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== 模块 ②：动态矢量接棒与压缩流向沙盘 ==================== -->
+    <section class="module-card" id="mod-2">
+      <span class="module-tag">模块 ② · 一屏一事 + 动态矢量流向沙盘</span>
+      <div class="section-header">
+        <h2>跨外壳接棒、迟写拦截、压缩保污点与技能三级披露交互沙盘</h2>
+        <span class="section-sub">点击下方 4 个核心场景切换流向拓扑；点击图内任意节点可查看门卫核验细则</span>
+      </div>
+
+      <!-- 4 个直观场景按钮 -->
+      <div class="scenario-tabs" role="tablist" aria-label="核心架构场景切换">
+        <button type="button" class="scen-btn active" data-scen="s1" role="tab" aria-selected="true">
+          <span class="scen-btn-title">① 跨外壳换手接棒 <span class="pill pill-ok">秒级续接</span></span>
+          <span class="scen-btn-desc">Codex 暂停交出 5 字段现场与施工代次号，切到 Antigravity 独立连接续接</span>
+        </button>
+        <button type="button" class="scen-btn" data-scen="s2" role="tab" aria-selected="false">
+          <span class="scen-btn-title">② 旧窗口迟到写拦截 <span class="pill pill-block">双锁挡回</span></span>
+          <span class="scen-btn-desc">已交棒的旧终端网络恢复想写回旧状态，被施工代次与版本锁当场挡回</span>
+        </button>
+        <button type="button" class="scen-btn" data-scen="s3" role="tab" aria-selected="false">
+          <span class="scen-btn-title">③ 上下文压缩不洗白污点 <span class="pill pill-warn">水位锁死</span></span>
+          <span class="scen-btn-desc">长对话触发自动压缩摘要，作废旧单次放行票并强制新连接继承原污点下界</span>
+        </button>
+        <button type="button" class="scen-btn" data-scen="s4" role="tab" aria-selected="false">
+          <span class="scen-btn-title">④ 规则技能三级按需披露 <span class="pill pill-info">密级解耦</span></span>
+          <span class="scen-btn-desc">启动只载薄目录、点名再读正文，未审外部技能与含凭据文件挡在常驻目录外</span>
+        </button>
+      </div>
+
+      <!-- 步骤聚焦控制器 -->
+      <div class="step-bar">
+        <div class="step-group" id="step-controls">
+          <span class="step-label">流向分步聚焦：</span>
+          <button type="button" class="step-pill active" data-step="all">全链路总览</button>
+          <button type="button" class="step-pill" data-step="1">第 1 步 · 发起动作</button>
+          <button type="button" class="step-pill" data-step="2">第 2 步 · 门卫核验</button>
+          <button type="button" class="step-pill" data-step="3">第 3 步 · 落盘与注入结果</button>
+        </div>
+        <span class="svg-hint">💡 提示：直接点击下方流向图中任意方框节点，可高亮查看该环节防线细则</span>
+      </div>
+
+      <!-- 真 <svg> 拓扑画布区（4 套定制空间流向图） -->
+      <div class="svg-stage">
+        <!-- SVG 1: 跨外壳换手接棒 -->
+        <svg class="topo-svg active" id="svg-s1" viewBox="0 0 1060 420" role="img" aria-label="跨外壳换手接棒动态流向图">
+          <defs>
+            <marker id="m1-ok" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#10b981" />
+            </marker>
+            <marker id="m1-info" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#3b82f6" />
+            </marker>
+            <marker id="m1-warn" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#f59e0b" />
+            </marker>
+          </defs>
+
+          <!-- 三栏空间泳道背景 -->
+          <rect class="svg-lane-bg" x="18" y="14" width="304" height="392" rx="12" />
+          <text class="svg-lane-title" x="34" y="38">多 AI 外壳工位（各自独立连接，不转交凭条）</text>
+
+          <rect class="svg-lane-bg" x="344" y="14" width="342" height="392" rx="12" />
+          <text class="svg-lane-title" x="362" y="38">本机工作区并发锁与权限核验中枢</text>
+
+          <rect class="svg-lane-bg" x="708" y="14" width="334" height="392" rx="12" />
+          <text class="svg-lane-title" x="726" y="38">工作记忆临时现场 vs 长期记忆账本</text>
+
+          <!-- 连线层 -->
+          <g class="svg-edge" data-step="1">
+            <path class="flow-line flow-info flow-anim" d="M 304 114 C 332 114, 338 142, 364 142" marker-end="url(#m1-info)" />
+            <rect class="flow-label-bg" x="284" y="72" width="120" height="24" rx="6" />
+            <text class="flow-label" x="344" y="88" text-anchor="middle">① 交出 5 字段 + v1</text>
+          </g>
+
+          <g class="svg-edge" data-step="2">
+            <path class="flow-line flow-ok flow-anim" d="M 666 142 C 692 142, 698 128, 726 128" marker-end="url(#m1-ok)" />
+            <rect class="flow-label-bg" x="634" y="96" width="124" height="24" rx="6" />
+            <text class="flow-label" x="696" y="112" text-anchor="middle">② 原子写入新版 v2</text>
+          </g>
+
+          <g class="svg-edge" data-step="3">
+            <path class="flow-line flow-ok flow-anim" d="M 726 186 C 550 250, 440 258, 304 258" marker-end="url(#m1-ok)" />
+            <rect class="flow-label-bg" x="450" y="232" width="192" height="24" rx="6" />
+            <text class="flow-label" x="546" y="248" text-anchor="middle">③ 只读获取第 3 轮 + v2 现场</text>
+          </g>
+
+          <g class="svg-edge" data-step="3">
+            <path class="flow-line flow-warn" stroke-dasharray="6 5" d="M 304 295 C 480 356, 585 356, 726 334" marker-end="url(#m1-warn)" />
+            <rect class="flow-label-bg" x="442" y="338" width="212" height="24" rx="6" />
+            <text class="flow-label" x="548" y="354" text-anchor="middle">长期事实须由新窗口独立核验采信</text>
+          </g>
+
+          <!-- 节点层 -->
+          <g class="svg-node tone-info" data-node="s1-codex" data-step="1" tabindex="0" role="button">
+            <rect class="node-box" x="34" y="58" width="270" height="112" rx="11" />
+            <text class="svg-title" x="50" y="84">⏸️ 外壳 A · Codex 工位（暂停交棒）</text>
+            <text class="svg-sub" x="50" y="107">任务：离线账单导出重构（第 3 轮施工）</text>
+            <text class="svg-sub" x="50" y="127">提交：5 字段高层现场 + 预期旧版 v1</text>
+            <text class="svg-sub" x="50" y="148">附带：本机匿名设备号与外壳标记 Codex</text>
+          </g>
+
+          <g class="svg-node tone-ok" data-node="s1-agy" data-step="3" tabindex="0" role="button">
+            <rect class="node-box" x="34" y="196" width="270" height="118" rx="11" />
+            <text class="svg-title" x="50" y="222">▶️ 外壳 B · Antigravity（接棒续写）</text>
+            <text class="svg-sub" x="50" y="245">持自身独立获准连接执行“只读代次获取”</text>
+            <text class="svg-sub" x="50" y="265">秒级读回：第 3 轮 · v2 现场 + 同机标识=是</text>
+            <text class="svg-sub" x="50" y="286">会话保密水位单调抬升至当前分区等级</text>
+          </g>
+
+          <g class="svg-node" data-node="s1-others" data-step="3" tabindex="0" role="button">
+            <rect class="node-box" x="34" y="332" width="270" height="58" rx="10" />
+            <text class="svg-title" x="50" y="357">🔌 Claude Code / T3 Code / Orca</text>
+            <text class="svg-sub" x="50" y="377">共享同一中立协议，随时可按代次接力</text>
+          </g>
+
+          <g class="svg-node" data-node="s1-gate" data-step="2" tabindex="0" role="button">
+            <rect class="node-box" x="364" y="64" width="302" height="236" rx="12" />
+            <text class="svg-title" x="382" y="92">🛡️ 工作区并发锁与权限同锁门卫</text>
+            <rect class="svg-inner-pill" x="380" y="106" width="270" height="36" rx="7" />
+            <text class="svg-sub" x="392" y="129">1. 核验会话存活、分区准入与任务未结案</text>
+            <rect class="svg-inner-pill" x="380" y="150" width="270" height="36" rx="7" />
+            <text class="svg-sub" x="392" y="173">2. 同锁比对：第 3 轮施工 + 上一版本 v1</text>
+            <rect class="svg-inner-pill" x="380" y="194" width="270" height="36" rx="7" />
+            <text class="svg-sub" x="392" y="217">3. 写前安全筛查通过，禁止越过分区密级</text>
+            <rect class="svg-inner-pill" x="380" y="238" width="270" height="44" rx="7" />
+            <text class="svg-sub" x="392" y="257">4. 刷新活跃线程租约看板，绝不跨连接</text>
+            <text class="svg-sub" x="392" y="274">   过户旧采信凭条或外发批准票</text>
+          </g>
+
+          <g class="svg-node tone-ok" data-node="s1-wm" data-step="2" tabindex="0" role="button">
+            <rect class="node-box" x="726" y="58" width="300" height="172" rx="11" />
+            <text class="svg-title" x="744" y="85">🔄 5 字段临时工作记忆（已升至 v2）</text>
+            <text class="svg-sub" x="744" y="108">• 目标验收 &amp; 精确断点下一步动作</text>
+            <text class="svg-sub" x="744" y="129">• 已排雷死胡同（免新窗口重踩旧坑）</text>
+            <text class="svg-sub" x="744" y="150">• 临时边界约束 &amp; 外部产物指针摘要</text>
+            <text class="svg-sub" x="744" y="173">• 标记：记录同机匿名设备号 · 完工即销毁</text>
+            <text class="svg-sub" x="744" y="194">• 边界：不进常规备份、不存万行原始日志</text>
+          </g>
+
+          <g class="svg-node tone-warn" data-node="s1-pm" data-step="3" tabindex="0" role="button">
+            <rect class="node-box" x="726" y="254" width="300" height="136" rx="11" />
+            <text class="svg-title" x="744" y="281">🔒 持久记忆账本（长期事实与原件）</text>
+            <text class="svg-sub" x="744" y="305">工作记忆只管“活停在哪”，不充当事实凭据</text>
+            <text class="svg-sub" x="744" y="327">Antigravity 若要采信长期业务规则，必须</text>
+            <text class="svg-sub" x="744" y="348">在本会话内重新读取并执行采信前最新核验</text>
+          </g>
+        </svg>
+
+        <!-- SVG 2: 旧窗口迟到写拦截 -->
+        <svg class="topo-svg" id="svg-s2" viewBox="0 0 1060 420" role="img" aria-label="旧窗口迟到写拦截流向图">
+          <defs>
+            <marker id="m2-block" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#ef4444" />
+            </marker>
+            <marker id="m2-ok" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#10b981" />
+            </marker>
+          </defs>
+
+          <rect class="svg-lane-bg" x="18" y="14" width="308" height="392" rx="12" />
+          <text class="svg-lane-title" x="34" y="38">并发 / 断网恢复工位对比</text>
+
+          <rect class="svg-lane-bg" x="346" y="14" width="340" height="392" rx="12" />
+          <text class="svg-lane-title" x="364" y="38">施工代次号 + 断点版本双锁硬拦截</text>
+
+          <rect class="svg-lane-bg" x="706" y="14" width="336" height="392" rx="12" />
+          <text class="svg-lane-title" x="724" y="38">受保护的现行现场（零脏写倒灌）</text>
+
+          <!-- 连线层 -->
+          <g class="svg-edge" data-step="1">
+            <path class="flow-line flow-block flow-anim" d="M 308 122 L 364 122" marker-end="url(#m2-block)" />
+            <rect class="flow-label-bg" x="262" y="76" width="136" height="24" rx="6" />
+            <text class="flow-label" x="330" y="92" text-anchor="middle">① 迟到写回 (预期 v1)</text>
+          </g>
+
+          <g class="svg-edge" data-step="2">
+            <path class="flow-line flow-block" stroke-dasharray="6 4" d="M 364 166 C 334 196, 326 196, 308 176" marker-end="url(#m2-block)" />
+            <rect class="flow-label-bg" x="308" y="196" width="144" height="24" rx="6" />
+            <text class="flow-label" x="380" y="212" text-anchor="middle">② 当场拒绝 · 零字节落盘</text>
+          </g>
+
+          <g class="svg-edge" data-step="3">
+            <path class="flow-line flow-ok flow-anim" d="M 308 318 C 500 374, 595 366, 724 185" marker-end="url(#m2-ok)" />
+            <rect class="flow-label-bg" x="456" y="346" width="194" height="24" rx="6" />
+            <text class="flow-label" x="553" y="362" text-anchor="middle">③ 现行 v3 现场受锁保护完好</text>
+          </g>
+
+          <!-- 节点层 -->
+          <g class="svg-node tone-block" data-node="s2-stale" data-step="1" tabindex="0" role="button">
+            <rect class="node-box" x="34" y="60" width="274" height="134" rx="11" />
+            <text class="svg-title" x="50" y="87">⚠️ 卡顿刚恢复的旧 Codex 终端</text>
+            <text class="svg-sub" x="50" y="110">断网挂起半小时后突然恢复响应</text>
+            <text class="svg-sub" x="50" y="132">手里仍捏着旧预期：第 3 轮施工 · 版本 v1</text>
+            <text class="svg-sub" x="50" y="154">企图把半小时前的半成品覆盖写回工作区</text>
+          </g>
+
+          <g class="svg-node tone-ok" data-node="s2-active" data-step="3" tabindex="0" role="button">
+            <rect class="node-box" x="34" y="236" width="274" height="138" rx="11" />
+            <text class="svg-title" x="50" y="263">✅ 正在推进的 Antigravity 工位</text>
+            <text class="svg-sub" x="50" y="287">接棒后已连推两步，现场已升至版本 v3</text>
+            <text class="svg-sub" x="50" y="309">最新排雷记录与下一步动作已合法落盘</text>
+            <text class="svg-sub" x="50" y="331">不受旧终端迟到包干扰，继续安全推进</text>
+          </g>
+
+          <g class="svg-node tone-block" data-node="s2-gate" data-step="2" tabindex="0" role="button">
+            <rect class="node-box" x="364" y="60" width="304" height="264" rx="12" />
+            <text class="svg-title" x="382" y="88">⛔ 同锁代次与断点版本比对门卫</text>
+            <rect class="svg-inner-pill" x="380" y="104" width="272" height="62" rx="8" />
+            <text class="svg-sub" x="394" y="127">来访请求携带：第 3 轮施工 · 上一版 v1</text>
+            <text class="svg-sub" x="394" y="150">库内实际现行：第 3 轮施工 · 最新版 v3</text>
+            <rect class="svg-inner-pill" x="380" y="176" width="272" height="58" rx="8" />
+            <text class="svg-title" x="394" y="200">判定：版本失配 → 当场拒绝写入！</text>
+            <text class="svg-sub" x="394" y="221">既不覆盖现行 v3，也不向失步端回传正文</text>
+            <rect class="svg-inner-pill" x="380" y="244" width="272" height="62" rx="8" />
+            <text class="svg-sub" x="394" y="266">铁律：严禁删掉代次字段“裸写”降级重试；</text>
+            <text class="svg-sub" x="394" y="287">必须重新只读拉取最新现场并重验后再编辑</text>
+          </g>
+
+          <g class="svg-node tone-ok" data-node="s2-wm" data-step="3" tabindex="0" role="button">
+            <rect class="node-box" x="724" y="60" width="302" height="162" rx="11" />
+            <text class="svg-title" x="742" y="87">🛡️ 现行 5 字段现场（v3 毫发无损）</text>
+            <text class="svg-sub" x="742" y="112">• 最新进展与排雷结论 100% 保留</text>
+            <text class="svg-sub" x="742" y="134">• 同机两个并发窗口同时抢写同一版时，</text>
+            <text class="svg-sub" x="742" y="155">  跨进程文件锁保证最多只有一个能成功</text>
+            <text class="svg-sub" x="742" y="178">• 彻底根治多终端换手时的“幽灵回档”</text>
+          </g>
+
+          <g class="svg-node tone-info" data-node="s2-reopen" data-step="2" tabindex="0" role="button">
+            <rect class="node-box" x="724" y="244" width="302" height="142" rx="11" />
+            <text class="svg-title" x="742" y="271">🔄 任务结案重开后的“跨轮次”防护</text>
+            <text class="svg-sub" x="742" y="295">若第 3 轮已结案清理并显式重开为第 4 轮：</text>
+            <text class="svg-sub" x="742" y="317">即便新轮次尚无断点（版本号为空），拿着</text>
+            <text class="svg-sub" x="742" y="339">“第 3 轮”旧代次号迟到的首写同样当场拒止</text>
+          </g>
+        </svg>
+
+        <!-- SVG 3: 上下文压缩不洗白污点 -->
+        <svg class="topo-svg" id="svg-s3" viewBox="0 0 1060 420" role="img" aria-label="上下文压缩不洗白污点流向图">
+          <defs>
+            <marker id="m3-warn" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#f59e0b" />
+            </marker>
+            <marker id="m3-block" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#ef4444" />
+            </marker>
+            <marker id="m3-ok" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#10b981" />
+            </marker>
+          </defs>
+
+          <rect class="svg-lane-bg" x="18" y="14" width="302" height="392" rx="12" />
+          <text class="svg-lane-title" x="34" y="38">压缩前高水位长会话（窗口即将写满）</text>
+
+          <rect class="svg-lane-bg" x="340" y="14" width="346" height="392" rx="12" />
+          <text class="svg-lane-title" x="358" y="38">独占会话压缩注册表守卫（配对状态机）</text>
+
+          <rect class="svg-lane-bg" x="706" y="14" width="336" height="392" rx="12" />
+          <text class="svg-lane-title" x="724" y="38">旧权当场销毁 + 新连接强制继承污点下界</text>
+
+          <!-- 连线层 -->
+          <g class="svg-edge" data-step="1">
+            <path class="flow-line flow-warn flow-anim" d="M 302 185 L 358 185" marker-end="url(#m3-warn)" />
+            <rect class="flow-label-bg" x="260" y="144" width="136" height="24" rx="6" />
+            <text class="flow-label" x="328" y="160" text-anchor="middle">① 可信压缩开始事件</text>
+          </g>
+
+          <g class="svg-edge" data-step="2">
+            <path class="flow-line flow-block flow-anim" d="M 668 135 C 694 135, 698 118, 724 118" marker-end="url(#m3-block)" />
+            <rect class="flow-label-bg" x="628" y="84" width="136" height="24" rx="6" />
+            <text class="flow-label" x="696" y="100" text-anchor="middle">② 撤销旧连接与旧票</text>
+          </g>
+
+          <g class="svg-edge" data-step="3">
+            <path class="flow-line flow-ok flow-anim" d="M 668 268 C 694 268, 698 292, 724 292" marker-end="url(#m3-ok)" />
+            <rect class="flow-label-bg" x="614" y="232" width="156" height="24" rx="6" />
+            <text class="flow-label" x="692" y="248" text-anchor="middle">③ 独立重绑并锁死下界</text>
+          </g>
+
+          <!-- 节点层 -->
+          <g class="svg-node tone-warn" data-node="s3-old" data-step="1" tabindex="0" role="button">
+            <rect class="node-box" x="34" y="68" width="268" height="262" rx="11" />
+            <text class="svg-title" x="50" y="96">📜 压缩前旧会话（已接触私域数据）</text>
+            <rect class="svg-inner-pill" x="48" y="112" width="240" height="36" rx="7" />
+            <text class="svg-title" x="60" y="135" style="font-size: 13px;">当前保密污点水位：私域（已抬升）</text>
+            <text class="svg-sub" x="50" y="172">• 前半程已查阅私域配置与内部排期记录</text>
+            <text class="svg-sub" x="50" y="194">• 手持：启动快照 + 若干读取采信凭条</text>
+            <text class="svg-sub" x="50" y="216">• 手持：1 张尚未消费的单次外发批准票</text>
+            <text class="svg-sub" x="50" y="244">⚡ 对话超长，宿主发出实时有序原生流：</text>
+            <text class="svg-sub" x="50" y="265">   “上下文自动压缩开始（生成浓缩摘要）”</text>
+            <text class="svg-sub" x="50" y="294">⚠️ 风险点：新摘要字面上没摘抄敏感原词</text>
+          </g>
+
+          <g class="svg-node" data-node="s3-guard" data-step="2" tabindex="0" role="button">
+            <rect class="node-box" x="358" y="62" width="310" height="284" rx="12" />
+            <text class="svg-title" x="376" y="90">🔐 独占会话压缩注册表守卫</text>
+            <rect class="svg-inner-pill" x="374" y="106" width="278" height="40" rx="7" />
+            <text class="svg-sub" x="386" y="131">1. 核验独占接收器来源与连续序号（拒伪造）</text>
+            <rect class="svg-inner-pill" x="374" y="154" width="278" height="42" rx="7" />
+            <text class="svg-title" x="386" y="180" style="font-size: 12.8px;">2. 锁内焊死污点下界=私域（拒信摘要）</text>
+            <rect class="svg-inner-pill" x="374" y="204" width="278" height="42" rx="7" />
+            <text class="svg-sub" x="386" y="229">3. 仅退役本独占会话（不误伤同域并行线程）</text>
+            <rect class="svg-inner-pill" x="374" y="254" width="278" height="74" rx="7" />
+            <text class="svg-sub" x="386" y="277">4. 必须观察到“压缩完成 + 本轮稳定结束”</text>
+            <text class="svg-sub" x="386" y="298">   配对闭环，且绝不自动续权；缺口/断流</text>
+            <text class="svg-sub" x="386" y="317">   立即熔断停派，要求重开全新可信上下文</text>
+          </g>
+
+          <g class="svg-node tone-block" data-node="s3-trash" data-step="2" tabindex="0" role="button">
+            <rect class="node-box" x="724" y="56" width="302" height="138" rx="11" />
+            <text class="svg-title" x="742" y="83">🗑️ 当场作废清单（绝不带入压缩后）</text>
+            <text class="svg-sub" x="742" y="107">✕ 旧会话连接句柄与旧启动快照当场失效</text>
+            <text class="svg-sub" x="742" y="129">✕ 旧读取采信凭条与只读挂载句柄全部清零</text>
+            <text class="svg-sub" x="742" y="151">✕ 未消费的“单次外发批准票”立刻作废核销</text>
+            <text class="svg-sub" x="742" y="173">（防止模型压缩失忆后拿旧票误发新内容）</text>
+          </g>
+
+          <g class="svg-node tone-ok" data-node="s3-new" data-step="3" tabindex="0" role="button">
+            <rect class="node-box" x="724" y="216" width="302" height="174" rx="11" />
+            <text class="svg-title" x="742" y="243">🔒 独立新连接重绑（污点只升不降）</text>
+            <rect class="svg-inner-pill" x="740" y="256" width="270" height="36" rx="7" />
+            <text class="svg-title" x="752" y="279" style="font-size: 12.6px;">有效污点 = 取最高(原私域下界, 新初始)</text>
+            <text class="svg-sub" x="742" y="314">• 宿主必须校验新端点准入上限仍能承载该水位</text>
+            <text class="svg-sub" x="742" y="336">• 重新核对获准启动切片、规则版本与任务警示</text>
+            <text class="svg-sub" x="742" y="358">• 出站门卫继续按“私域水位”严拦公开外发</text>
+          </g>
+        </svg>
+
+        <!-- SVG 4: 规则技能与密级解耦三级披露 -->
+        <svg class="topo-svg" id="svg-s4" viewBox="0 0 1060 420" role="img" aria-label="规则技能与密级解耦三级披露流向图">
+          <defs>
+            <marker id="m4-ok" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#10b981" />
+            </marker>
+            <marker id="m4-info" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#3b82f6" />
+            </marker>
+            <marker id="m4-purple" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#8b5cf6" />
+            </marker>
+            <marker id="m4-block" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#ef4444" />
+            </marker>
+          </defs>
+
+          <rect class="svg-lane-bg" x="18" y="14" width="306" height="392" rx="12" />
+          <text class="svg-lane-title" x="34" y="38">本机开放指导目录 vs 外部未审来源</text>
+
+          <rect class="svg-lane-bg" x="344" y="14" width="340" height="392" rx="12" />
+          <text class="svg-lane-title" x="362" y="38">只读物理句柄与公开级安检桥接门</text>
+
+          <rect class="svg-lane-bg" x="704" y="14" width="338" height="392" rx="12" />
+          <text class="svg-lane-title" x="722" y="38">上下文窗口三级渐进披露漏斗</text>
+
+          <!-- 连线层 -->
+          <g class="svg-edge" data-step="1">
+            <path class="flow-line flow-ok flow-anim" d="M 306 106 C 330 106, 338 140, 362 140" marker-end="url(#m4-ok)" />
+            <path class="flow-line flow-info flow-anim" d="M 306 226 C 330 226, 338 205, 362 205" marker-end="url(#m4-info)" />
+          </g>
+
+          <g class="svg-edge" data-step="2">
+            <path class="flow-line flow-block flow-anim" d="M 306 344 L 362 310" marker-end="url(#m4-block)" />
+            <rect class="flow-label-bg" x="256" y="276" width="146" height="24" rx="6" />
+            <text class="flow-label" x="329" y="292" text-anchor="middle">⛔ 连薄目录都不许进</text>
+          </g>
+
+          <g class="svg-edge" data-step="3">
+            <path class="flow-line flow-ok flow-anim" d="M 666 135 L 722 106" marker-end="url(#m4-ok)" />
+            <path class="flow-line flow-info flow-anim" d="M 874 156 L 874 178" marker-end="url(#m4-info)" />
+            <path class="flow-line flow-anim" stroke="#8b5cf6" d="M 874 278 L 874 300" marker-end="url(#m4-purple)" />
+          </g>
+
+          <!-- 节点层 -->
+          <g class="svg-node tone-ok" data-node="s4-approved" data-step="1" tabindex="0" role="button">
+            <rect class="node-box" x="34" y="56" width="272" height="104" rx="11" />
+            <text class="svg-title" x="50" y="82">✅ 所有者已审规则与标准流程技能</text>
+            <text class="svg-sub" x="50" y="105">明确绑定本机真实目录（传统或总库规范布局）</text>
+            <text class="svg-sub" x="50" y="126">行为规范始终可见，与记忆保密等级彻底解耦</text>
+          </g>
+
+          <g class="svg-node tone-info" data-node="s4-cap" data-step="1" tabindex="0" role="button">
+            <rect class="node-box" x="34" y="176" width="272" height="102" rx="11" />
+            <text class="svg-title" x="50" y="202">🧩 模型能力补足型技能</text>
+            <text class="svg-sub" x="50" y="225">仅当宿主独立核实当前强模型已原生具备时</text>
+            <text class="svg-sub" x="50" y="246">才按配置隐藏；模型身份未知时保守保留可见</text>
+          </g>
+
+          <g class="svg-node tone-block" data-node="s4-untrusted" data-step="2" tabindex="0" role="button">
+            <rect class="node-box" x="34" y="294" width="272" height="100" rx="11" />
+            <text class="svg-title" x="50" y="320">🚫 未审外部技能 / 含疑似凭据文件</text>
+            <text class="svg-sub" x="50" y="343">外部下载未审技能包、软链/重解析点跳转、</text>
+            <text class="svg-sub" x="50" y="364">或正文夹带疑似接口凭据字样的违规技能</text>
+          </g>
+
+          <g class="svg-node" data-node="s4-gate" data-step="2" tabindex="0" role="button">
+            <rect class="node-box" x="362" y="64" width="304" height="286" rx="12" />
+            <text class="svg-title" x="380" y="92">🔍 开放指导只读安检桥接门</text>
+            <rect class="svg-inner-pill" x="378" y="108" width="272" height="42" rx="7" />
+            <text class="svg-sub" x="390" y="133">1. 固定双布局枚举，不自动探测、不回退混拼</text>
+            <rect class="svg-inner-pill" x="378" y="158" width="272" height="42" rx="7" />
+            <text class="svg-sub" x="390" y="183">2. 逐级物理目录句柄核验，拒软链与重解析点</text>
+            <rect class="svg-inner-pill" x="378" y="208" width="272" height="48" rx="7" />
+            <text class="svg-sub" x="390" y="229">3. 单文件 ≤ 64KiB 全文公开级安全筛查：</text>
+            <text class="svg-sub" x="390" y="247">   正文不安全则连第 1 级目录名都直接剔除</text>
+            <rect class="svg-inner-pill" x="378" y="264" width="272" height="68" rx="7" />
+            <text class="svg-sub" x="390" y="286">4. 外部未审技能物理隔离于常驻扫描根外；</text>
+            <text class="svg-sub" x="390" y="306">   读技能绝不写入记忆账本，也不授予任何</text>
+            <text class="svg-sub" x="390" y="324">   跨作用域读写或执行外部动作特权</text>
+          </g>
+
+          <g class="svg-node tone-ok" data-node="s4-l1" data-step="3" tabindex="0" role="button">
+            <rect class="node-box" x="722" y="54" width="304" height="102" rx="11" />
+            <text class="svg-title" x="740" y="80">第 1 级 · 启动薄目录（默认仅载此层）</text>
+            <text class="svg-sub" x="740" y="104">只注入“技能名称 + 一句话触发条件”</text>
+            <text class="svg-sub" x="740" y="126">不拼正文、不曝本机路径、不占宝贵窗口容量</text>
+          </g>
+
+          <g class="svg-node tone-info" data-node="s4-l2" data-step="3" tabindex="0" role="button">
+            <rect class="node-box" x="722" y="178" width="304" height="100" rx="11" />
+            <text class="svg-title" x="740" y="204">第 2 级 · 按需读正文（点名才展开）</text>
+            <text class="svg-sub" x="740" y="228">仅当手头任务明确按名请求时返回纯文本正文</text>
+            <text class="svg-sub" x="740" y="250">剥离管理头、不自动跟随外链、不扩张权限</text>
+          </g>
+
+          <g class="svg-node tone-purple" data-node="s4-l3" data-step="3" tabindex="0" role="button">
+            <rect class="node-box" x="722" y="300" width="304" height="100" rx="11" />
+            <text class="svg-title" x="740" y="326">第 3 级 · 显式引用附属文本（零脚本执行）</text>
+            <text class="svg-sub" x="740" y="350">仅限正文已明确标出的单层参考或模板纯文本</text>
+            <text class="svg-sub" x="740" y="372">受信本机适配器只读点取，严禁读或跑任何脚本</text>
+          </g>
+        </svg>
+      </div>
+
+      <!-- 节点点击聚焦提示栏 -->
+      <div class="node-spotlight" id="node-spotlight" aria-live="polite">
+        <div>
+          <strong id="spot-title">🔍 节点走查聚焦：外壳 A · Codex 工位（暂停交棒）</strong>
+          <span id="spot-desc">交出 5 字段工作记忆现场与当前观察到的施工代次号、上一断点版本号，不打包几万字原始聊天记录。</span>
+        </div>
+        <span class="pill pill-info" id="spot-badge">点击图中任意框可切换节点细节</span>
+      </div>
+
+      <!-- 下方实时联动检视台：左栏（日常合成输入 + 门卫判定）+ 右栏（5 字段 / 污点 / 三级披露交互透视器） -->
+      <div class="grid-2">
+        <div class="workbench-panel">
+          <h3>
+            <span id="panel-left-title">📥 日常合成输入样本与门卫裁决</span>
+            <span class="pill pill-ok" id="panel-verdict-pill">🟢 核验放行 · 秒级续接</span>
+          </h3>
+          <div class="sample-quote" id="panel-sample">
+            “我在 Codex 里把离线账单导出器的流式表头拆完了，现在要切到 Antigravity 接着写空账期兜底分支——把现场交过去。”
+          </div>
+          <div class="check-rows" id="panel-checks"></div>
+        </div>
+
+        <div class="workbench-panel">
+          <h3>
+            <span id="panel-right-title">🧭 5 字段工作记忆现场切片透视（点选查看正反例）</span>
+            <span class="pill pill-info" id="panel-right-badge">单字段 ≤ 8192 字符 · 完工销毁</span>
+          </h3>
+          <div class="field-pills" id="inspector-pills"></div>
+          <div class="field-detail-card" id="inspector-detail"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== 模块 ③：强制「反推销」红队框 ==================== -->
+    <section class="module-card" id="mod-3">
+      <span class="module-tag">模块 ③ · 强制「反推销」红队框（真实翻车反例 vs 诚实代价边界）</span>
+      <div class="section-header">
+        <h2>不做这套机制会怎样？做了之后又付出了什么代价、仍不承诺什么？</h2>
+        <span class="section-sub">拒绝只报喜不报忧：任何可能影响拍板与日常体感的使用摩擦全部摆上桌面</span>
+      </div>
+
+      <div class="redteam-grid">
+        <!-- 左栏：不做会怎样 -->
+        <div class="rt-col rt-fail">
+          <h3>🚨 左栏：无代次锁 / 无压缩配对 / 无三级隔离时的三大翻车现场</h3>
+
+          <div class="rt-item">
+            <h4>1. 断网旧终端醒来上演“幽灵回档”</h4>
+            <p>
+              上午在终端 A 改代码卡死挂起，切到终端 B 花两小时排完雷收工；下午终端 A 网络突然恢复，没有施工代次与断点版本双锁，直接把上午的半成品覆盖写回，两小时成果无声蒸发。
+            </p>
+          </div>
+
+          <div class="rt-item">
+            <h4>2. 长对话一压缩“洗白保密污点裸奔”</h4>
+            <p>
+              会话前半程刚读过私域账目备忘，聊满窗口触发自动压缩摘要；因摘要没直接摘抄敏感词，无污点下界保护的系统把压缩后当成“公开干净会话”，下一秒直接放行向外部低密渠道发帖或持旧票外发。
+            </p>
+          </div>
+
+          <div class="rt-item">
+            <h4>3. 新窗口重踩三次死胡同 + 百个技能开机塞爆</h4>
+            <p>
+              换外壳时既没交接“已排雷死胡同”（导致新模型把刚证明会爆内存的废方案重试三遍），又在开机时把上百个技能全文和上万行报错堆栈塞进提示词，挤掉核心业务红线。
+            </p>
+          </div>
+        </div>
+
+        <!-- 右栏：付出的代价与诚实边界 -->
+        <div class="rt-col rt-cost">
+          <h3>⚖️ 右栏：付出的代价与诚实边界（本机制明确不承诺什么）</h3>
+
+          <div class="rt-item">
+            <h4>1. 缺原生稳定轮次或可信压缩流的宿主必须退回手动</h4>
+            <p>
+              缺可核实原生事件流时绝不猜文本特征伪造自动闭环：Antigravity 缺每轮唯一编号时诚实返回“需手动操作”，Claude Code 公开钩子不支持受保护压缩，T3 Code / Orca 仅走标准连接。
+            </p>
+          </div>
+
+          <div class="rt-item">
+            <h4>2. 压缩后绝不自动续权，换外壳绝不自动过户凭条</h4>
+            <p>
+              可信压缩配对完成后旧会话彻底退役，必须由宿主独立签发新连接重绑并重验切片；新外壳接棒后若要引用长期事实，也必须在自己会话内重新读取核验，多一道显式核验步骤换取零越权串台。
+            </p>
+          </div>
+
+          <div class="rt-item">
+            <h4>3. 工作记忆结案不自动关长期事务，部分总装接线仍待实测</h4>
+            <p>
+              销毁 5 字段现场不会自动提炼长期结论或完结长期跟进事务；工作树受护交接内部接口已接通（写后复核不明返待查账、绝不盲重放），但尚未暴露新外部命令或接通真实宿主生命周期；技能静态映射激活仍待受控所有者凭条接线（未获凭条一律失败闭合拒绝）。
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== 模块 ④：底部默认折叠 <details> AI 精确对账抽屉 ==================== -->
+    <details class="audit-drawer" id="mod-4">
+      <summary>
+        <span>🗂️ 模块 ④ · 展开核对：规范条款、内部代号、源码模块与落盘路径映射表</span>
+        <span class="summary-hint">供复审席、施工席与巡检核对账实 ▾</span>
+      </summary>
+      <div class="audit-body">
+        <div class="audit-table-wrap">
+          <table class="audit-table">
+            <thead>
+              <tr>
+                <th style="width: 14%;">关联单号 / 条款</th>
+                <th style="width: 24%;">源码模块与核心符号</th>
+                <th style="width: 34%;">现行已合入底座契约（main 实码）</th>
+                <th style="width: 28%;">诚实边界与待接线 / 待实测缺口</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>#297</code> / <code>#430</code><br/>（关联 <code>#425</code> / <code>#275</code> / <code>#269</code> · 蓝图 §9.9）</td>
+                <td>
+                  <code>memorystrata/worktree_bind.py</code><br/>
+                  <code>bind()</code> / <code>locate()</code> / <code>navigation()</code> / <code>HandoffExpectation</code> / <code>guarded_handoff()</code><br/>
+                  <code>memorystrata/workspace.py</code><br/>
+                  <code>Workspace.handoff()</code>
+                </td>
+                <td>
+                  • 本机物理卷校验（Linux <code>mountinfo</code> / macOS <code>getfsstat</code> / Windows <code>GetDriveTypeW</code>）、逐级拒软链/重解析点、核 Git 双向登记；默认 <code>exact_tree</code>，可选 <code>same_repo_worktrees</code>；空白会话仅返 <code>navigation_only</code>。<br/>
+                  • <code>Workspace.handoff</code> 原跨进程文件锁 + <code>Broker</code> 锁内新增显式 <code>expected_generation</code> 与 <code>previous</code> 双重比对，失配抛 <code>Stale</code> 拒写且不回旧正文。
+                </td>
+                <td>
+                  • 定位成功绝不等于授予读写权限。<br/>
+                  • <code>#430</code> 已将 <code>worktree_bind.guarded_handoff()</code> 在原事务锁外定位后接通原 <code>Workspace.handoff</code>（仅调一次、返回前复核定位与授权；冲突返 <code>stale</code>、拒绝返 <code>denied</code>、写异常或写后复核不明返 <code>unconfirmed</code> 禁盲重放）；尚未新增 CLI/MCP 或真实宿主生命周期接线。
+                </td>
+              </tr>
+              <tr>
+                <td><code>#318</code><br/>（关联 <code>#306</code> / <code>#301</code> · 外层代次透传与设备看板）</td>
+                <td>
+                  <code>memorystrata/client.py</code><br/>
+                  <code>memorystrata/project_cli.py</code><br/>
+                  <code>memorystrata/workspace.py</code><br/>
+                  <code>HANDOFF</code> / <code>board()</code> / <code>node.json</code>
+                </td>
+                <td>
+                  • 5 字段常量 <code>HANDOFF = "goal next ruled_out constraints pointers"</code>，落盘于 <code>&lt;vault&gt;/work/</code>，附带 <code>device_id</code>、<code>environment</code>、可选 <code>harness</code> 与读取时计算的 <code>same_device</code>；活跃线程租约落盘于 <code>&lt;vault&gt;/runtime/threads/</code>（<code>memory_board</code> 只读零落盘）。<br/>
+                  • MCP / JSONL 区分省略与 <code>"expected_generation": null</code>（只读代次获取）；普通单分区 CLI <code>project handoff</code> 支持 <code>--acquire-generation</code> 及 <code>--expected-generation GEN</code> +（<code>--previous VER</code> | <code>--previous-none</code>）。（注：主画面以“第 3 轮 / v1→v3”直观示意代次与版本演进，实码中 <code>generation</code> 与 <code>version</code> 均为不透明随机十六进制令牌 <code>token_hex(16)</code>，按精确相等比对。）
+                </td>
+                <td>
+                  • 传统省略代次参数的旧调用仍维持原版本兼容行为，不自动获得代次保护；受保护请求失败后严禁删字段降级重试。<br/>
+                  • 工作记忆结案清理不自动终结层 2 长期事务，也不进常规备份。
+                </td>
+              </tr>
+              <tr>
+                <td><code>#317</code><br/>（关联 <code>#305</code> / <code>#145</code> · 会话级压缩配对与单调污点）</td>
+                <td>
+                  <code>memorystrata/lifecycle.py</code><br/>
+                  <code>Kind</code> / <code>LifecycleEvent</code> / <code>TrustedLifecycle</code> / <code>_SessionEpoch</code> / <code>_SessionCompactionRegistry</code> / <code>_SessionAuthorityGuard</code><br/>
+                  <code>memorystrata/compaction.py</code><br/>
+                  <code>OwnedLifecycleAdapter</code> / <code>TrustedCompaction</code> / <code>_exclusive_codex</code> / <code>_session_codex_event</code> / <code>_exclusive_dsh</code> / <code>_dsh_event</code> / <code>_pi_event</code>
+                </td>
+                <td>
+                  • 独占原生流按进程内非序列化 <code>source = object()</code> 与从 1 递增连续 <code>sequence</code> 投递。<br/>
+                  • 首个匹配 <code>COMPACTION_START</code> 在 <code>Broker</code> 锁内记下 <code>_taint_floor</code> 并调用 <code>Broker.revoke(session)</code>，仅作废该独占会话的连接、<code>pins</code>、<code>snapshots</code>、<code>mounts</code>、<code>direct_reads</code> 与未消费 <code>approvals</code>，不误伤同域并行会话。<br/>
+                  • 配对完成且独立核实稳定终态（<code>settled=True</code>）后，<code>rebind_context(new_client)</code> 强制写入 <code>highest(_taint_floor, new_client.session.taint)</code>。
+                </td>
+                <td>
+                  • 注册表本身不签发授权、不新增模型可见 MCP 工具；公开回调或转录重放不可冒充可信流。<br/>
+                  • Claude Code 公开钩子不支持受保护压缩；真实外部宿主原生接收器总装、GUI 与专项负向矩阵仍属 <code>#305 / #145</code> 待验项。
+                </td>
+              </tr>
+              <tr>
+                <td><code>#316</code><br/>（关联 <code>#292</code> / <code>#304</code> / <code>#308 P-8</code> · 规则技能双布局与三级披露）</td>
+                <td>
+                  <code>memorystrata/skills_open.py</code><br/>
+                  <code>OpenGuidance</code> / <code>validate()</code> / <code>visible()</code><br/>
+                  <code>memorystrata/guidance_sync.py</code><br/>
+                  <code>memorystrata/workspace.py</code><br/>
+                  <code>Workspace.guidance()</code>
+                </td>
+                <td>
+                  • 支持默认 <code>"dot_agents"</code>（<code>&lt;root&gt;/.agents/skills/&lt;name&gt;/SKILL.md</code>）与显式 <code>"canonical"</code>（<code>&lt;root&gt;/skills/&lt;name&gt;/SKILL.md</code>，对应总库 <code>guidance/global/</code> 或 <code>guidance/scopes/&lt;scope&gt;/</code>）双布局受控只读，不自动探测/回退/混拼。<br/>
+                  • 逐级无跟随句柄检查（Windows 核 <code>FILE_ATTRIBUTE_REPARSE_POINT</code> 与 <code>GetFinalPathNameByHandleW</code>）、单文件 ≤ 64 KiB、最多 128 项、整文件 <code>security.screen(...) == "public"</code>；三级披露（Level 1 <code>name+trigger</code> → Level 2 正文 → Level 3 受信适配器点读单层 <code>references/</code> 或 <code>assets/</code> 纯文本）。
+                </td>
+                <td>
+                  • 现行 <code>v1</code> 启动与 Client 按名读取恒传 <code>verified_model=None</code> 保守可见。<br/>
+                  • <code>#308 P-8 / #390</code> 目标契约（<code>procedure | capability</code> × 生效方式双轴、非安全级 <code>surface_model</code> 动态显隐、<code>q3_level2_only</code> 零目录暴露与回归夹具隔离）属已拍板待统一落码规范；<code>canonical</code> 硬链/重解析点专项仍跟进 <code>#304</code>。
+                </td>
+              </tr>
+              <tr>
+                <td><code>#340</code> / <code>#429</code><br/>（关联 <code>#311</code> / <code>#322</code> / <code>#339</code> / <code>#341</code> / <code>#424</code> · 中心服务与受管 CLI / Hook）</td>
+                <td>
+                  <code>memorystrata/engine_cli.py</code><br/>
+                  <code>memorystrata/engine_service.py</code><br/>
+                  <code>memorystrata/local_engine.py</code><br/>
+                  <code>memorystrata/harness_plugins.py</code><br/>
+                  <code>memorystrata/local_ipc.py</code>
+                </td>
+                <td>
+                  • 接通顶层受管 <code>skill init/add/list/remove/map --mode plan/unlink</code>、<code>rule read/set/ref</code>、<code>plugin plan/install</code>（方案 A 当次进程真实签发并登记绑定）及 <code>engine start/status/stop/mute/unmute</code>。<br/>
+                  • 固定绑定 <code>hook-emit --host ... --home ... --binding-id ...</code> 经单库中心服务核验：普通只读导航自然 TTL 干净退役可独立重取（不带旧 pin/批准）；压缩待复验返 <code>manual_required/compaction_revalidation_required</code>；Antigravity <code>PreInvocation(0)</code> 缺可信每轮 ID 诚实返 <code>manual_required/missing_native_turn_id</code>。
+                </td>
+                <td>
+                  • 短命 CLI 的 <code>plugin upgrade / uninstall</code> 诚实返回 <code>in_process_receipt_required</code>（跨进程方案 B 暂缓）。<br/>
+                  • <code>#429</code> 已接通 <code>skill map --mode directory|antigravity</code> 受管候选核验与 <code>--preview</code> 闭包摘要，但真实静态创建/激活仍待 <code>#424</code> 受控所有者凭条接线（当前失败闭合为 <code>unavailable/owner_receipt_not_wired</code>，不建软链、不改写宿主配置）。<br/>
+                  • <code>#341</code> 为进程内三方言合成联调，严格与真实内核 IPC、品牌宿主实际加载及真实个人总库验收五层证据分离。
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="doc-links-bar">
+          <strong>仓库权威规范相对路径索引：</strong>
+          <a href="architecture.md">docs/architecture.md</a>
+          <a href="project-api.md">docs/project-api.md</a>
+          <a href="project-hooks.md">docs/project-hooks.md</a>
+          <a href="worktree-bind.md">docs/worktree-bind.md</a>
+          <a href="rules-and-skills.md">docs/rules-and-skills.md</a>
+          <a href="workspace.md">docs/workspace.md</a>
+          <a href="engine-cli.md">docs/engine-cli.md</a>
+          <a href="security-model.md">docs/security-model.md</a>
+        </div>
+      </div>
+    </details>
+  </main>
+
+  <script>
+    (function () {
+      "use strict";
+
+      var SCENARIOS = {
+        s1: {
+          verdictText: "🟢 核验放行 · 秒级续接",
+          verdictClass: "pill pill-ok",
+          leftTitle: "📥 场景 ① 合成输入样本与同锁门卫裁决",
+          sample: "“我在 Codex 里把离线账单导出器的流式表头拆完了，现在暂停交出第 3 轮现场；切到 Antigravity 后不翻旧聊天记录，直接续写空账期兜底分支。”",
+          checks: [
+            "🟢 交棒写入核验：Codex 提交完整 5 字段 + 预期（第 3 轮施工 · 旧版 v1），与库内一致且写前筛查合规，原子落盘为新版 v2 并记录本机匿名设备编号。",
+            "🟢 接棒读取核验：Antigravity 以自身独立连接执行“只读代次获取”，拿到（第 3 轮施工 · v2）与“同机标识 = 是”，本会话保密水位单调抬升。",
+            "🟡 权限隔离边界：旧连接的采信凭条与单次批准票绝不过户；Antigravity 若需采信长期账本规则，须在自身会话独立读取并执行采信前核验。"
+          ],
+          rightTitle: "🧭 5 字段工作记忆现场切片透视（点选查看该填什么 vs 禁塞什么）",
+          rightBadge: "单字段 ≤ 8192 字符 · 完工即删",
+          defaultNode: "s1-codex",
+          inspectorItems: [
+            {
+              label: "① 目标与验收",
+              good: "✅ 合成现场记录：重构离线账单导出器为流式输出，千行合成账单回归全绿且峰值内存低于预期上限。",
+              bad: "🚫 严禁塞入：未经核实的长期个人偏好断言（长期事实应走持久记忆候选池，不能借工作记忆绕过确权）。"
+            },
+            {
+              label: "② 断点与下一步",
+              good: "✅ 合成现场记录：已完成表头与明细行流式拆分并通过前 6 组用例；下一步紧接着补齐“空账期零明细”兜底分支。",
+              bad: "🚫 严禁塞入：把前一个外壳的整段对话逐字复制进来充当进度条。"
+            },
+            {
+              label: "③ 已排雷死胡同",
+              good: "✅ 合成现场记录：已排除“先全量拼成大列表再一次性转码”方案——在十万行合成样本下会导致内存陡增超时，后续外壳切勿重试。",
+              bad: "🚫 严禁省略：只写下一步却不记已失败方案，导致接棒的新模型原地重踩同一颗雷。"
+            },
+            {
+              label: "④ 临时边界约束",
+              good: "✅ 合成现场记录：本次施工仅修改导出子模块，严禁顺手改动公共日期解析器接口或升级外部打包格式。",
+              bad: "🚫 严禁越界：在临时约束里自封“允许跳过安全门卫或读取更高密级分区”（工作记忆永远不授予任何新权限）。"
+            },
+            {
+              label: "⑤ 环境与产物指针",
+              good: "✅ 合成现场记录：记录本机匿名设备编号（同机续接可直接复用本地合成基准产物；跨机时按极简摘要“千行耗时 42 毫秒”复现）。",
+              bad: "🚫 严禁塞入：上万行原始终端报错堆栈、真实个人主机名、本机私人路径或任何认证凭据。"
+            }
+          ]
+        },
+        s2: {
+          verdictText: "🔴 版本失配 · 当场挡回",
+          verdictClass: "pill pill-block",
+          leftTitle: "📥 场景 ② 合成冲突样本与双锁拦截裁决",
+          sample: "“半小时前断网挂起的旧 Codex 窗口突然恢复了，它还以为现场停在版本 v1，试图把过时的半成品写回工作区（而 Antigravity 早已推进到了版本 v3）。”",
+          checks: [
+            "🔴 同锁原子比对：迟到请求携带（第 3 轮施工 · 预期上一版 v1），工作区锁内查得现行实际为（第 3 轮施工 · 最新版 v3），当场判定过期冲突！",
+            "🛡️ 零脏写零泄密：门卫立刻拒绝落盘，v3 最新进展毫发无损；同时绝不在错误响应里夹带返回最新正文。",
+            "🚫 禁降级硬闯：协议铁律禁止客户端为了强行写入而删掉施工代次与版本字段重试——必须先重新只读获取最新现场并重验。"
+          ],
+          rightTitle: "🔒 并发与跨轮次冲突防御矩阵（点选查看三类失步拦截）",
+          rightBadge: "跨进程文件锁 + 权限锁同临界区",
+          defaultNode: "s2-gate",
+          inspectorItems: [
+            {
+              label: "断点版本落后（v1 ≠ v3）",
+              good: "🛡️ 拦截结果：同一轮施工内，已被接棒外壳推进到 v3，旧窗口持 v1 迟写被立即拒止，杜绝“幽灵回档”。",
+              bad: "⚠️ 注意边界：传统未显式传入代次参数的老式调用仅维持原版本兼容，接入方须显式启用代次获取与核验参数。"
+            },
+            {
+              label: "施工代次翻篇（第 3 轮 ≠ 第 4 轮）",
+              good: "🛡️ 拦截结果：原第 3 轮任务已结案清理并显式重开为第 4 轮；即便第 4 轮尚未写过首版断点，持第 3 轮旧代次号的迟到首写同样当场挡回。",
+              bad: "⚠️ 注意边界：工作记忆随第 3 轮结案已彻底清除，第 4 轮不会复活旧草稿。"
+            },
+            {
+              label: "同机双窗口同版并发抢写",
+              good: "🛡️ 拦截结果：两个已授权窗口同时基于 v2 抢写下一版时，跨进程文件锁严格串行化，有且仅有一个成功升为 v3，另一个确定性收到拒绝提示。",
+              bad: "⚠️ 诚实边界：工作树受护交接内部接口在写后复核不明时返回待查账状态（禁盲重放），且尚未暴露新外部命令或接通真实品牌宿主生命周期。"
+            }
+          ]
+        },
+        s3: {
+          verdictText: "🟠 旧权作废 · 保水位重绑",
+          verdictClass: "pill pill-warn",
+          leftTitle: "📥 场景 ③ 合成压缩样本与单调污点守卫裁决",
+          sample: "“会话前半段刚查阅过私域排期账本（污点升至私域），还剩一张未用完的单次外发批准票；聊满窗口触发自动压缩后，新浓缩摘要里完全没提敏感词。”",
+          checks: [
+            "🟠 压缩开始即撤权：收到可信独占原生流“压缩开始”时，锁内先记下真实污点下界（私域），当场撤销该会话旧连接、旧凭条与未消费外发批准票。",
+            "🔒 污点下界只升不降：绝不听信浓缩摘要“字面无敏感词”而降级！配对稳定结束后，宿主交入新独立连接重绑，强制写入“私域”污点下界。",
+            "⚖️ 诚实方言边界：仅在已核实独占有序原生流时启用自动撤权配对；普通公开通知钩子仅注入重验提醒，绝不伪造自动续权。"
+          ],
+          rightTitle: "📊 压缩前后会话状态逐项对照（点选查看哪些清零、什么锁死）",
+          rightBadge: "同作用域其他并行对话零误伤",
+          defaultNode: "s3-guard",
+          inspectorItems: [
+            {
+              label: "🔒 会话保密污点下界",
+              good: "压缩前：私域水位 ➔ 压缩重绑后：强制保持 ≥ 私域水位（取压缩前下界与新连接初始污点的最高值，单调只升不降）。",
+              bad: "严防漏洞：若新连接的端点准入上限承载不了继承下来的私域水位，重绑直接拒绝并熔断停派。"
+            },
+            {
+              label: "🗑️ 未消费的单次外发批准票",
+              good: "压缩前：持有 1 张待用票 ➔ 压缩开始瞬间：立即作废清零！压缩后若仍需外发，必须基于最新上下文重新走完整出站核验。",
+              bad: "严防漏洞：避免模型在压缩摘要后丢失关键上下文警示，却拿着压缩前签发的旧票把失真内容发出去。"
+            },
+            {
+              label: "🗑️ 读取采信凭条与快照句柄",
+              good: "压缩前：持有若干旧凭条与挂载句柄 ➔ 压缩开始瞬间：全部失效；重绑后必须重新核对获准启动引导切片、规则版本、任务与争议警示。",
+              bad: "严防漏洞：若事件流出现序号缺口、异常中断或迟迟未收到稳定完成事件，守卫立即锁定停用，绝不半途放行请求。"
+            }
+          ]
+        },
+        s4: {
+          verdictText: "🔵 薄目录常驻 · 越界硬隔离",
+          verdictClass: "pill pill-info",
+          leftTitle: "📥 场景 ④ 合成技能挂载样本与三级披露裁决",
+          sample: "“工作区挂载了 40 个已审操作技能、1 个强模型能力补足技能，同时有人往目录放了软链外跳文件、含疑似凭据的技能和网上刚下载的未审技能包。”",
+          checks: [
+            "🟢 第 1 级开机轻装：会话启动仅注入通过安检技能的“名称 + 一句话触发语”，40 个技能仅占极小目录预算，绝不预载几十页正文。",
+            "🔵 第 2/3 级按需点读：任务明确点名时才读纯文本正文；正文显式写出引用时才由受信适配器只读单层参考文本，全程零脚本执行。",
+            "🔴 脏文件与未审包门外拦截：软链/重解析点与含疑似凭据正文的技能连第 1 级目录都不许进；外部未审技能物理隔离于常驻扫描根之外。"
+          ],
+          rightTitle: "🪜 规则技能三级渐进披露与隔离漏斗（点选查看各层边界）",
+          rightBadge: "与保密等级彻底解耦 · 零特权授予",
+          defaultNode: "s4-gate",
+          inspectorItems: [
+            {
+              label: "第 1 级 · 启动薄目录",
+              good: "注入内容：仅“技能名称 + 一句话触发描述”（外加简短开放行为规则文件）。本机后台仍做 ≤ 64 KiB 全文公开级安全扫描，不安全文件零目录暴露。",
+              bad: "严禁混入：技能完整正文、本机绝对路径、分类标签、允许调用工具清单或任何未审外部技能。"
+            },
+            {
+              label: "第 2 级 · 按需读正文",
+              good: "注入内容：仅在当前会话明确按名称请求时，只读返回该技能此刻的纯文本说明；标准流程技能不因模型强弱被误删。",
+              bad: "严禁越权：读到技能正文绝不代表获得文件里描述的跨作用域读取权或外部动作执行权。"
+            },
+            {
+              label: "第 3 级 · 附属纯文本说明",
+              good: "注入内容：仅限该技能正文已明确写出引用的单层参考资料或模板目录下的纯文本普通文件，且读取前再次过公开级筛查。",
+              bad: "严禁触碰：绝不自动跟随二级链接、绝不读取脚本目录、绝不执行任何脚本或发起联网请求。"
+            },
+            {
+              label: "🚫 门外硬拦截项",
+              good: "拦截范围：① 符号链接、目录联接与系统重解析点；② 超过 64 KiB 或含疑似凭据字样的文件；③ 未经所有者审核闭包的外部下载技能。",
+              bad: "双布局纪律：传统项目布局与总库规范布局必须由所有者显式二选一，绝不自动猜测、回退或合并拼盘。"
+            }
+          ]
+        }
+      };
+
+      var NODE_INFO = {
+        "s1-codex": {
+          title: "⏸️ 外壳 A · Codex 工位（暂停交棒）",
+          desc: "暂停手头任务时，仅提炼 5 字段高层施工现场并提交已观察到的施工代次号与旧断点版本号，不搬运冗长对话历史。"
+        },
+        "s1-gate": {
+          title: "🛡️ 工作区并发锁与权限同锁门卫",
+          desc: "在同一把跨进程锁与权限锁临界区内，同时核验会话存活、分区准入、任务未终结、代次匹配、版本匹配与写前公开/分区安全上限。"
+        },
+        "s1-wm": {
+          title: "🔄 5 字段临时工作记忆（新版 v2）",
+          desc: "独立存放在账本仓外的临时工作区，记录逻辑设备号与外壳标识；任务一旦结案或丢弃即彻底删除，绝不混入常规长期备份。"
+        },
+        "s1-agy": {
+          title: "▶️ 外壳 B · Antigravity 工位（接棒续写）",
+          desc: "使用自身独立获准的新连接只读获取当前施工代次与 5 字段现场，根据“同机标识”判断本地临时产物路径是否可直接复用。"
+        },
+        "s1-others": {
+          title: "🔌 多主流外壳中立适配（Claude Code / T3 Code / Orca）",
+          desc: "核心协议与具体厂商外壳彻底解耦，任何支持标准协议或受控短命交接命令的本机客户端均可共享同一套断点现场。"
+        },
+        "s1-pm": {
+          title: "🔒 持久记忆账本（长期事实独立复核）",
+          desc: "工作记忆不充当长期事实的采信凭条！新外壳接棒后若要依据某条长期决策执行动作，仍须在本会话内重新读取并执行采信前核验。"
+        },
+        "s2-stale": {
+          title: "⚠️ 卡顿刚恢复的旧 Codex 终端（失步写回方）",
+          desc: "因网络抖动、休眠或后台挂起而落后的旧窗口，手里仍拿着过期版本号 v1（或已结案的旧施工代次），试图写回旧状态。"
+        },
+        "s2-gate": {
+          title: "⛔ 同锁代次与断点版本比对门卫",
+          desc: "发现请求携带的预期代次或上一版本号与库内现行状态不符，当场拒绝写入且不回传新正文；严禁删掉保护字段降级重试。"
+        },
+        "s2-active": {
+          title: "✅ 正在推进的 Antigravity 工位",
+          desc: "合法持有最新代次与断点版本顺序推进，不受迟到旧窗口干扰；同机多窗口并发态势可在多线程看板中清晰区分。"
+        },
+        "s2-wm": {
+          title: "🛡️ 现行 5 字段现场（v3 完好受保）",
+          desc: "原子文件替换配合同锁代次版本双校验，保证并发抢写或迟到重投下零半截损坏、零静默覆盖。"
+        },
+        "s2-reopen": {
+          title: "🔄 任务结案重开后的跨轮次防护",
+          desc: "任务一旦结案再显式重开，施工代次号即翻篇更新；旧轮次残余终端即便遇上新轮次尚无断点的空窗期，也无法写入半个字。"
+        },
+        "s3-old": {
+          title: "📜 压缩前高水位长会话",
+          desc: "会话前半程读取过私域或更高密级记忆后，内存保密污点已单调抬升；此时触发自动上下文压缩，浓缩摘要很容易漏掉敏感来源痕迹。"
+        },
+        "s3-guard": {
+          title: "🔐 独占会话压缩注册表守卫",
+          desc: "仅认本进程已核实归属与连续序号的独占原生流；压缩开始即锁死污点下界并撤销旧会话，未配对稳定结束前严禁放行任何业务分派。"
+        },
+        "s3-trash": {
+          title: "🗑️ 当场作废清单（旧连接与单次放行票清零）",
+          desc: "压缩开始瞬间，该独占会话的旧连接句柄、快照、采信凭条、挂载句柄与尚未消费的单次外发批准票全部撤销，不波及同域其他对话。"
+        },
+        "s3-new": {
+          title: "🔒 独立新连接重绑（强制继承污点下界）",
+          desc: "宿主交入独立签发的新连接重绑时，强制将新会话污点抬升至不低于压缩前下界，并校验新端点准入上限，随后重验切片与警示。"
+        },
+        "s4-approved": {
+          title: "✅ 所有者已审规则与标准流程技能",
+          desc: "由所有者明确指定本机真实目录只读桥接，回答“按什么规矩干活”，与保密等级彻底解耦，绝不因读取手册而污染长期记忆账本。"
+        },
+        "s4-cap": {
+          title: "🧩 模型能力补足型技能",
+          desc: "专为弥补特定模型短板准备的辅助技能；唯有受信宿主独立核实当前运行模型确已原生满足时才可隐藏，绝不采信未核实的自报模型名。"
+        },
+        "s4-untrusted": {
+          title: "🚫 未审外部技能 / 含疑似凭据违规文件",
+          desc: "外部下载未审技能物理隔离在常驻扫描目录外；目录内若混入软链重解析点或含疑似凭据字样的文件，安检门直接整项剔除。"
+        },
+        "s4-gate": {
+          title: "🔍 开放指导只读安检桥接门",
+          desc: "严格限制固定双布局二选一、逐级校验无跟随物理目录句柄、单文件上限 64 KiB 并做全文公开级筛查，杜绝软链越界读盘。"
+        },
+        "s4-l1": {
+          title: "第 1 级 · 启动薄目录（常驻极小开销）",
+          desc: "会话启动时只装填“名称 + 一句话触发条件”，把宝贵的上下文窗口留给真正的业务推理，防注意力漂移。"
+        },
+        "s4-l2": {
+          title: "第 2 级 · 按需读正文（用时才展开）",
+          desc: "当前任务明确点名需要某项技能时才加载其纯文本正文，每次加载仍独立复核当前作用域与会话活性。"
+        },
+        "s4-l3": {
+          title: "第 3 级 · 显式引用附属纯文本（零脚本执行）",
+          desc: "仅限受信本机适配器按正文显式列出的单层相对路径点读纯文本参考或模板，严禁自动跟链、读取或执行任何脚本。"
+        }
+      };
+
+      var state = {
+        scen: "s1",
+        step: "all",
+        fieldIdx: 0,
+        selectedNode: "s1-codex"
+      };
+
+      function renderInspector() {
+        var cfg = SCENARIOS[state.scen];
+        var pillsWrap = document.getElementById("inspector-pills");
+        var detailBox = document.getElementById("inspector-detail");
+        pillsWrap.innerHTML = "";
+
+        for (var i = 0; i < cfg.inspectorItems.length; i++) {
+          (function (idx) {
+            var item = cfg.inspectorItems[idx];
+            var btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "field-pill" + (state.fieldIdx === idx ? " active" : "");
+            btn.textContent = item.label;
+            btn.addEventListener("click", function () {
+              state.fieldIdx = idx;
+              renderInspector();
+            });
+            pillsWrap.appendChild(btn);
+          })(i);
+        }
+
+        var current = cfg.inspectorItems[state.fieldIdx] || cfg.inspectorItems[0];
+        detailBox.innerHTML = "";
+        var pGood = document.createElement("p");
+        pGood.textContent = current.good;
+        var pBad = document.createElement("p");
+        pBad.style.color = "var(--block-text)";
+        pBad.textContent = current.bad;
+        detailBox.appendChild(pGood);
+        detailBox.appendChild(pBad);
+      }
+
+      function renderSpotlight() {
+        var info = NODE_INFO[state.selectedNode];
+        if (!info) return;
+        document.getElementById("spot-title").textContent = "🔍 节点走查聚焦：" + info.title + " —— ";
+        document.getElementById("spot-desc").textContent = info.desc;
+
+        var allNodes = document.querySelectorAll(".svg-node");
+        for (var i = 0; i < allNodes.length; i++) {
+          var nd = allNodes[i];
+          if (nd.getAttribute("data-node") === state.selectedNode) {
+            nd.classList.add("selected");
+          } else {
+            nd.classList.remove("selected");
+          }
+        }
+      }
+
+      function applyStepFilter() {
+        var activeSvg = document.getElementById("svg-" + state.scen);
+        if (!activeSvg) return;
+        var items = activeSvg.querySelectorAll("[data-step]");
+        for (var i = 0; i < items.length; i++) {
+          var el = items[i];
+          if (state.step === "all" || el.getAttribute("data-step") === state.step) {
+            el.classList.remove("dimmed");
+          } else {
+            el.classList.add("dimmed");
+          }
+        }
+      }
+
+      function renderScenario() {
+        var cfg = SCENARIOS[state.scen];
+
+        // Update scenario tab buttons
+        var scenBtns = document.querySelectorAll(".scen-btn");
+        for (var i = 0; i < scenBtns.length; i++) {
+          var b = scenBtns[i];
+          var isAct = b.getAttribute("data-scen") === state.scen;
+          b.classList.toggle("active", isAct);
+          b.setAttribute("aria-selected", isAct ? "true" : "false");
+        }
+
+        // Toggle active SVG
+        var svgs = document.querySelectorAll(".topo-svg");
+        for (var j = 0; j < svgs.length; j++) {
+          svgs[j].classList.toggle("active", svgs[j].id === "svg-" + state.scen);
+        }
+
+        // Update left panel
+        document.getElementById("panel-left-title").textContent = cfg.leftTitle;
+        var vPill = document.getElementById("panel-verdict-pill");
+        vPill.className = cfg.verdictClass;
+        vPill.textContent = cfg.verdictText;
+        document.getElementById("panel-sample").textContent = cfg.sample;
+
+        var checksWrap = document.getElementById("panel-checks");
+        checksWrap.innerHTML = "";
+        for (var c = 0; c < cfg.checks.length; c++) {
+          var row = document.createElement("div");
+          row.className = "check-row";
+          row.textContent = cfg.checks[c];
+          checksWrap.appendChild(row);
+        }
+
+        // Update right panel
+        document.getElementById("panel-right-title").textContent = cfg.rightTitle;
+        document.getElementById("panel-right-badge").textContent = cfg.rightBadge;
+
+        renderInspector();
+        renderSpotlight();
+        applyStepFilter();
+      }
+
+      // Bind scenario tab clicks
+      var scenBtns = document.querySelectorAll(".scen-btn");
+      for (var i = 0; i < scenBtns.length; i++) {
+        scenBtns[i].addEventListener("click", function () {
+          var next = this.getAttribute("data-scen");
+          if (!SCENARIOS[next]) return;
+          state.scen = next;
+          state.step = "all";
+          state.fieldIdx = 0;
+          state.selectedNode = SCENARIOS[next].defaultNode;
+
+          var stepBtns = document.querySelectorAll("#step-controls .step-pill");
+          for (var s = 0; s < stepBtns.length; s++) {
+            stepBtns[s].classList.toggle("active", stepBtns[s].getAttribute("data-step") === "all");
+          }
+          renderScenario();
+        });
+      }
+
+      // Bind step filter clicks
+      var stepBtns = document.querySelectorAll("#step-controls .step-pill");
+      for (var s = 0; s < stepBtns.length; s++) {
+        stepBtns[s].addEventListener("click", function () {
+          state.step = this.getAttribute("data-step");
+          for (var k = 0; k < stepBtns.length; k++) {
+            stepBtns[k].classList.toggle("active", stepBtns[k] === this);
+          }
+          if (state.step !== "all") {
+            var activeSvg = document.getElementById("svg-" + state.scen);
+            if (activeSvg) {
+              var stepNodes = activeSvg.querySelectorAll(".svg-node");
+              var keepCurrent = false;
+              var firstMatch = null;
+              for (var m = 0; m < stepNodes.length; m++) {
+                if (stepNodes[m].getAttribute("data-step") === state.step) {
+                  if (!firstMatch) firstMatch = stepNodes[m].getAttribute("data-node");
+                  if (stepNodes[m].getAttribute("data-node") === state.selectedNode) {
+                    keepCurrent = true;
+                  }
+                }
+              }
+              if (!keepCurrent && firstMatch && NODE_INFO[firstMatch]) {
+                state.selectedNode = firstMatch;
+                renderSpotlight();
+              }
+            }
+          }
+          applyStepFilter();
+        });
+      }
+
+      // Bind SVG node clicks & keyboard Enter/Space
+      var svgNodes = document.querySelectorAll(".svg-node");
+      for (var n = 0; n < svgNodes.length; n++) {
+        svgNodes[n].addEventListener("click", function () {
+          var nid = this.getAttribute("data-node");
+          if (nid && NODE_INFO[nid]) {
+            state.selectedNode = nid;
+            renderSpotlight();
+          }
+        });
+        svgNodes[n].addEventListener("keydown", function (ev) {
+          if (ev.key === "Enter" || ev.key === " ") {
+            ev.preventDefault();
+            var nid = this.getAttribute("data-node");
+            if (nid && NODE_INFO[nid]) {
+              state.selectedNode = nid;
+              renderSpotlight();
+            }
+          }
+        });
+      }
+
+      // Theme & Font toggles (pure in-memory DOM state)
+      document.getElementById("btn-theme").addEventListener("click", function () {
+        var root = document.documentElement;
+        var next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
+        root.setAttribute("data-theme", next);
+        this.textContent = next === "dark" ? "☀️ 浅色模式" : "🌙 深色模式";
+      });
+
+      document.getElementById("btn-font").addEventListener("click", function () {
+        var enlarged = document.body.classList.toggle("font-lg");
+        this.textContent = enlarged ? "Aa 标准字号" : "Aa 大字号";
+      });
+
+      renderScenario();
+    })();
+  </script>
+</body>
+</html>

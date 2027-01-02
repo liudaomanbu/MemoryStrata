@@ -1,0 +1,1266 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MemoryStrata · 单一明文 Git 知识库总库（Vault-Native）与历史对话离线提纯活地图</title>
+  <style>
+    :root {
+      --bg: #f4f7fb;
+      --surface: #ffffff;
+      --surface-alt: #edf2f9;
+      --surface-code: #0f172a;
+      --code-text: #e2e8f0;
+      --text: #142033;
+      --text-muted: #516179;
+      --border: #d5dfee;
+      --border-strong: #b2c3dc;
+      --primary: #2563eb;
+      --primary-soft: #dbeafe;
+      --primary-text: #1d4ed8;
+      --ok-bg: #dcfce7;
+      --ok-border: #4ade80;
+      --ok-text: #166534;
+      --ok-stroke: #16a34a;
+      --warn-bg: #fef3c7;
+      --warn-border: #fbbf24;
+      --warn-text: #92400e;
+      --warn-stroke: #d97706;
+      --block-bg: #fee2e2;
+      --block-border: #f87171;
+      --block-text: #991b1b;
+      --block-stroke: #dc2626;
+      --info-bg: #e0f2fe;
+      --info-border: #7dd3fc;
+      --info-text: #075985;
+      --ctrl-bg: #f3e8ff;
+      --ctrl-border: #d8b4fe;
+      --ctrl-text: #6b21a8;
+      --svg-canvas: #f8fafd;
+      --svg-node: #ffffff;
+      --svg-zone: #f1f5fb;
+      --svg-pipe-idle: #cbd5e1;
+      --shadow: 0 4px 18px rgba(15, 23, 42, 0.06);
+      --radius: 13px;
+      --base-size: 15px;
+    }
+
+    html[data-theme="dark"] {
+      --bg: #0b1120;
+      --surface: #131c2e;
+      --surface-alt: #1a263d;
+      --surface-code: #080d18;
+      --code-text: #e2e8f0;
+      --text: #e5ecf6;
+      --text-muted: #9aa8bf;
+      --border: #263552;
+      --border-strong: #3b527b;
+      --primary: #3b82f6;
+      --primary-soft: #1e3a8a;
+      --primary-text: #93c5fd;
+      --ok-bg: rgba(22, 101, 52, 0.36);
+      --ok-border: #22c55e;
+      --ok-text: #86efac;
+      --ok-stroke: #4ade80;
+      --warn-bg: rgba(146, 64, 14, 0.38);
+      --warn-border: #f59e0b;
+      --warn-text: #fcd34d;
+      --warn-stroke: #fbbf24;
+      --block-bg: rgba(153, 27, 27, 0.4);
+      --block-border: #ef4444;
+      --block-text: #fca5a5;
+      --block-stroke: #f87171;
+      --info-bg: rgba(7, 89, 133, 0.38);
+      --info-border: #38bdf8;
+      --info-text: #bae6fd;
+      --ctrl-bg: rgba(107, 33, 168, 0.38);
+      --ctrl-border: #a855f7;
+      --ctrl-text: #e9d5ff;
+      --svg-canvas: #0f1729;
+      --svg-node: #162238;
+      --svg-zone: #111b2d;
+      --svg-pipe-idle: #334155;
+      --shadow: 0 6px 24px rgba(0, 0, 0, 0.42);
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; font-size: var(--base-size); }
+    body.font-lg { --base-size: 16.5px; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.62;
+    }
+
+    code, .mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.86em;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      padding: 0.08rem 0.36rem;
+      border-radius: 5px;
+      word-break: break-word;
+    }
+
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 60;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      box-shadow: 0 2px 10px rgba(15, 23, 42, 0.05);
+      padding: 0.58rem 1.15rem;
+    }
+    .topbar-inner {
+      max-width: 1340px;
+      margin: 0 auto;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.65rem;
+    }
+    .brand-wrap {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.5rem;
+    }
+    .brand-title {
+      font-weight: 800;
+      font-size: 0.99rem;
+    }
+    .badge-life {
+      background: var(--primary);
+      color: #ffffff;
+      font-size: 0.74rem;
+      padding: 0.16rem 0.56rem;
+      border-radius: 999px;
+      font-weight: 700;
+    }
+    .badge-anchor {
+      background: var(--surface-alt);
+      border: 1px solid var(--border-strong);
+      color: var(--text-muted);
+      font-size: 0.74rem;
+      padding: 0.15rem 0.54rem;
+      border-radius: 999px;
+      font-weight: 600;
+    }
+    .nav-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.28rem;
+    }
+    .nav-links a {
+      text-decoration: none;
+      color: var(--text-muted);
+      font-size: 0.82rem;
+      padding: 0.24rem 0.54rem;
+      border-radius: 7px;
+      font-weight: 600;
+    }
+    .nav-links a:hover {
+      background: var(--surface-alt);
+      color: var(--primary-text);
+    }
+    .ctrl-group {
+      display: flex;
+      gap: 0.4rem;
+    }
+    .btn-ctrl {
+      cursor: pointer;
+      background: var(--surface-alt);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.28rem 0.64rem;
+      font-size: 0.8rem;
+      font-weight: 700;
+    }
+    .btn-ctrl:hover {
+      border-color: var(--primary);
+      color: var(--primary-text);
+    }
+
+    .container {
+      max-width: 1340px;
+      margin: 0 auto;
+      padding: 1.3rem 1.15rem 3.6rem;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1.3rem 1.45rem;
+      box-shadow: var(--shadow);
+      margin-bottom: 1.35rem;
+    }
+    .hero {
+      background: linear-gradient(135deg, var(--surface) 0%, var(--surface-alt) 100%);
+    }
+    .hero h1 {
+      margin: 0 0 0.5rem;
+      font-size: 1.46rem;
+      line-height: 1.34;
+    }
+    .short-p {
+      margin: 0 0 0.85rem;
+      color: var(--text-muted);
+      font-size: 0.93rem;
+    }
+    .honest-strip {
+      background: var(--surface-alt);
+      border: 1px dashed var(--border-strong);
+      border-radius: 10px;
+      padding: 0.65rem 0.95rem;
+      font-size: 0.84rem;
+      margin-bottom: 0.95rem;
+    }
+
+    .section-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 0.5rem;
+      margin-bottom: 0.95rem;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 0.6rem;
+    }
+    .section-head h2 {
+      margin: 0;
+      font-size: 1.18rem;
+      display: flex;
+      align-items: center;
+      gap: 0.48rem;
+    }
+    .sec-num {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 1.6rem;
+      height: 1.6rem;
+      border-radius: 8px;
+      background: var(--primary);
+      color: #ffffff;
+      font-size: 0.86rem;
+      font-weight: 800;
+    }
+    .section-sub {
+      color: var(--text-muted);
+      font-size: 0.84rem;
+    }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 0.95rem;
+    }
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 0.9rem;
+    }
+    @media (max-width: 960px) {
+      .grid-2, .grid-3 { grid-template-columns: 1fr; }
+    }
+
+    .water-card {
+      border-radius: 11px;
+      padding: 0.88rem 1.02rem;
+      border: 1px solid var(--border);
+      font-size: 0.87rem;
+    }
+    .water-lock {
+      background: var(--block-bg);
+      border-color: var(--block-border);
+    }
+    .water-lock h3 { color: var(--block-text); margin: 0 0 0.35rem; font-size: 0.96rem; }
+    .water-sync {
+      background: var(--info-bg);
+      border-color: var(--info-border);
+    }
+    .water-sync h3 { color: var(--info-text); margin: 0 0 0.35rem; font-size: 0.96rem; }
+
+    .mini-panel {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0.88rem 1rem;
+      font-size: 0.87rem;
+    }
+    .mini-panel h3 {
+      margin: 0 0 0.42rem;
+      font-size: 0.95rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.4rem;
+      flex-wrap: wrap;
+    }
+    .mini-list {
+      margin: 0.35rem 0 0;
+      padding-left: 1.15rem;
+    }
+    .mini-list li {
+      margin-bottom: 0.34rem;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 0.13rem 0.52rem;
+      border-radius: 999px;
+      font-size: 0.74rem;
+      font-weight: 700;
+      border: 1px solid transparent;
+      white-space: nowrap;
+    }
+    .pill-ok { background: var(--ok-bg); border-color: var(--ok-border); color: var(--ok-text); }
+    .pill-warn { background: var(--warn-bg); border-color: var(--warn-border); color: var(--warn-text); }
+    .pill-block { background: var(--block-bg); border-color: var(--block-border); color: var(--block-text); }
+    .pill-info { background: var(--info-bg); border-color: var(--info-border); color: var(--info-text); }
+    .pill-ctrl { background: var(--ctrl-bg); border-color: var(--ctrl-border); color: var(--ctrl-text); }
+
+    .scenario-bar {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 0.55rem;
+      margin-bottom: 0.95rem;
+    }
+    @media (max-width: 980px) {
+      .scenario-bar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (max-width: 580px) {
+      .scenario-bar { grid-template-columns: 1fr; }
+    }
+    .scen-btn {
+      cursor: pointer;
+      text-align: left;
+      background: var(--surface-alt);
+      color: var(--text);
+      border: 1.5px solid var(--border);
+      border-radius: 10px;
+      padding: 0.62rem 0.78rem;
+      transition: all 0.15s ease;
+      display: flex;
+      flex-direction: column;
+      gap: 0.2rem;
+    }
+    .scen-btn:hover {
+      border-color: var(--primary);
+    }
+    .scen-btn.active {
+      background: var(--primary);
+      color: #ffffff;
+      border-color: var(--primary);
+      box-shadow: 0 3px 12px rgba(37, 99, 235, 0.26);
+    }
+    .scen-btn .scen-tag {
+      font-size: 0.73rem;
+      font-weight: 800;
+      opacity: 0.88;
+    }
+    .scen-btn .scen-name {
+      font-size: 0.85rem;
+      font-weight: 700;
+      line-height: 1.35;
+    }
+
+    .svg-wrap {
+      background: var(--svg-canvas);
+      border: 1px solid var(--border-strong);
+      border-radius: 12px;
+      padding: 0.65rem;
+      overflow-x: auto;
+      margin-bottom: 0.95rem;
+    }
+    svg.topo-svg {
+      display: block;
+      width: 100%;
+      min-width: 780px;
+      height: auto;
+    }
+    .svg-zone-box {
+      fill: var(--svg-zone);
+      stroke: var(--border-strong);
+      stroke-width: 1.5;
+      stroke-dasharray: 5 4;
+    }
+    .svg-node-box {
+      fill: var(--svg-node);
+      stroke: var(--border-strong);
+      stroke-width: 1.8;
+      transition: all 0.2s ease;
+    }
+    .svg-node-box.state-ok {
+      fill: var(--ok-bg);
+      stroke: var(--ok-stroke);
+      stroke-width: 2.6;
+    }
+    .svg-node-box.state-warn {
+      fill: var(--warn-bg);
+      stroke: var(--warn-stroke);
+      stroke-width: 2.6;
+    }
+    .svg-node-box.state-block {
+      fill: var(--block-bg);
+      stroke: var(--block-stroke);
+      stroke-width: 2.8;
+    }
+    .svg-node-box.state-dim {
+      opacity: 0.48;
+    }
+    .svg-title {
+      fill: var(--text);
+      font-size: 13px;
+      font-weight: 800;
+    }
+    .svg-sub {
+      fill: var(--text-muted);
+      font-size: 11.3px;
+      font-weight: 500;
+    }
+    .svg-badge-text {
+      font-size: 11px;
+      font-weight: 800;
+    }
+    .svg-txt-ok { fill: var(--ok-text); }
+    .svg-txt-warn { fill: var(--warn-text); }
+    .svg-txt-block { fill: var(--block-text); }
+    .svg-txt-muted { fill: var(--text-muted); }
+
+    @keyframes pipeFlow {
+      to { stroke-dashoffset: -26; }
+    }
+    .svg-pipe {
+      fill: none;
+      stroke: var(--svg-pipe-idle);
+      stroke-width: 2.2;
+      opacity: 0.38;
+      transition: stroke 0.2s, stroke-width 0.2s, opacity 0.2s;
+    }
+    .svg-pipe.pipe-ok {
+      stroke: var(--ok-stroke);
+      stroke-width: 3.4;
+      opacity: 1;
+      stroke-dasharray: 8 5;
+      animation: pipeFlow 0.9s linear infinite;
+    }
+    .svg-pipe.pipe-warn {
+      stroke: var(--warn-stroke);
+      stroke-width: 3.4;
+      opacity: 1;
+      stroke-dasharray: 8 5;
+      animation: pipeFlow 1.1s linear infinite;
+    }
+    .svg-pipe.pipe-block {
+      stroke: var(--block-stroke);
+      stroke-width: 3.6;
+      opacity: 1;
+      stroke-dasharray: 5 4;
+    }
+
+    .verdict-banner {
+      padding: 0.65rem 0.95rem;
+      border-radius: 9px;
+      font-weight: 700;
+      font-size: 0.88rem;
+      margin-bottom: 0.85rem;
+      border: 1px solid transparent;
+    }
+    .verdict-ok { background: var(--ok-bg); border-color: var(--ok-border); color: var(--ok-text); }
+    .verdict-warn { background: var(--warn-bg); border-color: var(--warn-border); color: var(--warn-text); }
+    .verdict-block { background: var(--block-bg); border-color: var(--block-border); color: var(--block-text); }
+
+    pre.code-view {
+      background: var(--surface-code);
+      color: var(--code-text);
+      padding: 0.82rem 0.95rem;
+      border-radius: 9px;
+      overflow-x: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.79rem;
+      line-height: 1.55;
+      margin: 0.45rem 0 0;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .redteam-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 1rem;
+    }
+    @media (max-width: 960px) {
+      .redteam-grid { grid-template-columns: 1fr; }
+    }
+    .red-col {
+      border-radius: 11px;
+      padding: 1rem 1.1rem;
+      border: 1.5px solid var(--border);
+    }
+    .red-fail {
+      background: var(--block-bg);
+      border-color: var(--block-border);
+    }
+    .red-cost {
+      background: var(--warn-bg);
+      border-color: var(--warn-border);
+    }
+    .red-col h3 {
+      margin: 0 0 0.6rem;
+      font-size: 1rem;
+    }
+    .red-item {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 0.68rem 0.85rem;
+      margin-bottom: 0.6rem;
+      font-size: 0.85rem;
+    }
+    .red-item:last-child { margin-bottom: 0; }
+    .red-item strong {
+      display: block;
+      margin-bottom: 0.22rem;
+    }
+
+    details.audit-drawer {
+      background: var(--surface);
+      border: 1.5px solid var(--border-strong);
+      border-radius: var(--radius);
+      padding: 0.9rem 1.25rem;
+      box-shadow: var(--shadow);
+    }
+    details.audit-drawer summary {
+      cursor: pointer;
+      font-weight: 800;
+      font-size: 0.96rem;
+      color: var(--primary-text);
+      padding: 0.2rem 0;
+    }
+    .drawer-body {
+      margin-top: 0.95rem;
+      border-top: 1px solid var(--border);
+      padding-top: 0.95rem;
+      font-size: 0.84rem;
+    }
+    table.cmp-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.82rem;
+      margin: 0.55rem 0 1rem;
+    }
+    table.cmp-table th, table.cmp-table td {
+      border: 1px solid var(--border);
+      padding: 0.5rem 0.65rem;
+      text-align: left;
+      vertical-align: top;
+    }
+    table.cmp-table th {
+      background: var(--surface-alt);
+      font-weight: 700;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand-wrap">
+        <span class="badge-life">🗺️ 类型 B · 核心架构活地图</span>
+        <span class="brand-title">Vault-Native 单工作树总库 × 历史对话离线提纯</span>
+        <span class="badge-anchor">锚定 docs/vault-native-and-history-intake.md (#426) · 基线 main@0fdf94d7</span>
+      </div>
+      <nav class="nav-links">
+        <a href="#mod-1">① 痛点·水位与双后端</a>
+        <a href="#mod-2">② 动态拓扑流向沙盘</a>
+        <a href="#mod-3">③ 反推销红队框</a>
+        <a href="#mod-4">④ AI 精确对账抽屉</a>
+      </nav>
+      <div class="ctrl-group">
+        <button class="btn-ctrl" id="btn-font" type="button">字号：标准</button>
+        <button class="btn-ctrl" id="btn-theme" type="button">切换深色</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- 模块 ①：开篇决策摘要、不可逆水位标与双后端单选边界 -->
+    <section class="card hero" id="mod-1">
+      <div class="section-head">
+        <h2><span class="sec-num">1</span> 核心痛点、不可逆水位标与双后端单选边界</h2>
+        <span class="section-sub">让个人 Obsidian 明文知识库与 AI 记忆、个体意识舱同树共生且互不踩踏</span>
+      </div>
+
+      <p class="short-p">
+        <strong>核心解决的分叉问题：</strong>如何让主人日常唯一的明文 <code>Markdown + Git</code> 知识库同时承载人类笔记、受管账本与无嵌套 <code>.git</code> 的个体舱，并在零大模型调用下安全洗入存量历史会话，既不碰乱人类半途暂存草稿，也不误吞重复短句或洗白高敏路径？
+      </p>
+
+      <div class="honest-strip">
+        <strong>非第二权威与账实诚实分层声明：</strong>本图仅作 2～3 分钟看穿目标流向与取舍代价的离线辅助视图，绝不充当第二权威或替代正式根规范与测试。现行 <code>main@0fdf94d7</code> 主干仍为按密级独立裸 Git 仓（<code>#443</code> 已合入独立只读离线提纯前段 <code>history_intake.py</code>，默认零写盘、零授权；单工作树核心引擎、上层账本接线与 <code>#88</code> 真实个人总库试用仍待分步落地）。图中沙盘目标判词仅为机制示意；所附 Windows 11 耗时与吞吐数字均仅为作者单机受控合成原型观测（未经独立复验，不外推为完整产品、任意环境、商业宿主或真实总库已验收）。
+      </div>
+
+      <div class="grid-2" style="margin-bottom:0.95rem;">
+        <div class="water-card water-lock">
+          <h3>🔒 不可逆底账 / 物理隔离与清除红线层（重点死守）</h3>
+          <ul class="mini-list">
+            <li><strong>层 3 原件与法定清除墓碑：</strong>原始凭证接纳、永久清除墓碑与防回退水位属不可重建安全底账，严禁当作临时缓存丢弃或借重洗复活。</li>
+            <li><strong>高敏物理出树硬隔离：</strong>敏感与受限数据必须在普通知识库工作树和共享 <code>.git/objects</code> 之外独立加密落地，绝不拿 <code>.gitignore</code> 充当隔离墙。</li>
+            <li><strong>试用期真实亲历禁重置抹除：</strong>试用分支首笔真实交互即受正式保护，遇阻只能向前追加勘误或保全增量，严禁强行重置清零。</li>
+          </ul>
+        </div>
+        <div class="water-card water-sync">
+          <h3>🔄 可重算视图 / 受管工作树物化与索引层（幂等收敛）</h3>
+          <ul class="mini-list">
+            <li><strong>两阶段物化对账补齐：</strong>绑定分支引用原子推进后，受管明文文件与 <code>.git/index</code> 受管条目即使遇断电或编辑器句柄占用，亦可凭持久发布意图幂等补齐。</li>
+            <li><strong>层 1 热切片与层 2 派生索引：</strong>热导航缓存、结构化状态分卡与本地 SQLite 检索索引均可随时从层 3 已核原件 100% 确定性重放重建。</li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="mini-panel" style="border-left:4px solid var(--primary);">
+          <h3><span>默认推荐：单一明文知识库总库后端（Vault-Native）</span><span class="pill pill-ok">主力知识库推荐</span></h3>
+          <ul class="mini-list">
+            <li><strong>核心做法：</strong>同一工作树划为「人类原件知识区 / <code>.strata/</code> 受管账本区 / 无内嵌 <code>.git</code> 的 <code>personas/</code> 个体舱区」三区共驻同一绑定分支；纯代码仓跨目录绑定按作用域连接总库。</li>
+            <li><strong>采取代价：</strong>引擎须承担两阶段原子发布、二进制短持索引锁、防换行涂抹属性护盾与三态崩溃对账复杂度。</li>
+            <li><strong>不采取后果：</strong>个人笔记与隐藏裸仓永久分裂成两套孤岛，Obsidian 无法直接检视记忆白盒，内嵌子仓更会引发外层子模块跟踪冲突。</li>
+          </ul>
+        </div>
+        <div class="mini-panel">
+          <h3><span>备选保留：独立裸 Git 分区后端（Bare-Partition）</span><span class="pill pill-info">单工作区二选一</span></h3>
+          <ul class="mini-list">
+            <li><strong>核心做法：</strong>不挂接外部个人知识库，普通与高敏记忆各自写入独立隐藏裸 Git 仓（无检出工作树），每个体舱保留各自独立子仓。</li>
+            <li><strong>适用场景与单选铁律：</strong>保留给无外部 Obsidian 知识库的纯终端环境及既有合成迁移测试；<strong>单工作区创建绑定时固定唯一后端，严禁双后端双活复制两套账</strong>。</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- 模块 ②：一屏一事 + 真 <svg> 动态拓扑流向沙盘 -->
+    <section class="card" id="mod-2">
+      <div class="section-head">
+        <h2><span class="sec-num">2</span> 三区主权、两阶段原子发布与离线提纯动态拓扑沙盘</h2>
+        <span class="section-sub">点击下方 4 个真实碰撞场景，实时联动查看 SVG 管道高亮、放行/拦截判词与脱敏输入输出样例</span>
+      </div>
+
+      <div class="scenario-bar" id="vault-scen-btns">
+        <button type="button" class="scen-btn active" data-scen="0">
+          <span class="scen-tag">场景 ① · 零干扰同树发布</span>
+          <span class="scen-name">人类半途暂存笔记时的零干扰受管提交</span>
+        </button>
+        <button type="button" class="scen-btn" data-scen="1">
+          <span class="scen-tag">场景 ② · 三态崩溃与锁对账</span>
+          <span class="scen-name">权威接纳后崩溃或编辑器锁/改文件的对账恢复</span>
+        </button>
+        <button type="button" class="scen-btn" data-scen="2">
+          <span class="scen-tag">场景 ③ · 零文本冲突因果拦截</span>
+          <span class="scen-name">试用分支转正遇“双方同时整理印象”因果拦截</span>
+        </button>
+        <button type="button" class="scen-btn" data-scen="3">
+          <span class="scen-tag">场景 ④ · 历史会话离线提纯</span>
+          <span class="scen-name">两次说“同意”不误吞 &amp; 先定级后脱敏零倒灌</span>
+        </button>
+      </div>
+
+      <div class="svg-wrap">
+        <svg class="topo-svg" id="vault-topo-svg" viewBox="0 0 1060 445" role="img" aria-label="单一明文知识库三区主权与历史提纯动态拓扑流向图">
+          <defs>
+            <marker id="arr-idle" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#94a3b8" />
+            </marker>
+            <marker id="arr-ok" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#16a34a" />
+            </marker>
+            <marker id="arr-warn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#d97706" />
+            </marker>
+            <marker id="arr-block" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#dc2626" />
+            </marker>
+          </defs>
+
+          <!-- Top Live SVG Status Ribbon -->
+          <rect id="svg-ribbon-bg" x="18" y="10" width="1024" height="32" rx="8" class="svg-node-box state-ok" />
+          <text id="svg-ribbon-txt" x="34" y="31" class="svg-title">当前沙盘示意状态：人类笔记双脏暂存现场下，目标两阶段受管发布零触碰人类暂存区（作者单机合成原型观测 &lt; 0.8s）</text>
+
+          <!-- Right Outer Vault Frame -->
+          <rect x="676" y="54" width="366" height="296" rx="12" class="svg-zone-box" />
+          <text x="692" y="75" class="svg-title">单一明文知识库工作树（唯一权威 refs/heads/&lt;绑定分支&gt;）</text>
+
+          <!-- Left Node 1: Human Active Editing -->
+          <g id="node-human-edit">
+            <rect id="box-human-edit" x="18" y="56" width="238" height="142" rx="10" class="svg-node-box" />
+            <text x="32" y="79" class="svg-title">📝 人类活跃编辑现场（Obsidian）</text>
+            <text x="32" y="100" class="svg-sub">• ?? 未跟踪新笔记 untracked_idea.md</text>
+            <text x="32" y="119" class="svg-sub">•  M 已改未暂存 daily_2027_01_02.md</text>
+            <text x="32" y="138" class="svg-sub">• MM 半途暂存又改 architecture_draft.md</text>
+            <text x="32" y="159" class="svg-sub">• 试用分支 trial/init 合流转正请求</text>
+            <text id="tag-human-edit" x="32" y="183" class="svg-badge-text svg-txt-ok">状态：人类草稿与暂存区 100% 免清空放行</text>
+          </g>
+
+          <!-- Left Node 2: Offline History JSONL Purifier -->
+          <g id="node-jsonl">
+            <rect id="box-jsonl" x="18" y="220" width="238" height="208" rx="10" class="svg-node-box" />
+            <text x="32" y="243" class="svg-title">🧹 历史会话离线提纯（.jsonl）</text>
+            <text x="32" y="265" class="svg-sub">1. 窄源门禁：硬拒 .strata / personas 回灌</text>
+            <text x="32" y="284" class="svg-sub">2. 先全帧定级与凭据安检，后路径脱敏</text>
+            <text x="32" y="303" class="svg-sub">3. 贪婪外层剥信封（保正文内嵌标签）</text>
+            <text x="32" y="322" class="svg-sub">4. 会话+轮次定位铸造独立发生身份</text>
+            <text x="32" y="341" class="svg-sub">5. 固定零执行授权 · 坏帧隔离打码</text>
+            <text id="tag-jsonl" x="32" y="370" class="svg-badge-text svg-txt-muted">待命：零大模型调用（原型观测 ~2.1k 帧/秒）</text>
+            <text x="32" y="392" class="svg-sub">普通历史强制保底「私域」不标公开</text>
+          </g>
+
+          <!-- Center Node 1: Stage 1 CAS -->
+          <g id="node-stage1">
+            <rect id="box-stage1" x="318" y="56" width="294" height="112" rx="10" class="svg-node-box" />
+            <text x="332" y="78" class="svg-title">⚙️ 阶段一 · 锁外父树合成 &amp; 持久意图</text>
+            <text x="332" y="99" class="svg-sub">• 锁外私有临时索引克隆完整固定父树</text>
+            <text x="332" y="118" class="svg-sub">• 仅换受管普通块，校验非受管树逐位恒等</text>
+            <text x="332" y="137" class="svg-sub">• 先落盘最小可恢复发布意图（操作号与父提交）</text>
+            <text id="tag-stage1" x="332" y="156" class="svg-badge-text svg-txt-ok">判词：非受管树摘要逐位恒等校验通过</text>
+          </g>
+
+          <!-- Center Node 2: Stage 2 Short index.lock -->
+          <g id="node-stage2">
+            <rect id="box-stage2" x="318" y="186" width="294" height="112" rx="10" class="svg-node-box" />
+            <text x="332" y="208" class="svg-title">🔐 阶段二 · 实际 index 锁先于原子发布</text>
+            <text x="332" y="229" class="svg-sub">• 按真实 git_dir 二进制建锁（先于引用更新）</text>
+            <text x="332" y="248" class="svg-sub">• 锁内复核世代后原子推进绑定分支引用</text>
+            <text x="332" y="267" class="svg-sub">• 同锁窗局部物化并刷新受管条目，绝不删外锁</text>
+            <text id="tag-stage2" x="332" y="286" class="svg-badge-text svg-txt-ok">判词：25 份受管文件 clean，人类暂存零改动</text>
+          </g>
+
+          <!-- Center Node 3: Reconcile & Causal DAG Guard -->
+          <g id="node-guard">
+            <rect id="box-guard" x="318" y="316" width="294" height="112" rx="10" class="svg-node-box" />
+            <text x="332" y="338" class="svg-title">🛡️ 三态崩溃对账 &amp; 转正因果预检门</text>
+            <text x="332" y="359" class="svg-sub">• 接纳前中断回退临时物；接纳后中断自动补齐</text>
+            <text x="332" y="378" class="svg-sub">• 检出人工第三态草稿：仅暂停冲突单链不连坐</text>
+            <text x="332" y="397" class="svg-sub">• 合流预检个体事件因果图：拦截并发非交换双尖端</text>
+            <text id="tag-guard" x="332" y="416" class="svg-badge-text svg-txt-muted">待命：逐级重解析点校验防目录联接越界</text>
+          </g>
+
+          <!-- Right Zone 1: Human Knowledge Zone -->
+          <g id="zone-human">
+            <rect id="box-z-human" x="692" y="86" width="334" height="76" rx="9" class="svg-node-box" />
+            <text x="706" y="107" class="svg-title">① 人类原件知识区（notes/ · .obsidian/）</text>
+            <text x="706" y="126" class="svg-sub">主人唯一写主 · 试用期引擎零改写 · 笔记自由提交</text>
+            <text id="tag-z-human" x="706" y="146" class="svg-badge-text svg-txt-ok">零干扰：未跟踪/未暂存/已暂存三份差异逐字节不变</text>
+          </g>
+
+          <!-- Right Zone 2: Managed Public Ledger Zone -->
+          <g id="zone-strata">
+            <rect id="box-z-strata" x="692" y="172" width="334" height="80" rx="9" class="svg-node-box" />
+            <text x="706" y="193" class="svg-title">② 受管公共账本区（.strata/ 含防涂抹护盾）</text>
+            <text x="706" y="212" class="svg-sub">引擎单写 · Obsidian 即时只读浏览 · 直接读原始对象块</text>
+            <text id="tag-z-strata" x="706" y="234" class="svg-badge-text svg-txt-ok">已接纳：层 3 客观原话 + 层 2 事实分卡纯 LF 落盘</text>
+          </g>
+
+          <!-- Right Zone 3: Same-Tree Persona Cabin Zone -->
+          <g id="zone-personas">
+            <rect id="box-z-personas" x="692" y="262" width="334" height="76" rx="9" class="svg-node-box" />
+            <text x="706" y="283" class="svg-title">③ 同树个体意识舱区（personas/&lt;id&gt;/ 无 .git）</text>
+            <text x="706" y="302" class="svg-sub">零子模块冲突 · 内容寻址因果事件流 · 新生舱零倒灌</text>
+            <text id="tag-z-personas" x="706" y="323" class="svg-badge-text svg-txt-ok">已同步：同事务原子推进，手改受管卡自动转待核</text>
+          </g>
+
+          <!-- Bottom Right External High-Sensitivity Isolated Zone -->
+          <g id="zone-highsec">
+            <rect id="box-z-highsec" x="676" y="358" width="366" height="70" rx="10" class="svg-node-box" />
+            <text x="692" y="380" class="svg-title">🔒 外部高敏独立保护区（物理出树 · 独立加密）</text>
+            <text x="692" y="399" class="svg-sub">承载敏感/受限原件与索引 · 绝不进普通知识库共享对象库</text>
+            <text id="tag-z-highsec" x="692" y="418" class="svg-badge-text svg-txt-muted">隔离红线：涉财税/医疗路径前置挂起分流至此</text>
+          </g>
+
+          <!-- Dynamic Pipes -->
+          <path id="pipe-human-direct" d="M 256 82 C 420 44, 540 44, 690 98" class="svg-pipe" marker-end="url(#arr-idle)" />
+          <path id="pipe-in-stage1" d="M 256 122 L 316 112" class="svg-pipe" marker-end="url(#arr-idle)" />
+          <path id="pipe-s1-s2" d="M 465 168 L 465 184" class="svg-pipe" marker-end="url(#arr-idle)" />
+          <path id="pipe-s1-cas" d="M 612 112 C 645 112, 655 195, 690 198" class="svg-pipe" marker-end="url(#arr-idle)" />
+          <path id="pipe-s2-strata" d="M 612 228 L 690 215" class="svg-pipe" marker-end="url(#arr-idle)" />
+          <path id="pipe-s2-personas" d="M 612 254 C 646 254, 656 294, 690 296" class="svg-pipe" marker-end="url(#arr-idle)" />
+          <path id="pipe-s2-guard" d="M 465 298 L 465 314" class="svg-pipe" marker-end="url(#arr-idle)" />
+          <path id="pipe-trial-guard" d="M 256 168 C 288 168, 282 356, 316 356" class="svg-pipe" marker-end="url(#arr-idle)" />
+          <path id="pipe-guard-personas" d="M 612 356 C 650 356, 656 312, 690 312" class="svg-pipe" marker-end="url(#arr-idle)" />
+          <path id="pipe-jsonl-s1" d="M 256 276 C 292 276, 284 142, 316 142" class="svg-pipe" marker-end="url(#arr-idle)" />
+          <path id="pipe-jsonl-highsec" d="M 256 392 C 420 438, 530 438, 674 396" class="svg-pipe" marker-end="url(#arr-idle)" />
+        </svg>
+      </div>
+
+      <div id="vault-verdict-banner" class="verdict-banner verdict-ok"></div>
+
+      <div class="grid-3" id="vault-live-panels"></div>
+    </section>
+
+    <!-- 模块 ③：强制「反推销」红队框 -->
+    <section class="card" id="mod-3">
+      <div class="section-head">
+        <h2><span class="sec-num">3</span> 强制「反推销」红队框：真实翻车现场 vs 架构代价与不承诺边界</h2>
+        <span class="section-sub">把单机受控合成原型探出的潜在跨平台边界、进程开销与安全残余风险全部摊在桌面上</span>
+      </div>
+
+      <div class="redteam-grid">
+        <div class="red-col red-fail">
+          <h3 style="color:var(--block-text);">💥 左栏：不做这套机制会出现的 3 个真实翻车现场</h3>
+          <div class="red-item">
+            <strong>翻车现场 1 · 索引漏开二进制模式致 Git 直接内存崩溃 + 反向删空新记忆</strong>
+            Windows 下写 <code>.git/index.lock</code> 若漏加二进制标志，索引头条目数刚巧为 <code>10</code>（十六进制 <code>0x0A</code>）时会被系统静默膨胀成回车换行双字节，直接令后续 <code>git status</code> 报内存访问违例崩溃；若只推分支引用不局部刷新真实索引，主人下次提交笔记会把刚入账的 25 份记忆反向当成“删除”全部抹掉。
+          </div>
+          <div class="red-item">
+            <strong>翻车现场 2 · 自动换行转换击穿防篡改摘要 + 非特权目录联接点越界写穿</strong>
+            外层知识库开启自动换行转换时，一次普通检出或合并就会把受管文件涂抹成双字节换行，瞬间击穿个体舱摘要校验误报“记忆被篡改”；且 Windows 普通用户无需管理员即可用 <code>mklink /J</code> 建目录联接点，常规符号链接检查返回假，可借道写穿库外受保护目录。
+          </div>
+          <div class="red-item">
+            <strong>翻车现场 3 · 先脱敏后定级洗白高敏会话 + 无目标分片卡死日常整个作用域</strong>
+            历史日志里正文只写“帮我调下表格”，但工作目录元数据含财税或医疗路径——若先替换成 <code>&lt;HOME&gt;</code> 再定级，高敏会话会被洗白混入共享树；同批按全文哈希去重会误吞第二次“同意”；无目标分片若未对齐消费版本灌入日常作用域，更会让该作用域全部正式事实永久退化为“待核挂起”。
+          </div>
+        </div>
+
+        <div class="red-col red-cost">
+          <h3 style="color:var(--warn-text);">⚖️ 右栏：做了付出的工程代价 &amp; 明确不承诺的残余边界</h3>
+          <div class="red-item">
+            <strong>代价 1 · Windows 超深路径环境限制与 Git 子进程开销（原型观测参考，非固定硬门槛）</strong>
+            作者在单机受控原型（Windows 11 / Git 2.55.0.windows.5）中观测到 <code>git.exe --git-dir</code> 在超深路径（约 230 字符附近）早于配置加载报错退出；正式根规范不设固定字符数硬阈值，实际落地以运行环境能力有界探测与清晰失败提示为准。同机合成原型观测单次两阶段发布约 <code>0.69s ~ 0.79s</code> 子进程开销（未独立复验），大批量历史结算宜走成批事务。
+          </div>
+          <div class="red-item">
+            <strong>代价 2 · 外部阅读器占句柄时的短暂“已接纳但待物化”窗口</strong>
+            Windows 标准只读打开文件默认不带共享删除权；若外部软件正锁住某份受管文件，分支引用虽已原子接纳（引擎读端立即可读新记忆），磁盘明文文件会暂时停在旧态并标记“待对账”，待句柄关闭后才补齐落盘。
+          </div>
+          <div class="red-item">
+            <strong>明确不承诺的 3 条残余安全边界</strong>
+            ① <strong>绝不承诺 <code>.gitignore</code> 能防泄密</strong>（敏感与受限分区必须物理迁出知识库工作树与共享对象库）；② 离线零大模型提纯仅凭结构去噪，<strong>不承诺靠正则识破自由长句里暗藏的隐私叙述</strong>（故所有导入历史强制保底“私域”，绝不自动标为公开，远端外推仍须核验整库历史读者）；③ 历史导入永远锁定<strong>零动作执行授权</strong>，绝不替代实时真人提交凭条。
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 模块 ④：底部默认折叠 <details> AI 精确对账抽屉 -->
+    <details class="audit-drawer" id="mod-4">
+      <summary>展开核对：权威规范条款、内部议题映射、源码模块函数行号、属性配置参考与作者单机合成原型观测记录</summary>
+      <div class="drawer-body">
+        <h3 style="margin:0 0 0.4rem;">1. 正式规范条款与会审内部代号映射表</h3>
+        <table class="cmp-table">
+          <thead>
+            <tr>
+              <th>内部代号 / 议题</th>
+              <th>权威规范章节</th>
+              <th>核心工程不变量与门禁要求</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>Q-G3</code>（<code>#426</code>）</td>
+              <td><code>docs/vault-native-and-history-intake.md §1–§2</code></td>
+              <td>单工作区双后端单选（<code>Vault-Native</code> vs <code>Bare-Partition</code>）；三区读写主权；锁外固定父树私有索引合成 → 持久发布意图 → 先取绑定工作树真实 <code>git_dir</code> 二进制 <code>index.lock</code> → 锁内复核并执行 <code>refs/heads/&lt;bound_branch&gt;</code> CAS → 同短锁窗局部受管同步 → 每次读写前沿核验与逐路径三态 <code>reconcile</code>；<code>trial/... -&gt; main</code> 因果 DAG 预检转正。</td>
+            </tr>
+            <tr>
+              <td><code>Q-G4</code>（<code>#426</code>）</td>
+              <td><code>docs/vault-native-and-history-intake.md §3</code></td>
+              <td>11 类受管禁区窄源读前硬拒；全帧定级与 <code>security.screen()</code> 先于 <code>&lt;HOME&gt;</code> 路径脱敏（保底 <code>private</code>）；两层发生身份（<code>occurrence_id</code> 保两次“同意”不误吞，镜像帧幂等合流）；<code>action_scope = "none"</code>；<code>newborn</code> 个体舱 0 字节倒灌。</td>
+            </tr>
+            <tr>
+              <td><code>#381 1=A</code> / <code>#385 Sink-0..4</code> / <code>#308 P-1</code></td>
+              <td><code>docs/confidentiality-model.md §4.2</code>、<code>docs/security-model.md</code></td>
+              <td><code>&gt;= sensitive</code> 高敏物理出树独立满足 <code>protection_profile</code>（严禁混入共享 <code>.git/objects</code> 或依赖 <code>.gitignore</code>）；C 渠道远端外推核验全部可达历史；<code>P-1 / §8.5</code> 永久清除墓碑与 <code>policy_epoch / floors</code> 纳入不可重建恢复包且历史重洗零复活。</td>
+            </tr>
+          </tbody>
+        </table>
+
+        <h3 style="margin:0.8rem 0 0.4rem;">2. 现行 <code>main@0fdf94d7</code> 源码模块函数行号与 <code>Merge-L1</code> 待接线边界</h3>
+        <table class="cmp-table">
+          <thead>
+            <tr>
+              <th>源码模块路径</th>
+              <th>现行函数与精确行号（<code>main@0fdf94d7</code>）</th>
+              <th><code>Merge-L1</code> 落码扩展与排雷接线点</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>memorystrata/persona.py</code></td>
+              <td><code>_no_symlink</code> (<code>L137-L138</code>)<br/><code>_require_ordered_conflicts</code> (<code>L750-L782</code>)<br/><code>_persona_event_order</code> (<code>L785-L814</code>)</td>
+              <td>① <code>_no_symlink</code> 必须补齐 <code>FILE_ATTRIBUTE_REPARSE_POINT</code> 与 <code>Path.is_junction()</code> 拦截 Windows <code>mklink /J</code>；② 抽出无嵌套 <code>.git</code> 同树因果事件重放与并发非交换 <code>Reflect</code> 拒合检查供 <code>trial -&gt; main</code> 预检复用。</td>
+            </tr>
+            <tr>
+              <td><code>memorystrata/worktree_bind.py</code></td>
+              <td><code>_checked</code> (<code>L159-L185</code>)<br/><code>bind</code> (<code>L417-L446</code>)</td>
+              <td>复用逐级 <code>lstat()</code> 重解析点与物理身份校验；对齐真实 <code>git_dir</code> / 绑定分支 / 世代契约，并对特定环境下 Git 子进程超长路径早退做明确错误分类提示（正式根规范不设固定字符数准入硬阈值）。</td>
+            </tr>
+            <tr>
+              <td><code>memorystrata/git_bridge.py</code></td>
+              <td><code>_git</code> (<code>L34-L58</code>)<br/><code>_stage</code> (<code>L103-L131</code>)<br/><code>_parse</code> (<code>L179-L239</code>)</td>
+              <td><code>Vault-Native</code> 读端改走 <code>git ls-tree -r -z &lt;commit&gt; -- .strata personas</code> + <code>git cat-file --batch</code>（避开外层大附件与 <code>export-ignore</code>）；<code>_parse</code> 识别豁免受管区内置 <code>.gitattributes</code> 护盾；<code>.git/index.lock</code> 强制按位或 <code>os.O_BINARY</code> 并校验自建 <code>(st_dev, st_ino)</code>。</td>
+            </tr>
+            <tr>
+              <td><code>memorystrata/history_intake.py</code>、<code>book.py</code> &amp; <code>intake.py</code></td>
+              <td><code>reassemble</code> (<code>L741-L771</code>), <code>preview</code> (<code>L782-L1018</code>), <code>validate</code> (<code>L1021-L1029</code>)<br/><code>Book.pending</code> (<code>L812-L813</code>) · <code>batch_intake</code> (<code>L76-L125</code>)</td>
+              <td><code>#443</code> 已合入独立只读离线提纯前段 <code>history_intake.py</code>（窄源校验、先定级后脱敏、两层发生身份保留异轮次同文发言、默认 <code>ledger_written=False</code> 零写盘）；后继上层受控入库接线仍须对齐消费 <code>actor / edition</code> 与作用域路由（属 <code>#426 / #88</code> 待接线项）。</td>
+            </tr>
+            <tr>
+              <td><code>memorystrata/access.py</code> &amp; <code>journal.py</code></td>
+              <td><code>Broker.collect_selected</code> (<code>L673-L694</code>)<br/><code>Broker.assess</code> (<code>L696-L715</code>)<br/><code>Journal.commit</code> (<code>L335-L340</code>)</td>
+              <td>对称增补有界批量结算原语 <code>Broker.assess_selected</code>（消除逐片拉起 <code>git.exe</code> 风暴）；分片头仅绑定单帧不可变摘要与字节区间（不嵌整文件动态总哈希），保证尾轮追加重洗 100% 命中 <code>Journal.commit</code> <code>same_submission</code> 零重写。</td>
+            </tr>
+          </tbody>
+        </table>
+
+        <h3 style="margin:0.8rem 0 0.4rem;">3. 受管区属性辅助配置与跨平台 Git 子进程隔离参数参考</h3>
+        <pre class="code-view"># 受管前缀辅助属性示例（仅辅助外部普通 Git 工作树操作；注意 .git/info/attributes 优先级更高，故引擎读端仍须按 §2.2 直接读取并校验绑定 commit 原始 Git blob）：
+* -text -ident -filter -working-tree-encoding -export-ignore -export-subst
+
+# 引擎调用 git 子进程跨平台隔离参数参考（&lt;os.devnull&gt; 在 Windows 为 NUL、在 POSIX 为 /dev/null，见 memorystrata/git_bridge.py:41-42，切勿在跨平台代码中硬编码字面量 NUL）：
+git -c core.autocrlf=false -c core.safecrlf=false -c core.attributesFile=&lt;os.devnull&gt; -c core.hooksPath=&lt;os.devnull&gt; -c core.quotePath=false ...</pre>
+
+        <h3 style="margin:0.9rem 0 0.4rem;">4. 作者单机受控合成原型观测记录（Windows 11 / Python 3.13.15 / Git 2.55.0.windows.5，仅作者报告未独立复验，非产品承诺或 #88 实库验收）</h3>
+        <table class="cmp-table" style="margin-bottom:0.6rem;">
+          <thead>
+            <tr>
+              <th>合成原型观测项</th>
+              <th>单机观测记录（作者报告）</th>
+              <th>适用范围与未验边界</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>单次两阶段受管发布耗时</td>
+              <td>首次账本 <code>after==0</code>：<code>767.2 ms</code>；同树建舱：<code>794.1 ms</code>；增量账本：<code>756.0 ms</code>；个体 <code>Reflect</code>：<code>688.1 ms</code></td>
+              <td>全程稳定 <code>&lt; 0.8s</code>，25 份受管文件 <code>git status --porcelain</code> 为 <code>0</code> 字节，人类 <code>MM</code> 双脏笔记哈希 100% 恒等。</td>
+            </tr>
+            <tr>
+              <td>外部进程占锁退避与对账恢复</td>
+              <td>外部短持 <code>index.lock</code>（<code>35 ms</code>）经 3 次有界退避 <code>124.5 ms</code> 自动同步；长持锁/只读句柄（<code>WinError 5/32</code>）安全降级并经 <code>reconcile()</code> 100% 收敛</td>
+              <td>外部锁哨兵字节零误删，人工第三态草稿仅挂起单条冲突链（<code>persona:momo</code>），其余链读写零受阻。</td>
+            </tr>
+            <tr>
+              <td>离线 JSONL 双语料提纯吞吐与压缩</td>
+              <td>1,000 帧（<code>1.21 MB</code>）单核纯 Python 耗时 <code>460.3 ms</code>（<code>2,172.5 frames/s</code>，<code>2.50 MiB/s</code>）；AGY 噪音剥离 <code>99.70%</code>，Codex 剥离 <code>99.59%</code></td>
+              <td>窄源 11 类禁区读前拦截 <code>15.0 ms</code>；34,299 次多字节 UTF-8 切分零乱码；同锁批量结算将 43 分片套件耗时从 <code>38.99s</code> 压至 <code>17.10s</code>（提速 <code>2.28x</code>）。</td>
+            </tr>
+          </tbody>
+        </table>
+        <div style="margin-top:0.65rem;padding-top:0.6rem;border-top:1px solid var(--border);display:flex;flex-wrap:wrap;gap:0.45rem;align-items:center;font-size:0.82rem;">
+          <strong>仓库权威规范相对路径索引：</strong>
+          <a href="vault-native-and-history-intake.md">docs/vault-native-and-history-intake.md</a> ·
+          <a href="history-intake.md">docs/history-intake.md</a> ·
+          <a href="architecture.md">docs/architecture.md</a> ·
+          <a href="confidentiality-model.md">docs/confidentiality-model.md</a> ·
+          <a href="security-model.md">docs/security-model.md</a> ·
+          <a href="persona.md">docs/persona.md</a> ·
+          <a href="recovery.md">docs/recovery.md</a> ·
+          <a href="worktree-bind.md">docs/worktree-bind.md</a>
+        </div>
+      </div>
+    </details>
+  </main>
+
+  <script>
+    (function () {
+      var SCENARIOS = [
+        {
+          ribbonCls: "state-ok",
+          ribbonText: "当前沙盘目标示意 [场景 ①]：人类笔记处于未跟踪 + 未暂存 + 半途已暂存双脏现场，目标两阶段受管发布零触碰人类暂存区（作者单机原型观测 < 0.8s）",
+          bannerCls: "verdict-ok",
+          bannerText: "✅ 裁决：放行并完成零干扰同树发布 —— 受管区 25 份文件 100% clean，人类笔记三份差异字节纹丝不动，随后人类直接 git commit 仅提交自身已暂存笔记！",
+          nodes: {
+            "box-human-edit": "state-ok",
+            "box-jsonl": "state-dim",
+            "box-stage1": "state-ok",
+            "box-stage2": "state-ok",
+            "box-guard": "state-dim",
+            "box-z-human": "state-ok",
+            "box-z-strata": "state-ok",
+            "box-z-personas": "state-ok",
+            "box-z-highsec": "state-dim"
+          },
+          tags: {
+            "tag-human-edit": ["svg-txt-ok", "活跃编辑中：?? + M + MM 三态草稿共存"],
+            "tag-jsonl": ["svg-txt-muted", "本场景未触发：离线收件通道待命"],
+            "tag-stage1": ["svg-txt-ok", "通过：克隆父树仅换受管块，非受管树摘要恒等"],
+            "tag-stage2": ["svg-txt-ok", "通过：二进制短持锁，仅喂入受管相对路径"],
+            "tag-guard": ["svg-txt-muted", "无需介入：两阶段同步当场收敛"],
+            "tag-z-human": ["svg-txt-ok", "零干扰：人类随后 commit 仅含 architecture_draft.md"],
+            "tag-z-strata": ["svg-txt-ok", "已同步：.strata/ 账本与护盾纯 LF 落盘"],
+            "tag-z-personas": ["svg-txt-ok", "已同步：personas/momo/ 无嵌套 .git 同树入账"],
+            "tag-z-highsec": ["svg-txt-muted", "物理隔离常驻：本轮无高敏分流写入"]
+          },
+          pipes: {
+            "pipe-human-direct": "pipe-ok",
+            "pipe-in-stage1": "pipe-ok",
+            "pipe-s1-s2": "pipe-ok",
+            "pipe-s1-cas": "pipe-ok",
+            "pipe-s2-strata": "pipe-ok",
+            "pipe-s2-personas": "pipe-ok"
+          },
+          inputTitle: "📥 日常白话输入现场",
+          inputDesc: "主人正在 Obsidian 里写架构草稿：先把第 2 版 git add 进了暂存区，接着又在编辑器里改出了第 3 版（半途双脏态）；此时对话窗口产生一条新项目记忆与个体舱互动。",
+          inputCode: "# 主人当前知识库工作区 git status 现场：\nMM notes/architecture_draft.md   # 已暂存 v2，工作区又改出 v3\n M notes/daily_2027_01_02.md     # 已修改未暂存\n?? notes/untracked_idea.md       # 新建未跟踪随手记\n\n# 同一时刻 AI 记忆层请求写入：\n+ .strata/scopes/atlas/facts/... (新增规范事实)\n+ personas/momo/events/...       (新增同树亲历与印象整理)",
+          gateTitle: "⚙️ 两阶段原子门卫动作",
+          gateBullets: [
+            "阶段一在锁外私有临时索引中从绑定分支父提交完整树起步，仅替换 .strata/ 与 personas/ 普通文件，校验 notes/ 与 .obsidian/ 树摘要 100% 不变后持久化最小发布意图。",
+            "阶段二按绑定工作树真实 git_dir 以二进制模式先取得实际索引锁（有界退避、绝不删外部锁），锁内复核世代后原子推进分支引用，并在同一短锁窗口内仅局部刷新受管路径。",
+            "配合原始 Git 对象块校验防止外层换行设置毒化（作者单机合成原型观测单次发布约 0.69s ~ 0.79s，非生产总库承诺）。"
+          ],
+          outTitle: "📤 磁盘与 Git 联动输出样例",
+          outDesc: "受管目录静默归于干净态，主人无需 stash 或清空暂存区，紧接着敲 git commit 只会提交自己刚才暂存的那篇笔记 v2：",
+          outCode: "$ git status --porcelain -- .strata personas\n(0 字节空输出 —— 受管区无任何幽灵修改或反向删除)\n\n$ git commit -m \"更新架构笔记 v2\"\n[main c1ff584a] 更新架构笔记 v2\n 1 file changed: notes/architecture_draft.md\n# 结果：25 份新受管记忆 100% 完好保留，工作区 v3 草稿继续保留！"
+        },
+        {
+          ribbonCls: "state-warn",
+          ribbonText: "当前沙盘状态 [场景 ②]：分支引用原子接纳成功后遇进程断电或外部编辑器覆写草稿，三态对账精准恢复且故障单链隔离不连坐",
+          bannerCls: "verdict-warn",
+          bannerText: "🛠️ 裁决：安全降级与三态精确对账 —— 外部锁零误删；单纯断电自动补齐索引；若遇编辑器改出人工第三态草稿，仅暂停该单条个体舱链，其余账本照常写入！",
+          nodes: {
+            "box-human-edit": "state-ok",
+            "box-jsonl": "state-dim",
+            "box-stage1": "state-ok",
+            "box-stage2": "state-warn",
+            "box-guard": "state-warn",
+            "box-z-human": "state-ok",
+            "box-z-strata": "state-ok",
+            "box-z-personas": "state-warn",
+            "box-z-highsec": "state-dim"
+          },
+          tags: {
+            "tag-human-edit": ["svg-txt-ok", "零波及：人类笔记草稿在任何崩溃态下均不回滚"],
+            "tag-jsonl": ["svg-txt-muted", "本场景未触发：离线收件通道待命"],
+            "tag-stage1": ["svg-txt-ok", "已生效：持久发布意图与分支 CAS 已提交成功"],
+            "tag-stage2": ["svg-txt-warn", "受阻降级：遇句柄占用或断电，仅释放自建锁"],
+            "tag-guard": ["svg-txt-warn", "三态分流：旧态自动补齐 / 第三态人工草稿单链挂起"],
+            "tag-z-human": ["svg-txt-ok", "完好无损：绝不执行全仓硬重置或自动暂存"],
+            "tag-z-strata": ["svg-txt-ok", "照常可写：.strata/ 与其他同伴舱不受冲突链连坐"],
+            "tag-z-personas": ["svg-txt-warn", "单链暂停：保留人工草稿 v3 与已接纳提交 v2 待裁决"],
+            "tag-z-highsec": ["svg-txt-muted", "物理隔离常驻：无高敏分流变更"]
+          },
+          pipes: {
+            "pipe-in-stage1": "pipe-ok",
+            "pipe-s1-cas": "pipe-ok",
+            "pipe-s1-s2": "pipe-warn",
+            "pipe-s2-guard": "pipe-warn",
+            "pipe-guard-personas": "pipe-warn",
+            "pipe-s2-strata": "pipe-ok"
+          },
+          inputTitle: "📥 崩溃与锁争用注入现场",
+          inputDesc: "分两种典型意外：① 分支引用推进后瞬间断电（主索引仍停在旧态）；② 引擎刚接纳 momo 舱第 2 版，外部编辑器恰好把未保存的人工草稿第 3 版刷进了 owner_wishes.md。",
+          inputCode: "# 意外 A（断电未同步索引时的瞬态病灶）：\nD  .strata/scopes/atlas/facts/r000001.md  # 索引落后导致的假反向删除\n\n# 意外 B（外部编辑器并发刷入第三态人工草稿）：\nGit 已接纳版本 (v2): \"讨论架构直指核心\"\n磁盘未存草稿 (v3): \"讨论架构直指核心；周末免谈排期\" (既非 v1 亦非 v2)",
+          gateTitle: "🛡️ 三态对账门卫精确处置",
+          gateBullets: [
+            "若分支引用尚未推进（CAS 前崩溃）：直接清理临时暂存物，返回回退态，零脏写残留。",
+            "若分支已推进且磁盘仍为旧态（意外 A）：自动补齐工作树文件与 .git/index 受管条目，消除反向删除假象。",
+            "若磁盘出现人工第三态草稿（意外 B）：绝不静默覆盖人工草稿，仅将 persona:momo 单链置为挂起待核，.strata 账本与另一舱 persona:owl 照常读写！"
+          ],
+          outTitle: "📤 对账恢复与故障隔离输出",
+          outDesc: "单链冲突被精准关进局部隔离笼，既保住主人手改的每一个字，又不让整座记忆库停摆：",
+          outCode: "reconcile() -> {\n  \"status\": \"conflict_paused\",\n  \"paused_chains\": [\"persona:momo\"],   # 仅挂起冲突单链\n  \"preserved_disk_draft\": \"personas/momo/owner_wishes.md (v3)\",\n  \"accepted_git_ref\": \"refs/heads/main (v2)\"\n}\n# 紧接着写入 .strata/ 账本与 persona:owl -> PUBLISHED_SYNCED (100% 畅通)"
+        },
+        {
+          ribbonCls: "state-block",
+          ribbonText: "当前沙盘状态 [场景 ③]：试用分支 trial/init 转正合流预检 —— 即使 Git 文本层面报告 0 冲突，因果图门卫仍精准拦截并发印象整理双尖端！",
+          bannerCls: "verdict-block",
+          bannerText: "⛔ 裁决：硬拒绝盲目文本合并 —— 检出主干与试用分支存在无因果先后关系的并发个体印象整理（Git 文本 0 冲突但语义双尖端非法），主干毫发无损！",
+          nodes: {
+            "box-human-edit": "state-warn",
+            "box-jsonl": "state-dim",
+            "box-stage1": "state-dim",
+            "box-stage2": "state-dim",
+            "box-guard": "state-block",
+            "box-z-human": "state-ok",
+            "box-z-strata": "state-ok",
+            "box-z-personas": "state-block",
+            "box-z-highsec": "state-dim"
+          },
+          tags: {
+            "tag-human-edit": ["svg-txt-warn", "发起转正：请求将 trial/init 合并回 main 主分支"],
+            "tag-jsonl": ["svg-txt-muted", "本场景未触发：离线收件通道待命"],
+            "tag-stage1": ["svg-txt-muted", "已冻结派发：合流预检期间暂停新写入"],
+            "tag-stage2": ["svg-txt-muted", "拦截在写盘前：未触碰主干活动索引"],
+            "tag-guard": ["svg-txt-block", "硬拦截：Git 文本 0 冲突，但事件因果图出现非法双尖端"],
+            "tag-z-human": ["svg-txt-ok", "对照正常态：若主干仅改人类笔记，则一键无损合流"],
+            "tag-z-strata": ["svg-txt-ok", "主干保护：refs/heads/main 引用零改动"],
+            "tag-z-personas": ["svg-txt-block", "防精神分裂：阻止两份并发印象整理拼成双头舱"],
+            "tag-z-highsec": ["svg-txt-muted", "物理隔离常驻：无高敏分流变更"]
+          },
+          pipes: {
+            "pipe-trial-guard": "pipe-block",
+            "pipe-guard-personas": "pipe-block",
+            "pipe-human-direct": "pipe-ok"
+          },
+          inputTitle: "📥 极具欺骗性的零文本冲突现场",
+          inputDesc: "主干与 trial/init 试用工作树从同一因果起点出发，不小心各自跑了一次个体舱离线印象整理。因为事件文件按内容摘要命名互不重名，普通 Git 合并以为完全没冲突！",
+          inputCode: "# 两端在同一父事件之后各自生成了不同文件名的印象整理事件：\nmain 分支新增:  personas/momo/events/20270102-reflect-835b00bd.json\ntrial 分支新增: personas/momo/events/20270102-reflect-0a5d771e.json\n\n# 普通 Git 树合并检查结果（假绿灯！）：\n$ git merge-tree --write-tree refs/heads/main refs/heads/trial/init\nreturncode = 0  (git_text_conflicts = 0，纯文本层面零冲突)",
+          gateTitle: "⛔ 转正预检门卫的因果拓扑裁决",
+          gateBullets: [
+            "转正前先短暂冻结新写入，把候选合并树下的个体舱 events/ 全量并集装入内存有向因果图。",
+            "校验非交换事件全序：发现两条离线印象整理之间不存在因果先后路径（并发双尖端），当场硬拒合流！",
+            "正向对照：正常试用期仅绑定 trial 为唯一受管写者、主干只改人类笔记时，标准 git merge 一键无损转正并递增绑定世代作废旧试用句柄。"
+          ],
+          outTitle: "📤 预检拦截单 vs 正常转正对比",
+          outDesc: "挡住假绿灯拼接，同时确保试用期已产生的真实对话原件绝不被粗暴重置抹除：",
+          outCode: "# 并发非交换冲突时（本场景）：\npreflight_trial_merge() -> REJECTED\nreason: \"noncommutative_persona_event_dag_conflict (git_text_conflicts=0)\"\n# refs/heads/main 保持原位，引导显式因果重放裁决后再转正。\n\n# 正常试用（main 仅改人类笔记）时：\nexecute_trial_merge_and_promote() -> PROMOTED (binding_epoch += 1, 纯 LF 零涂抹)"
+        },
+        {
+          ribbonCls: "state-ok",
+          ribbonText: "当前沙盘状态 [场景 ④]：存量宿主 .jsonl 零大模型离线提纯 —— 剥除 99.7% 包装噪音、保留两次“同意”、前置挂起高敏路径且新生舱 0 倒灌",
+          bannerCls: "verdict-ok",
+          bannerText: "🧹 裁决：结构化提纯分流完成 —— 两次异轮次“同意”双双保留（重洗 0 重复），涉财税工作目录在脱敏前自动挂起分流保护区，新生个体舱 0 字节污染！",
+          nodes: {
+            "box-human-edit": "state-dim",
+            "box-jsonl": "state-ok",
+            "box-stage1": "state-ok",
+            "box-stage2": "state-ok",
+            "box-guard": "state-warn",
+            "box-z-human": "state-dim",
+            "box-z-strata": "state-ok",
+            "box-z-personas": "state-ok",
+            "box-z-highsec": "state-warn"
+          },
+          tags: {
+            "tag-human-edit": ["svg-txt-muted", "互不干扰：离线洗历史期间人类笔记区不受触碰"],
+            "tag-jsonl": ["svg-txt-ok", "提纯运行中：48.6 KB 原始帧 -> 145 B 纯净对话（剥离 99.7%）"],
+            "tag-stage1": ["svg-txt-ok", "有界流式入账：对齐消费版本，日常作用域零挂起死锁"],
+            "tag-stage2": ["svg-txt-ok", "幂等收敛：二次重洗同一文件 20/20 命中原回执，0 新提交"],
+            "tag-guard": ["svg-txt-warn", "墓碑与篡改门：已清除条目零复活，改字重洗报冲突待核"],
+            "tag-z-human": ["svg-txt-muted", "无写入：历史会话归入受管账本历史作用域"],
+            "tag-z-strata": ["svg-txt-ok", "第三人称客观入账：两次“同意”全留，固定零动作授权"],
+            "tag-z-personas": ["svg-txt-ok", "单向反洗脑防火墙：新生个体舱亲历数 = 0，提交头零变化"],
+            "tag-z-highsec": ["svg-txt-warn", "前置截获挂起：元数据含财税/医疗路径会话分流独立保护"]
+          },
+          pipes: {
+            "pipe-jsonl-s1": "pipe-ok",
+            "pipe-s1-s2": "pipe-ok",
+            "pipe-s2-strata": "pipe-ok",
+            "pipe-jsonl-highsec": "pipe-warn"
+          },
+          inputTitle: "📥 混杂 4 类陷阱的原始历史 .jsonl",
+          inputDesc: "同时喂入两场历史日志：① 场 A 含 48 KB 系统注入头、私有思维链、第 3 轮与第 19 轮两次说“同意”，且正文讨论了 <USER_REQUEST> 标签；② 场 B 正文平淡但工作目录是报税文件夹。",
+          inputCode: "// 场 A（普通技术会话，共 20 轮，原始 48,615 Bytes）：\nLine 3 (轮次 3):  \"<USER_REQUEST>\\n同意\\n</USER_REQUEST>\"\nLine 9 (轮次 8):  \"<USER_REQUEST>\\n若正文写 <USER_REQUEST>示例</USER_REQUEST> 会被腰斩吗？\\n</USER_REQUEST>\"\nLine 19 (轮次 19): \"<USER_REQUEST>\\n同意\\n</USER_REQUEST>\"  // 同文异轮次！\n\n// 场 B（正文仅写“帮我对齐表格”，但元数据 cwd 为 <HOME>/finance/tax_2026）",
+          gateTitle: "🧹 四步零大模型确定性提纯动作",
+          gateBullets: [
+            "先安检后脱敏：场 B 在把主目录替换成 <HOME> 之前就被检出财税高敏路径，整场挂起分流至外部高敏保护区（含疑似密钥帧直接整场硬拒）。",
+            "外层锚定防腰斩：仅剥最外层宿主包装与 30KB 工具回显/思维链，轮次 8 内嵌的 <USER_REQUEST>示例</USER_REQUEST> 与 # AGENTS.md 讨论逐字原样保留。",
+            "发生身份分离：轮次 3 与轮次 19 铸造不同发生序号，两次“同意”完整保留；二次重洗 0 新提交；全部锁定零执行授权，不倒灌新生个体舱。"
+          ],
+          outTitle: "📤 提纯入账与隔离分流结果",
+          outDesc: "普通会话化作干净保底「私域」客观历史记录入库，高敏与坏帧各归其位：",
+          outCode: "场 A -> ADMITTED (tier_floor = private, 145 B 纯净对话, 噪音剥离 99.70%)\n  • 轮次 3 \"同意\"  -> occurrence #03 (保留) | 轮次 19 \"同意\" -> occurrence #19 (保留)\n  • 轮次 8 内嵌标签讨论 -> 100% 完整保留 | 执行授权效力 -> none (零授权)\n  • 二次重洗同一文件 -> 20/20 幂等跳过 (Git 新增提交 = 0)\n场 B -> HELD_HIGH_SENSITIVITY (前置锁定高敏，禁入普通共享工作树)\n新生个体舱 ember_newborn -> episodes_total = 0 (零第一人称历史倒灌)"
+        }
+      ];
+
+      var ALL_NODES = [
+        "box-human-edit", "box-jsonl", "box-stage1", "box-stage2", "box-guard",
+        "box-z-human", "box-z-strata", "box-z-personas", "box-z-highsec"
+      ];
+      var ALL_PIPES = [
+        "pipe-human-direct", "pipe-in-stage1", "pipe-s1-s2", "pipe-s1-cas",
+        "pipe-s2-strata", "pipe-s2-personas", "pipe-s2-guard",
+        "pipe-trial-guard", "pipe-guard-personas", "pipe-jsonl-s1", "pipe-jsonl-highsec"
+      ];
+
+      function esc(str) {
+        return String(str)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;");
+      }
+
+      function renderScenario(idx) {
+        var s = SCENARIOS[idx] || SCENARIOS[0];
+        var ribBg = document.getElementById("svg-ribbon-bg");
+        var ribTxt = document.getElementById("svg-ribbon-txt");
+        ribBg.setAttribute("class", "svg-node-box " + s.ribbonCls);
+        ribTxt.textContent = s.ribbonText;
+
+        for (var i = 0; i < ALL_NODES.length; i++) {
+          var nid = ALL_NODES[i];
+          var el = document.getElementById(nid);
+          var st = s.nodes[nid] || "";
+          el.setAttribute("class", "svg-node-box" + (st ? " " + st : ""));
+        }
+
+        for (var tid in s.tags) {
+          if (Object.prototype.hasOwnProperty.call(s.tags, tid)) {
+            var tel = document.getElementById(tid);
+            tel.removeAttribute("fill");
+            tel.setAttribute("class", "svg-badge-text " + s.tags[tid][0]);
+            tel.textContent = s.tags[tid][1];
+          }
+        }
+
+        for (var p = 0; p < ALL_PIPES.length; p++) {
+          var pid = ALL_PIPES[p];
+          var pel = document.getElementById(pid);
+          var pst = s.pipes[pid] || "";
+          pel.setAttribute("class", "svg-pipe" + (pst ? " " + pst : ""));
+          if (pst === "pipe-ok") {
+            pel.setAttribute("marker-end", "url(#arr-ok)");
+          } else if (pst === "pipe-warn") {
+            pel.setAttribute("marker-end", "url(#arr-warn)");
+          } else if (pst === "pipe-block") {
+            pel.setAttribute("marker-end", "url(#arr-block)");
+          } else {
+            pel.setAttribute("marker-end", "url(#arr-idle)");
+          }
+        }
+
+        var banner = document.getElementById("vault-verdict-banner");
+        banner.className = "verdict-banner " + s.bannerCls;
+        banner.textContent = s.bannerText;
+
+        var panels = document.getElementById("vault-live-panels");
+        var bulletsHtml = s.gateBullets.map(function (b) {
+          return "<li>" + esc(b) + "</li>";
+        }).join("");
+
+        panels.innerHTML =
+          '<div class="mini-panel">' +
+            '<h3>' + esc(s.inputTitle) + '</h3>' +
+            '<div>' + esc(s.inputDesc) + '</div>' +
+            '<pre class="code-view">' + esc(s.inputCode) + '</pre>' +
+          '</div>' +
+          '<div class="mini-panel">' +
+            '<h3>' + esc(s.gateTitle) + '</h3>' +
+            '<ul class="mini-list">' + bulletsHtml + '</ul>' +
+          '</div>' +
+          '<div class="mini-panel">' +
+            '<h3>' + esc(s.outTitle) + '</h3>' +
+            '<div>' + esc(s.outDesc) + '</div>' +
+            '<pre class="code-view">' + esc(s.outCode) + '</pre>' +
+          '</div>';
+      }
+
+      var btns = document.querySelectorAll("#vault-scen-btns .scen-btn");
+      for (var b = 0; b < btns.length; b++) {
+        btns[b].addEventListener("click", function () {
+          for (var k = 0; k < btns.length; k++) {
+            btns[k].classList.remove("active");
+          }
+          this.classList.add("active");
+          renderScenario(parseInt(this.getAttribute("data-scen"), 10));
+        });
+      }
+
+      var themeBtn = document.getElementById("btn-theme");
+      themeBtn.addEventListener("click", function () {
+        var root = document.documentElement;
+        var next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
+        root.setAttribute("data-theme", next);
+        themeBtn.textContent = next === "dark" ? "切换浅色" : "切换深色";
+      });
+
+      var fontBtn = document.getElementById("btn-font");
+      fontBtn.addEventListener("click", function () {
+        var isLg = document.body.classList.toggle("font-lg");
+        fontBtn.textContent = isLg ? "字号：大字" : "字号：标准";
+      });
+
+      renderScenario(0);
+    })();
+  </script>
+</body>
+</html>
