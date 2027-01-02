@@ -942,9 +942,10 @@ class Workspace:
         out.sort(key=lambda r: (not r["is_self"], r.get("updated_at") or "", r["thread_id"]))
         return out
 
-    def _resolve_device_profiles_unlocked(self, session, books, scope, day, visible_levels):
+    def _resolve_device_profiles_unlocked(self, session, books, scope, day, visible_levels, *, projection=None):
         """Resolve authorized Layer-2 ``device.<device_id>[.*]`` objective device states."""
         gate = self.broker
+        view = projection if projection is not None else gate._source_projection(session, books, scope)
         cur_dev = session.profile.device_id or self.device_id
         visible_set = set(visible_levels)
         candidate_anchors = {f"device.{cur_dev}"}
@@ -970,7 +971,7 @@ class Workspace:
                 continue
             dev_id, attr = parsed
             is_cur = dev_id == cur_dev
-            res, res_lvl = gate._resolve(session, books, scope, anchor, day)
+            res, res_lvl = gate._resolve(session, books, scope, anchor, day, projection=view)
             st = res.get("status")
             if st == "absent":
                 continue
@@ -1040,6 +1041,14 @@ class Workspace:
                     default_lvl = self.config["scopes"][scope]
                     return gate._access(session, scope, default_lvl) or DENIED.copy()
             books, stamp = gate._snapshot()
+            projection = gate._source_projection(session, books, scope)
+            # Existing mutable focus and thread metadata do not yet carry
+            # stable logical tier/source declarations. Never return that
+            # aggregate with a guessed policy in a controlled workspace.
+            if gate._security_policy is not None:
+                return DENIED.copy()
+            if any(not projection.whole_scope(lvl) for lvl in visible_levels):
+                return DENIED.copy()
             focus_level = level or self.config["scopes"][scope]
             if level is None and task is _UNSELECTED and session.active_scope == scope:
                 # Merely reading all visible levels is not a request to move
@@ -1056,6 +1065,8 @@ class Workspace:
                     t_obj = b.tasks.get((scope, task))
                     if t_obj is None or t_obj["phase"] in TERMINAL:
                         continue
+                    if not projection.task_allowed(lvl, t_obj):
+                        return DENIED.copy()
                     if any(gate._route(books, scope, k) != [lvl] for k in t_obj["requirements"]):
                         return PENDING.copy()
                     matched_levels.append(lvl)
@@ -1087,6 +1098,8 @@ class Workspace:
                 for (domain, tid), t_obj in b.tasks.items():
                     if domain != scope:
                         continue
+                    if not projection.task_allowed(lvl, t_obj):
+                        continue
                     if any(gate._route(books, scope, k) != [lvl] for k in t_obj["requirements"]):
                         continue
                     val = status(b, scope, tid, day)
@@ -1111,7 +1124,7 @@ class Workspace:
             for th in threads:
                 touched_levels.append(th["level"])
             devices, dev_levels, self_dev_perm = self._resolve_device_profiles_unlocked(
-                session, books, scope, day, visible_levels,
+                session, books, scope, day, visible_levels, projection=projection,
             )
             touched_levels.extend(dev_levels)
             focus = (self_rec["level"], self_rec["task"], self_rec["generation"])
@@ -1119,6 +1132,8 @@ class Workspace:
                                       phase_rank[c["effective_phase"]], c["task"]))
             if not gate._current(stamp) or not gate._live(session, scope):
                 return PENDING.copy()
+            if not projection.remember({lvl: projection.sources(lvl) for lvl in visible_levels}):
+                return DENIED.copy()
             session.taint = highest(session.taint, *touched_levels)
             self_view = dict(next((th for th in threads if th["is_self"]), {
                 "thread_id": session.thread_id,

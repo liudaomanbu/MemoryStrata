@@ -247,17 +247,21 @@ class SemanticSqliteBackend:
                 tuple(sorted(s.retired_scopes)))
 
     def _snapshot(self, partition):
+        # Explicit local encoder opt-in is not proof of a new controlled A or
+        # C route. Existing ordinary behavior remains unchanged.
+        require(self._gate._security_policy is None, "controlled semantic route not bound")
         self._authorized(partition)  # do not open cache or call encoder on denial
         g, s = self._gate, self._session
         scope, level = partition
         authority = self._authority()
         proof = {}
         books, stamp = g._snapshot(proof=proof)
+        projection = g._source_projection(s, books, scope)
         allowed = {l: b for l, b in books.items() if not g._access(s, scope, l)}
         keys = {k[1] for book in allowed.values() for k in book.by_key if k[0] == scope}
         words = {}
         for key in sorted(keys):
-            answer, delivery = g._resolve(s, books, scope, key, self._day)
+            answer, delivery = g._resolve(s, books, scope, key, self._day, projection=projection)
             # Exact same formal, currently usable input shape as Navigator.
             if (delivery == level and answer["status"] == "ready" and not answer.get("action_status")):
                 require(rank(screen({"anchor": key, **answer})) <= rank(level), "unsafe semantic input")
@@ -274,6 +278,7 @@ class SemanticSqliteBackend:
         return snapshot, words
 
     def _fresh(self, snapshot):
+        require(self._gate._security_policy is None, "controlled semantic route not bound")
         self._authorized(snapshot.header.partition)
         require(self._authority() == snapshot.authority
                 and self._gate._revalidate_request(snapshot.stamp, snapshot.proof),

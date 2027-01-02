@@ -240,6 +240,53 @@ class Book:
                                              "status": current["status"], "causes": current["causes"]})
         return changed
 
+    def owner_sources_visible(self, receipts, *, current=None, governance=None):
+        """Pure latest-frontier predicate, not an owner authorization grant.
+
+        Trusted review can read the ordinary full slot, but neither a prior
+        receipt/cutoff nor a derivation may resurrect a cleared original.
+        The authoritative Book is never filtered or rewritten here.
+        """
+        full = self if current is None else current
+        cutoff = full.version if governance is None else governance
+        require(type(cutoff) is int and 0 <= cutoff <= full.version,
+                "invalid governance view")
+        history = full.security_history
+        view = history.view(accepted=self.version, governance=cutoff)
+        pending, seen = list(receipts), set()
+        while pending:
+            rid = pending.pop()
+            if rid in seen:
+                continue
+            seen.add(rid)
+            event = self.events.get(rid)
+            if not event or full.events.get(rid) != event:
+                return False
+            if rid in history.admissions and view.get(rid, {}).get("status") != "admitted":
+                return False
+            if event["op"] in ("security-proof", "security-quarantine") or history._invalidated(rid, cutoff):
+                return False
+            parent = self.raw.get(rid, {}).get("owner_source")
+            if parent:
+                pending.append(parent)
+            if event["op"] == "security-owner-turn" and type(event["data"]["action_scope"]) is dict:
+                pending.append(event["data"]["action_scope"]["target"])
+            elif event["op"] == "security-consume":
+                pending.append(event["data"]["receipt"])
+            elif event["op"] == "security-governance":
+                pending.extend((event["data"]["receipt"], event["data"]["target"]))
+        return True
+
+    def owner_anchor_sources(self, scope, anchor):
+        roots = {c["receipt"] for key, claims in self.by_key.items()
+                 if key[:2] == (scope, anchor) for c in claims}
+        roots.update(rid for rid in self.queue if self.events[rid]["scope"] == scope
+                     and (not self.raw[rid]["targets"] or anchor in self.raw[rid]["targets"]))
+        return roots
+
+    def owner_scope_sources(self, scope):
+        return {rid for rid in self.raw if self.events[rid]["scope"] == scope}
+
     def _original(self, scope, receipt):
         # A project control event (including a synthesis) is not an original,
         # even though the transport preserves every event in its source stream.

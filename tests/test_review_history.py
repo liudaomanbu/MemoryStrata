@@ -200,3 +200,26 @@ class ReviewHistoryTest(unittest.TestCase):
             refreshed = w.change()
             with self.assertRaises(Invalid):
                 operate(refreshed, "unit", {**ask,"after":restarted["next"]})
+
+
+class ControlledOwnerProjectionTests(unittest.TestCase):
+    def test_owner_projection_respects_latest_logical_tombstone(self):
+        from copy import deepcopy
+        from memorystrata.book import Book
+        from test_security_local_bound import admission, event, governance_events
+
+        before = Book()
+        before.accept(event("masked", "security-observe", {"payload": "fictional"},
+                            admission=admission(1, "masked")))
+        before.accept(event("independent", "security-observe", {"payload": "unrelated"},
+                            admission=admission(2, "independent")))
+        original = deepcopy(before.events["masked"])
+        latest = deepcopy(before)
+        for row in governance_events("mask", "masked", "tombstone", "synthetic reason", None):
+            latest.accept(row)
+        self.assertTrue(before.owner_sources_visible({"masked"}))
+        self.assertFalse(before.owner_sources_visible({"masked"}, current=latest,
+                                                       governance=before.version))
+        self.assertTrue(before.owner_sources_visible({"independent"}, current=latest,
+                                                      governance=before.version))
+        self.assertEqual(latest.events["masked"], original)
