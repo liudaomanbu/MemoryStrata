@@ -17,7 +17,7 @@ from .journal import read_snapshot
 from .client import Client
 from .operator import operate
 from .wire import DEFAULT_EDITION, Invalid, require
-from .security import PHYSICAL_MINIMUM, route_allowed, screen, validate_action_scope
+from .security import screen, validate_action_scope
 from .workspace import Workspace, _local_route, locked
 
 
@@ -92,7 +92,10 @@ class Console:
 
     def owner(self, action, **params):
         workspace = _PinnedIntakeReview(self.w, self.scope) if action == "owner-intake-review" else self.w
-        return operate(workspace, self.scope, {"action": action, **params})
+        result = operate(workspace, self.scope, {"action": action, **params})
+        if self.w.security_enabled and result.get("status") == "unavailable":
+            raise Invalid("受控资料暂不可用。")
+        return result
 
     def protected_owner(self, action, *, reading=False, **params):
         """One exact attempt; never fetch a replacement preview or retry here."""
@@ -226,24 +229,19 @@ class Console:
             cut = read_snapshot(snapshot, version=version)[2]
             if self.w.security_enabled:
                 self._require_native_console()
-                index = full.security_history.view(accepted=full.version, governance=full.version)
 
-            def visible(key):
+            def visible(key, review_id):
                 roots = cut.owner_anchor_sources(self.scope, key)
                 if not cut.owner_sources_visible(roots, current=full, governance=cut.version):
                     return False
                 if not self.w.security_enabled:
                     return True
-                return route_allowed(self.w.security_policy, _local_route("",console=True),
-                                     own_tier="private", payload=key, sources=index,
-                                     source_closure={"C":sorted(roots),"K_c":[],"K_i":[]},
-                                     live=True,evidence_ok=True,authority_ok=True,sink="sink-0",
-                                     protection_by_partition={"private":PHYSICAL_MINIMUM["private"]},
-                                     assigning=False)
+                return cut.owner_console_visible(self.w.security_policy, _local_route("", console=True),
+                                                 self.scope, roots | {review_id}, current=full, payload=key)
 
             keys = sorted({key[1] for key, uid in cut.reviews.items()
                            if key[0] == self.scope and key[1].startswith(prefix)
-                           and cut.events[uid]["data"]["choose"] is not None and visible(key[1])})
+                           and cut.events[uid]["data"]["choose"] is not None and visible(key[1], uid)})
             require(self.w.scope_active(self.scope) and git_bridge.still_published(path, oid),
                     "此工作区的授权已变更，请重新打开")
             if not keys:
@@ -881,8 +879,12 @@ class Console:
             self.w = Workspace(self.w.root)
             paused = self.w.state["paused"]
             if not paused:
-                state = self.owner("status")
-                self.say(f"{self.scope}：版本 {state['version']}，待处理原件 {state['progress']['pending']} 条。")
+                state = (operate(self.w, self.scope, {"action": "status"}) if self.w.security_enabled
+                         else self.owner("status"))
+                if state.get("status") == "unavailable" and self.w.security_enabled:
+                    self.say("受控账本汇总暂不可用。")
+                else:
+                    self.say(f"{self.scope}：版本 {state['version']}，待处理原件 {state['progress']['pending']} 条。")
                 self.say("1 待审  2 新增或纠错  3 查日期与撤回  4 待处理原件  5 检索  6 任务  7 备份  8 暂停  9 本机模型  10 人工保留原文  11 应急净化与墓碑（逻辑副本）")
                 if getattr(self.w, "security_enabled", False):
                     self.say("12 记录原生普通发言（不是动作授权）  13 治理新本机观察（原件保留）")

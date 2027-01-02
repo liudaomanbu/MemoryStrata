@@ -270,6 +270,8 @@ class Client:
                 # The native APIs acquire the workspace lock themselves.
                 return self._mount_call(op, args)
             if op == "handoff":
+                if self.w.security_enabled:
+                    return DENIED.copy()
                 return self.w.handoff(self.session, args.pop("level"), self.scope, **args)
             if op == "board":
                 return self.w.board(

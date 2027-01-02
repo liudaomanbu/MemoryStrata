@@ -666,6 +666,248 @@ class WorkspaceLocalBinding(unittest.TestCase):
         self.assertEqual(store.read().security_history.turns,{})
 
     @unittest.skipUnless(which("git"), "git is required")
+    def test_controlled_owner_admin_route_and_mixed_scope_aggregates(self):
+        from dataclasses import replace
+        from types import SimpleNamespace
+        from memorystrata.client import Client
+        from memorystrata.harness_plugins import Binding, CaptureOffer
+        from memorystrata.journal import stable
+        from memorystrata.operator import operate
+        from memorystrata.project_cli import run
+        from memorystrata.workspace import Workspace, _local_route
+
+        cfg = self.config()
+        cfg["local_security"]["bindings"][0]["host"] = "codex"
+        hidden = _local_route("host-only").record()
+        cfg["local_security"]["tiers"].append({
+            **deepcopy(cfg["local_security"]["tiers"][2]),
+            "tier_id": "host-only-tier", "display": "Host only", "routes": [hidden]})
+        cfg["local_security"]["bindings"].append({
+            **cfg["local_security"]["bindings"][0], "id": "host-only", "host": "agy",
+            "tier_id": "host-only-tier", "route": hidden})
+        root = Path(self.enterContext(TemporaryDirectory()))
+        w = Workspace.create(root/"fixture", cfg, device_id="node-fixture")
+        denied = {"status": "unavailable"}
+        def owner(action, **fields):
+            return operate(w, "unit", dict(action=action, **fields))
+        def cli(action, **fields):
+            request = root/"request.json"
+            request.write_bytes(stable(dict(action=action, **fields)))
+            return run(SimpleNamespace(verb="admin", home=w.root, scope="unit", input=request))
+
+        # Explicit fictional native-adapter objects in one in-process
+        # ordinary disposable ledger. No actual host or human proof.
+        def collect(host, ident, session, turn_id, material):
+            generation = "d"*32
+            current = lambda: True
+            client = Client._from_native_binding(w, "unit", binding_id=ident, host=host,
+                       generation=generation, current=current, native_session=session)
+            self.addCleanup(client.close)
+            pair = Binding(host, "unit", ident, session, True, True)
+            occurrence = "h-"+sha(stable(["native-capture", "unit", ident, host, session, turn_id]))[:52]
+            offer = CaptureOffer(occurrence, pair, int(generation,16), turn_id, material, object())
+            result = client._commit_native_capture(offer, current=current)
+            self.assertEqual(result["status"], "received")
+            return result["receipt"]
+
+        visible = collect("codex", "fixture", "fixture-session", "one", "fictional visible original")
+        self.assertEqual(owner("receipt", id=visible)["data"]["text"], "fictional visible original")
+        self.assertEqual(cli("receipt", id=visible)["data"]["text"], "fictional visible original")
+        self.assertEqual(owner("status")["progress"]["pending"], 1)
+        self.assertEqual([r["receipt"] for r in owner("queue")["pending"]], [visible])
+        private = collect("agy", "host-only", "other-fictional-session", "two", "fictional host-only original")
+        store = w.broker.stores["private"]
+        original = store.read().events[private]
+        self.assertEqual(original["admission"]["tier_id"], "host-only-tier")
+        self.assertEqual(owner("receipt", id=private), denied)
+        self.assertEqual(cli("receipt", id=private), denied)
+        self.assertEqual(owner("receipt", id="missing"), denied)
+        self.assertEqual(cli("receipt", id="missing"), denied)
+        self.assertEqual(owner("receipt", id=visible)["data"]["text"], "fictional visible original")
+        # Global version/sequence/queue ordering is not independently
+        # classified. No count, field name or cursor escapes on this route.
+        for op, args in (("status", {}), ("queue", {}), ("urgent-list", {}),
+                         ("history", {"anchor":"example"}),
+                         ("review-update", {"anchor":"example","when":"2031-05-02"}),
+                         ("review-history", {"anchor":"example","when":"2031-05-02","version":1}),
+                         ("review", {"anchor":"example","when":"2031-05-02"}),
+                         ("partial-review", {"receipt":private,"anchor":"example"}),
+                         ("calibration", {"anchor":"example"}),
+                         ("task", {"task":"example","day":"2031-05-02"}),
+                         ("owner-intake-prepare", {"anchor":"example","when":"2031-05-02"}),
+                         ("owner-intake-view", {"receipt":private})):
+            self.assertEqual(owner(op, **args), denied, op)
+        self.assertEqual(cli("status"), denied)
+        self.assertEqual(cli("queue"), denied)
+        self.assertEqual(owner("owner-intake-list"), {"receipts":[]})
+        self.assertEqual(store.read().version, 2)
+        self.assertEqual(store.read().events[private], original)
+
+    def test_owner_console_route_uses_each_current_control_and_content_source(self):
+        from memorystrata.book import Book
+        from memorystrata.workspace import _local_route
+        console = _local_route("", console=True)
+        host = _local_route("fixture")
+        rows = self.config()["local_security"]["tiers"]
+        rows.append({**deepcopy(rows[2]), "tier_id":"host-only-tier",
+                     "display":"Host only","routes":[host.record()]})
+        policy = TierPolicy(rows)
+        b = Book()
+        for i, (rid, tier, dependency) in enumerate((
+                ("public-to-console", "private", None),
+                ("host-only", "host-only-tier", None),
+                ("control-dep", "private", "host-only")), 1):
+            meta = admission(i, rid, K_i=[dependency] if dependency else [])
+            meta["tier_id"] = tier
+            b.accept(event(rid, "security-observe", {"payload":"fictional material"}, admission=meta))
+        self.assertTrue(b.owner_console_visible(policy, console, "unit", {"public-to-console"}))
+        self.assertFalse(b.owner_console_visible(policy, console, "unit", {"host-only"}))
+        self.assertFalse(b.owner_console_visible(policy, console, "unit", {"control-dep"}))
+        self.assertFalse(b.owner_console_visible(policy, console, "other", {"public-to-console"}))
+        # Pure replay of fictional historical events, not publication or
+        # invocation of the governance/control-plane entry.
+        later = deepcopy(b)
+        for row in governance_events("mask", "public-to-console", "tombstone", "fictional reason", None,
+                                     target_event=b.events["public-to-console"]):
+            later.accept(row)
+        self.assertFalse(b.owner_console_visible(policy, console, "unit", {"public-to-console"}, current=later))
+        self.assertTrue(b.owner_console_visible(policy, console, "unit", {"public-to-console"}))
+        self.assertEqual(later.events["public-to-console"], b.events["public-to-console"])
+
+    @unittest.skipUnless(which("git"), "git is required")
+    def test_controlled_wire_handoff_gate_and_legacy_owner_input_before_write(self):
+        from unittest.mock import patch
+        from memorystrata.client import Client
+        from memorystrata.journal import Journal
+        from memorystrata.operator import operate
+        from memorystrata.workspace import Workspace, default_config
+        root = Path(self.enterContext(TemporaryDirectory()))
+        w = Workspace.create(root/"fixture", self.config(), device_id="node-fixture")
+        c = Client(w, "unit")
+        self.addCleanup(c.close)
+        old_taint = c.session.taint
+        work = w.root/"work"
+        before = tuple(work.iterdir()) if work.is_dir() else None
+        # This calls only the new wire pre-gate. The forbidden older
+        # Workspace.handoff function must never execute or be tested.
+        with patch.object(w, "handoff", side_effect=AssertionError("old entry is outside this test")) as old:
+            self.assertEqual(c.call({"action":"handoff","level":"private","task":"fictional"}),
+                             {"status":"denied"})
+            old.assert_not_called()
+        self.assertEqual(c.session.taint, old_taint)
+        self.assertEqual(tuple(work.iterdir()) if work.is_dir() else None, before)
+        spec = {"id":"fictional","op":"capture","data":{
+            "origin":"fixture","edition":"default","text":"fictional schedule","targets":["example"]}}
+        req = {"action":"submit","expected":0,"events":[spec]}
+        with patch.object(w,"owner",side_effect=AssertionError("outside write boundary")) as write:
+            self.assertEqual(operate(w,"unit",req),{"status":"unavailable"})
+            self.assertEqual(operate(w,"unit",{"action":"partial-decide"}),{"status":"unavailable"})
+            write.assert_not_called()
+        self.assertEqual(w.broker.stores["private"].read().version,0)
+        # Ordinary old mode is still an ordinary synthetic owner entry;
+        # no old handoff is called in either mode.
+        ordinary = Workspace.create(root/"ordinary",default_config("unit"))
+        self.assertEqual(len(operate(ordinary,"unit",req)["receipts"]),1)
+        self.assertEqual(ordinary.broker.stores["private"].read().events["fictional"]["data"],spec["data"])
+
+    @unittest.skipUnless(which("git"), "git is required")
+    def test_controlled_date_candidate_cannot_open_legacy_write_branch(self):
+        from unittest.mock import patch
+        from memorystrata.book import Book
+        from memorystrata.operator import _date_candidate
+        from memorystrata.workspace import Workspace
+        root = Path(self.enterContext(TemporaryDirectory()))
+        w = Workspace.create(root/"fixture",self.config(),device_id="node-fixture")
+        b = Book()
+        meta = admission(1,"source")
+        meta.update(policy_epoch=w.security_epoch, governance_frontier=w.security_epoch)
+        b.accept(event("source","capture",{"origin":"fixture","edition":"default",
+                        "text":"fictional schedule","targets":["example"]}, admission=meta))
+        b.accept(event("assess","assess",{"receipt":"source","outcome":"ok","claims":[{
+           "id":"claim","anchor":"example","when":"unknown","fragment":"fictional schedule",
+           "grade":"reported","value":"fictional schedule"}]}))
+        # An in-memory replay fixture, not an old capture admitted through
+        # the controlled workspace. Only the new pre-gate is under test.
+        data = {"anchor":"example","claim":"claim","when":"2031-05-02",
+                "ticket":"fictional","reason":"fictional evidence"}
+        with patch.object(w,"owner",side_effect=AssertionError("legacy write")) as write:
+            self.assertEqual(_date_candidate(w,w.broker.stores["private"],b,"private","unit",data),
+                             {"status":"unavailable"})
+            write.assert_not_called()
+        self.assertEqual(w.broker.stores["private"].read().version,0)
+
+    def test_controlled_publish_confirmation_distinguishes_unknown_and_verified_receipt(self):
+        from unittest.mock import patch
+        from memorystrata import git_bridge
+        from memorystrata.journal import Journal, _CommitOutcomeUnknown, reconstruct, read_snapshot
+        from memorystrata.wire import Stale
+        initial = reconstruct("private",[])[0]
+        item = event("fictional-source","security-observe",{"payload":"fictional"},admission=admission(1,"one"))
+        store = Journal("fictional-only")
+        for error in (Invalid("fixture"), OSError("fixture"), ValueError("fixture")):
+            # No actual publication or process/permission fault is caused.
+            # These are ordinary synthetic return/exception substitutions.
+            with self.subTest(error=type(error).__name__),                  patch.object(git_bridge,"pinned_snapshot",side_effect=[(HEAD,initial),error]) as lookup,                  patch.object(git_bridge,"_publish_git",side_effect=Invalid("fixture write attempt")) as publish:
+                with self.assertRaises(_CommitOutcomeUnknown):
+                    store._commit_security([item],expected=0)
+                self.assertEqual(publish.call_count,1)
+                self.assertEqual(lookup.call_count,2)
+        with patch.object(git_bridge,"pinned_snapshot",return_value=(HEAD,initial)),              patch.object(git_bridge,"_publish_git",side_effect=Invalid("known unchanged authority")) as publish:
+            with self.assertRaisesRegex(Invalid,"known unchanged authority"):
+                store._commit_security([item],expected=0)
+            self.assertEqual(publish.call_count,1)
+        with patch.object(git_bridge,"pinned_snapshot",return_value=(HEAD,initial)),              patch.object(git_bridge,"_publish_git") as publish:
+            with self.assertRaises(Stale):
+                store._commit_security([item],expected=1)
+            publish.assert_not_called()
+        won, _, _ = reconstruct("private",[item])
+        expected_receipt = read_snapshot(won)[1].receipts[item["id"]]
+        with patch.object(git_bridge,"pinned_snapshot",side_effect=[(HEAD,initial),("b"*40,won)]) as lookup,              patch.object(git_bridge,"_publish_git",side_effect=Invalid("fictional write attempt")) as publish:
+            self.assertEqual(store._commit_security([item],expected=0),[expected_receipt])
+            self.assertEqual(publish.call_count,1)
+            self.assertEqual(lookup.call_count,2)
+
+    @unittest.skipUnless(which("git"), "git is required")
+    def test_native_unavailable_after_ordinary_simulated_publish_recheck_exception(self):
+        from unittest.mock import patch
+        from memorystrata import git_bridge
+        from memorystrata.client import Client
+        from memorystrata.harness_plugins import Binding, CaptureOffer
+        from memorystrata.journal import stable
+        from memorystrata.workspace import Workspace
+        cfg = self.config()
+        cfg["local_security"]["bindings"][0]["host"] = "codex"
+        root = Path(self.enterContext(TemporaryDirectory()))
+        w = Workspace.create(root/"fixture",cfg,device_id="node-fixture")
+        current = lambda: True
+        generation, session, turn_id = "d"*32,"fictional-session","one"
+        c = Client._from_native_binding(w,"unit",binding_id="fixture",host="codex",
+                    generation=generation,current=current,native_session=session)
+        self.addCleanup(c.close)
+        pair = Binding("codex","unit","fixture",session,True,True)
+        occurrence = "h-"+sha(stable(["native-capture","unit","fixture","codex",session,turn_id]))[:52]
+        offer = CaptureOffer(occurrence,pair,int(generation,16),turn_id,"fictional original",object())
+        store = w.broker.stores["private"]
+        board = git_bridge.pinned_snapshot
+        for error in (Invalid("fixture"), OSError("fixture"), ValueError("fixture")):
+            attempted = [False]
+            def publishing(*args,**kwargs):
+                attempted[0] = True
+                raise Invalid("fictional attempt")
+            def reading(*args,**kwargs):
+                if attempted[0]:
+                    raise error
+                return board(*args,**kwargs)
+            with self.subTest(error=type(error).__name__),                  patch.object(git_bridge,"_publish_git",side_effect=publishing) as publication,                  patch.object(git_bridge,"pinned_snapshot",side_effect=reading):
+                self.assertEqual(c._commit_native_capture(offer,current=current),{"status":"unavailable"})
+                self.assertEqual(publication.call_count,1)
+            self.assertEqual(store.read().version,0)
+        with patch.object(git_bridge,"_publish_git") as publication:
+            self.assertEqual(c._commit_native_capture(offer,current=lambda:False),{"status":"denied"})
+            publication.assert_not_called()
+        self.assertEqual(store.read().version,0)
+
+    @unittest.skipUnless(which("git"), "git is required")
     def test_non_native_console_cannot_supply_governance_selection(self):
         from memorystrata.console import Console
         from memorystrata.workspace import Workspace

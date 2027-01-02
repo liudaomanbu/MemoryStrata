@@ -300,6 +300,10 @@ def verified_journal(data):
     return body
 
 
+class _CommitOutcomeUnknown(Invalid):
+    """Controlled publication was attempted but its result cannot be proved."""
+
+
 class Journal:
     """Owner-only interface. Broker sessions must use narrower operations."""
 
@@ -349,9 +353,9 @@ class Journal:
                 require(index > 0 and events[index-1].get("op") == "capture"
                         and events[index-1].get("id") == data.get("source_receipt"),
                         "native owner source not in the same controlled batch")
-        return self._commit(events, expected=expected)
+        return self._commit(events, expected=expected, controlled=True)
 
-    def _commit(self, events, *, expected=None):
+    def _commit(self, events, *, expected=None, controlled=False):
         require(type(events) is list and events, "batch required")
         oid, raw_snapshot = git_bridge.pinned_snapshot(self.path)
         snapshot, head, book = read_snapshot(raw_snapshot)
@@ -383,6 +387,31 @@ class Journal:
         if old == head.version:
             return replies
         require(book.cards == book.rerun(), "affected-key mismatch")
+        if controlled:
+            # After entering the actual publisher, an exception alone can
+            # no longer prove absence of the write. Re-read the exact
+            # authoritative head; never issue a second publication here.
+            publish_attempted = False
+            try:
+                publish_attempted = True
+                git_bridge._publish_git(self.path, snapshot, oid, after=old)
+            except Exception:
+                try:
+                    current, verified = git_bridge.pinned_snapshot(self.path)
+                    _, new, winner = read_snapshot(verified)
+                    if current != oid:
+                        if all(item["id"] in winner.events and
+                               same_submission(item, winner.events[item["id"]]) for item in events):
+                            return [new.receipts[item["id"]] for item in events]
+                        raise _CommitOutcomeUnknown("controlled publication outcome unknown")
+                except Exception:
+                    if publish_attempted:
+                        raise _CommitOutcomeUnknown("controlled publication outcome unknown") from None
+                    raise
+                # A clean re-read of the unchanged authoritative base can
+                # establish a failed attempt. Preserve the original error.
+                raise
+            return replies
         try:
             git_bridge._publish_git(self.path, snapshot, oid, after=old)
         except Invalid:

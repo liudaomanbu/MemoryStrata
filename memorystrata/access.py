@@ -14,7 +14,7 @@ from time import monotonic
 from .book import name, names, qualified, text
 from .ledger import effective_time
 from .git_bridge import GitProcessError, REF, _git, archive_bytes, snapshot_archive
-from .journal import Journal, read_snapshot, stable
+from .journal import Journal, _CommitOutcomeUnknown, read_snapshot, stable
 from .wire import DEFAULT_EDITION, Invalid, require, sha
 
 from .security import (DENIED, PENDING, ORDER, CompleteRoute, TierPolicy,
@@ -890,7 +890,7 @@ class Broker:
                 session._security_seen.add(uid)
                 session.taint = highest(session.taint, "private")
                 return {"status":"received","receipt":uid}
-        except GitProcessError:
+        except (_CommitOutcomeUnknown, GitProcessError):
             return {"status":"unavailable"}
         except (Invalid, OSError, TypeError, KeyError, ValueError, AttributeError):
             return DENIED.copy()

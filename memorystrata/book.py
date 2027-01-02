@@ -13,7 +13,7 @@ from .calibration import Calibration, name
 from .ledger import (EFFECTIVE_UTC_ZONES, ZONE, cites_effective, day, effective_tick,
                      effective_time, exact_effective, instant, synthesis_inputs)
 from .wire import DEFAULT_EDITION, PROJECT_POLICY as POLICY, REJECTION_FORMAT, Invalid, encode, require
-from .security import SECURITY_OPS, SecurityHistory
+from .security import PHYSICAL_MINIMUM, SECURITY_OPS, SecurityHistory, route_allowed
 
 BASE_GRADES = ("direct", "reported", "inferred")
 
@@ -279,6 +279,78 @@ class Book:
             elif event["op"] == "security-governance":
                 pending.extend((event["data"]["receipt"], event["data"]["target"]))
         return True
+
+    def owner_console_visible(self, policy, route, scope, receipts, *, current=None, payload=""):
+        """Actual owner display route, independently of the owner role.
+
+        Read one pinned Book and its full current authority. A legacy
+        event without its own admitted tier or an explicit protected
+        security linkage cannot manufacture classification from its scope.
+        """
+        full = self if current is None else current
+        try:
+            roots = set(receipts)
+            if not self.owner_sources_visible(roots, current=full, governance=full.version):
+                return False
+            index = full.security_history.view(accepted=self.version, governance=full.version)
+            def allowed(tier, content, closure):
+                return route_allowed(policy, route, own_tier=tier, payload=content, sources=index,
+                                     source_closure=closure, live=True, evidence_ok=True,
+                                     authority_ok=True, sink="sink-0",
+                                     protection_by_partition={"private": PHYSICAL_MINIMUM["private"]},
+                                     assigning=False)
+            empty = {"C": [], "K_c": [], "K_i": []}
+            if not allowed("private", payload, empty):
+                return False
+            pending, seen = list(roots), set()
+            while pending:
+                rid = pending.pop()
+                if rid in seen:
+                    continue
+                seen.add(rid)
+                row = self.events.get(rid)
+                if not row or row["scope"] != scope or row != full.events.get(rid):
+                    return False
+                data, op = row["data"], row["op"]
+                if rid in index:
+                    meta = index[rid].get("admission")
+                    if not meta:
+                        return False
+                    closure = {kind: meta[kind] for kind in empty}
+                    if not allowed(meta["tier_id"], data, closure):
+                        return False
+                    pending.extend(source for ids in closure.values() for source in ids)
+                elif op == "security-owner-turn":
+                    # Native ordinary turns inherit the exact source tier;
+                    # actual Console turns were accepted on its private
+                    # control plane. Neither provides a fresh action grant.
+                    action = data["action_scope"]
+                    if data["ingress"] == "native-hook":
+                        source = data["source_receipt"]
+                        meta = index.get(source, {}).get("admission")
+                        if not meta or not allowed(meta["tier_id"], data,
+                                                  {kind: [source] for kind in empty}):
+                            return False
+                        pending.append(source)
+                    elif data["ingress"] == "console" and allowed("private", data, empty):
+                        if action != "none":
+                            pending.append(action["target"])
+                    else:
+                        return False
+                elif op in ("security-consume", "security-governance"):
+                    if not allowed("private", data, empty):
+                        return False
+                    pending.append(data["receipt"])
+                    if op == "security-governance":
+                        pending.append(data["target"])
+                else:
+                    return False
+                parent = self.raw.get(rid, {}).get("owner_source")
+                if parent:
+                    pending.append(parent)
+            return True
+        except (Invalid, KeyError, TypeError, ValueError, AttributeError):
+            return False
 
     def owner_anchor_sources(self, scope, anchor):
         roots = {c["receipt"] for key, claims in self.by_key.items()
