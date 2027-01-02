@@ -1213,7 +1213,8 @@ def _controlled_native_config():
 
     cfg = default_config("unit")
     rows = []
-    for ident, host in (("fictional-native", "codex"), ("fictional-peer", "codex")):
+    for ident, host in (("fictional-native", "codex"), ("fictional-peer", "codex"),
+                        ("fictional-reader", "codex")):
         rows.append({"id": ident, "host": host, "profile": "local", "scope": "unit",
                      "device_id": "node-fixture", "principal_id": "workstation-fixture",
                      "tier_id": "private", "route": _local_route(ident).record()})
@@ -1235,9 +1236,9 @@ class ControlledNativeEngineTests(unittest.TestCase):
         folder = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.workspace = Workspace.create(folder/"vault", _controlled_native_config(),
                                           device_id="node-fixture")
-        for key in ("fictional-native", "fictional-peer"):
+        for key in ("fictional-native", "fictional-peer", "fictional-reader"):
             self.assertEqual(register_binding(self.workspace.root, binding_id=key, host="codex",
-                                              scope="unit", read_enabled=False, auto_capture=True),
+                                              scope="unit", read_enabled=key == "fictional-reader", auto_capture=True),
                              {"status": "ready"})
         _, digest = _program()
         self.engine = EngineRuntime(self.workspace.root, program_digest=digest)
@@ -1279,6 +1280,9 @@ class ControlledNativeEngineTests(unittest.TestCase):
             self.assertEqual(first["status"], "received")
             again = engine.dispatch(self.capture("turn-a"))
             self.assertEqual(again, {"status": "already_recorded", "receipt": first["receipt"]})
+            changed = self.capture("turn-a")
+            changed["event"]["prompt"] = "Fictional differing bytes."
+            self.assertEqual(engine.dispatch(changed), {"status":"denied"})
             second = engine.dispatch(self.capture("turn-b"))
             self.assertEqual(second["status"], "received")
             old_prediction.assert_not_called()
@@ -1296,6 +1300,22 @@ class ControlledNativeEngineTests(unittest.TestCase):
                 "native-capture", "unit", "fictional-native", "codex", "fictional-session", turn]))[:52])
         self.assertEqual(book.security_history.turns, {})
         self.assertEqual(engine._state["digests"], {})
+
+    def test_controlled_native_navigation_and_fifo_share_actual_client(self):
+        engine = self.engine
+        pair = ("fictional-reader", "reader-session")
+        result = engine.dispatch(self.startup(*pair))
+        self.assertEqual(result.get("status"), "selected")
+        self.assertTrue(result["navigation_only"])
+        self.assertEqual(result["persona"], {"status":"unmounted", "mounted":False, "mode":"off"})
+        owned = engine._sessions[pair]
+        before = self.book().version
+        reply = engine.dispatch(self.capture("turn", session=pair[1], key=pair[0]))
+        self.assertEqual(reply["status"], "received")
+        self.assertEqual(self.book().version, before+1)
+        self.assertIs(engine._sessions[pair], owned)
+        self.assertEqual(engine._sessions[pair].client.session._security_binding.binding_id, pair[0])
+        self.assertFalse(engine._retired)
 
     def test_controlled_native_fifo_without_nested_workspace_expiry(self):
         from contextlib import contextmanager
