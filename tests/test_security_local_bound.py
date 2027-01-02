@@ -32,10 +32,10 @@ def route(a="local-harness-bound", b="group-alpha", c="private-store"):
                                 "retention": "local-session"})
 
 
-def admission(position, ident, *, after=(), C=(), K_c=(), K_i=(), lock=None):
+def admission(position, ident, *, after=(), C=(), K_c=(), K_i=(), lock=None, frontier="policy-1"):
     return {"principal_id": "agent:workstation", "device_id": "node-fixture",
             "venue": "local-bound", "binding_id": "binding-fixture", "binding_epoch": "epoch-1",
-            "policy_epoch": "policy-1", "governance_frontier": "policy-anchor",
+            "policy_epoch": "policy-1", "governance_frontier": frontier,
             "acceptance_position": position, "occurrence_id": ident,
             "roles": {"observer": "agent:workstation", "producer": "unknown", "signer": None,
                       "authorizer": None, "executor": None},
@@ -49,12 +49,12 @@ def action(route_value=None, head=HEAD, target="proposal-fixture", kind="confirm
             "tier_id": "private", "expires_at": LATER, "uses": 1, "revocation": "policy-bound"}
 
 
-def turn(*, authorized=True, ident="native-one", scope_action=None):
+def turn(*, authorized=True, ident="native-one", scope_action=None, frontier="policy-1"):
     text = "1" if authorized else "A fictional ordinary turn"
     scope_action = scope_action or action()
     return {"ingress": "console", "principal_id": "owner", "device_id": "node-fixture",
             "binding_epoch": "epoch-1", "policy_epoch": "policy-1",
-            "governance_frontier": "policy-anchor", "native_id": ident,
+            "governance_frontier": frontier, "native_id": ident,
             "text": text, "text_sha256": sha(text.encode()),
             "proposal": {"title": "Fictional proposal", "target": scope_action["target"],
                          "head": scope_action["head"], "options": [scope_action["effect"], "second option"], "chosen": 0}
@@ -68,12 +68,14 @@ def event(uid, op, data, **more):
 def consume(receipt, turn_data, operation="operation-one"):
     return {"receipt": receipt, "proposal": turn_data["proposal"],
             "action_scope": turn_data["action_scope"], "policy_epoch": "policy-1",
-            "binding_epoch": "epoch-1", "governance_frontier": "policy-anchor",
+            "binding_epoch": "epoch-1", "governance_frontier": turn_data["governance_frontier"],
             "operation_id": operation}
 
 
-def governance_events(uid, target, kind, reason, previous):
-    fixture = turn(ident=uid+"-native", scope_action=action(target=target, kind=kind, effect=reason))
+def governance_events(uid, target, kind, reason, previous, *, target_event):
+    from memorystrata.journal import stable
+    fixture = turn(ident=uid+"-native", frontier=previous or "policy-1",
+                   scope_action=action(head=sha(stable(target_event)), target=target, kind=kind, effect=reason))
     receipt, op = uid+"-turn", uid+"-operation"
     return [event(receipt, "security-owner-turn", fixture),
             event(uid+"-consume", "security-consume", consume(receipt, fixture, op)),
@@ -178,7 +180,7 @@ class LocalSecurityHistory(unittest.TestCase):
         validate_owner_turn(valid)
         match = lambda obj, proposal, scope: owner_turn_matches(
             obj, proposal=proposal, action_scope=scope, policy_epoch="policy-1",
-            binding_epoch="epoch-1", governance_frontier="policy-anchor", now=BASE)
+            binding_epoch="epoch-1", governance_frontier="policy-1", now=BASE)
         self.assertTrue(match(valid, valid["proposal"], valid["action_scope"]))
         normal = turn(authorized=False)
         validate_owner_turn(normal)
@@ -217,20 +219,53 @@ class LocalSecurityHistory(unittest.TestCase):
 
     def test_two_cutoffs_dependencies_and_latest_tombstone(self):
         h = SecurityHistory()
+        originals = {}
         for i, (uid, sources) in enumerate((("a", []), ("x", ["a"]), ("y", ["x"]), ("z", ["a"])), 1):
-            h.accept(event(uid, "security-observe", {"payload": "fictional "+uid},
-                           admission=admission(i, "occurrence-"+uid, C=sources)), i)
+            originals[uid] = event(uid, "security-observe", {"payload": "fictional "+uid},
+                                    admission=admission(i, "occurrence-"+uid, C=sources))
+            h.accept(originals[uid], i)
         for i, step in enumerate(governance_events("g1", "x", "invalidate",
-                                      "fictional suspect window", None), 5):
+                                      "fictional suspect window", None, target_event=originals["x"]), 5):
             h.accept(step, i)
         self.assertEqual(h.view(accepted=4, governance=4)["y"]["status"], "admitted")
         self.assertEqual(h.view(accepted=4, governance=7)["y"]["status"], "isolated")
         self.assertEqual(h.view(accepted=4, governance=7)["z"]["status"], "admitted")
         for i, step in enumerate(governance_events("g2", "a", "tombstone",
-                                      "fictional new tombstone", "g1"), 8):
+                                      "fictional new tombstone", "g1", target_event=originals["a"]), 8):
             h.accept(step, i)
         self.assertEqual(h.view(accepted=4, governance=1)["z"]["status"], "isolated")
         self.assertEqual(h.view(accepted=4, governance=7), h.view(accepted=4, governance=7))
+
+    def test_replay_rejects_old_frontier_and_a_changed_governance_target(self):
+        from memorystrata.journal import stable
+        h = SecurityHistory()
+        source = event("source", "security-observe", {"payload": "fictional original"},
+                       admission=admission(1, "source-occurrence"))
+        h.accept(source, 1)
+        stale = turn(ident="stale-native",
+                     scope_action=action(head=sha(stable(source)), target="source"))
+        h.accept(event("stale-turn", "security-owner-turn", stale), 2)
+        for i, row in enumerate(governance_events("new-g", "source", "invalidate", "fictional",
+                                                  None, target_event=source), 3):
+            h.accept(row, i)
+        with self.assertRaises(Invalid):
+            h.accept(event("stale-new", "security-observe", {"payload": "fictional later"},
+                           admission=admission(6, "later")), 6)
+        with self.assertRaises(Invalid):
+            h.accept(event("stale-use", "security-consume", consume("stale-turn", stale)), 6)
+        self.assertNotIn("stale-turn", h.consume)
+        self.assertNotIn("stale-new", h.admissions)
+        later = event("later", "security-observe", {"payload":"fictional independent"},
+                      admission=admission(6, "later", frontier="new-g"))
+        h.accept(later, 6)
+        bad = governance_events("bad-g", "later", "tombstone", "fictional altered source",
+                                "new-g", target_event={**later, "data": {"payload":"different"}})
+        h.accept(bad[0], 7)
+        h.accept(bad[1], 8)
+        with self.assertRaises(Invalid):
+            h.accept(bad[2], 9)
+        self.assertNotIn("bad-g", h.governance)
+        self.assertEqual(h.view(accepted=6, governance=9)["later"]["status"], "admitted")
 
 
 @unittest.skipUnless(which("git"), "ordinary local Git fixture required")
@@ -255,7 +290,8 @@ class ControlledJournalRecords(unittest.TestCase):
                      "material_sha256": sha(b"fictional unsupported proof")})
         store._commit_security([bad], expected=1)
         self.assertEqual(store.read().events["fact-a"], record)
-        tomb = governance_events("g1", "fact-a", "tombstone", "fictional deletion marker", None)
+        tomb = governance_events("g1", "fact-a", "tombstone", "fictional deletion marker", None,
+                                 target_event=record)
         store._commit_security(tomb, expected=2)
         self.assertEqual(store.security_view(accepted=1, governance=1), {"fact-a": {"status": "isolated"}})
         # Only the test's newly created synthetic Git stores are compared.

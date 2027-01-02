@@ -158,7 +158,8 @@ class Edit(unittest.TestCase):
                 if event["id"] == target:
                     event["admission"] = admission(position, target, C=[observation])
                 full.accept(event)
-            for row in governance_events("testmask", observation, "tombstone", "fictional reason", None):
+            for row in governance_events("testmask", observation, "tombstone", "fictional reason", None,
+                                         target_event=full.events[observation]):
                 full.accept({**row, "at": last_time})
             return full
 

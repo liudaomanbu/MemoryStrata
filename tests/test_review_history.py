@@ -215,7 +215,8 @@ class ControlledOwnerProjectionTests(unittest.TestCase):
                             admission=admission(2, "independent")))
         original = deepcopy(before.events["masked"])
         latest = deepcopy(before)
-        for row in governance_events("mask", "masked", "tombstone", "synthetic reason", None):
+        for row in governance_events("mask", "masked", "tombstone", "synthetic reason", None,
+                                     target_event=original):
             latest.accept(row)
         self.assertTrue(before.owner_sources_visible({"masked"}))
         self.assertFalse(before.owner_sources_visible({"masked"}, current=latest,

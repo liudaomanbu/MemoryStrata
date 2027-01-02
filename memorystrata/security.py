@@ -507,9 +507,22 @@ class SecurityHistory:
 
     def accept(self, event, position):
         uid, op, scope, data = (event[k] for k in ("id", "op", "scope", "data"))
+
+        def current_frontier(row):
+            return next(reversed(self.governance), row["policy_epoch"])
+
+        def event_head():
+            # Same canonical bytes that the trusted publication/Console use;
+            # this is a target-content binding, not a new identity proof.
+            from .journal import stable
+            from .wire import sha
+            return sha(stable(event))
+
         if "admission" in event:
             meta = validate_admission(event["admission"])
             require(meta["acceptance_position"] == position, "changed authority acceptance position")
+            require(meta["governance_frontier"] == current_frontier(meta),
+                    "admission does not name its actual acceptance frontier")
             require(meta["proof"]["observation"] != "live_session",
                     "live session is not a durable authority proof")
             require(op in ("capture", "security-observe")
@@ -523,7 +536,8 @@ class SecurityHistory:
             require(occurrence not in self.native_ids and uid not in self.quarantine,
                     "duplicate or quarantined admitted occurrence")
             self.native_ids[occurrence] = uid
-            self.admissions[uid] = {"position": position, "scope": scope, "op": op, "admission": deepcopy(meta)}
+            self.admissions[uid] = {"position": position, "scope": scope, "op": op,
+                                    "event_head": event_head(), "admission": deepcopy(meta)}
         if op == "security-observe":
             require("admission" in event, "security observation requires acceptance metadata")
             _exact_security(data, ("payload",))
@@ -533,16 +547,21 @@ class SecurityHistory:
         elif op == "security-owner-turn":
             require("admission" not in event, "owner turn has a separate protected receipt")
             turn = validate_owner_turn(data)
+            require(turn["governance_frontier"] == current_frontier(turn),
+                    "owner turn does not name its actual acceptance frontier")
             occurrence = ("owner", turn["native_id"])
             require(occurrence not in self.native_ids, "duplicate owner native occurrence")
             self.native_ids[occurrence] = uid
-            self.turns[uid] = {"position": position, "scope": scope, "turn": deepcopy(turn)}
+            self.turns[uid] = {"position": position, "scope": scope,
+                               "event_head": event_head(), "turn": deepcopy(turn)}
         elif op == "security-consume":
             _exact_security(data, ("receipt", "proposal", "action_scope", "policy_epoch",
                                   "binding_epoch", "governance_frontier", "operation_id"))
             require(_known_id(data["operation_id"]) and data["receipt"] in self.turns
                     and data["receipt"] not in self.consume, "unknown or consumed owner turn")
             prior = self.turns[data["receipt"]]
+            require(data["governance_frontier"] == current_frontier(data),
+                    "owner consumption uses an outdated governance frontier")
             require(prior["scope"] == scope and owner_turn_matches(
                     prior["turn"], proposal=data["proposal"], action_scope=data["action_scope"],
                     policy_epoch=data["policy_epoch"], binding_epoch=data["binding_epoch"],
@@ -564,7 +583,8 @@ class SecurityHistory:
                     and _hex_sha(data["material_sha256"]), "portable proof is not enabled")
             # Only an explicitly failed proof may be recorded. The target
             # event's existing independent local observation is not changed.
-            self.proofs[uid] = {"position": position, "scope": scope, "data": deepcopy(data)}
+            self.proofs[uid] = {"position": position, "scope": scope,
+                                "event_head": event_head(), "data": deepcopy(data)}
         elif op == "security-quarantine":
             _exact_security(data, ("candidate_id", "payload", "requested_kind", "status", "material_sha256"))
             require(_known_id(data["candidate_id"]) and data["candidate_id"] not in self.admissions
@@ -593,6 +613,8 @@ class SecurityHistory:
             target = next((table[data["target"]] for table in
                            (self.admissions, self.turns, self.proofs) if data["target"] in table), None)
             require(target is not None and target["scope"] == scope, "unknown governance target")
+            require(use["data"]["action_scope"]["head"] == target["event_head"],
+                    "governance target differs from the confirmed source")
             # Ordinary legacy Book readers must not be given a tombstone
             # control path that they do not enforce. Their integration with
             # the security projection is a separate identified boundary.
