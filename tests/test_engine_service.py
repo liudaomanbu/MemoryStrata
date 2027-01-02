@@ -1206,5 +1206,204 @@ class EngineServiceTests(unittest.TestCase):
         self.assertFalse(fresh.dispatch({"op": "status"})["capture_muted"])
 
 
+def _controlled_native_config():
+    """New synthetic private route; never claims an actual machine or owner."""
+    from memorystrata.security import local_default_tiers
+    from memorystrata.workspace import _local_route
+
+    cfg = default_config("unit")
+    rows = []
+    for ident, host in (("fictional-native", "codex"), ("fictional-peer", "codex"),
+                        ("fictional-reader", "codex")):
+        rows.append({"id": ident, "host": host, "profile": "local", "scope": "unit",
+                     "device_id": "node-fixture", "principal_id": "workstation-fixture",
+                     "tier_id": "private", "route": _local_route(ident).record()})
+    cfg["local_security"] = {
+        "tiers": local_default_tiers({"private": [row["route"] for row in rows]
+                                      + [_local_route("", console=True).record()]}),
+        "bindings": rows,
+    }
+    return cfg
+
+
+class ControlledNativeEngineTests(unittest.TestCase):
+    """Only fictional route-shaped frames through the ordinary runtime entry.
+
+    No external host, IPC, real owner proof, governed write or live permission
+    switch. The actual new disposable Git ledger decides each raw receipt.
+    """
+    def setUp(self):
+        folder = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.workspace = Workspace.create(folder/"vault", _controlled_native_config(),
+                                          device_id="node-fixture")
+        for key in ("fictional-native", "fictional-peer", "fictional-reader"):
+            self.assertEqual(register_binding(self.workspace.root, binding_id=key, host="codex",
+                                              scope="unit", read_enabled=key == "fictional-reader", auto_capture=True),
+                             {"status": "ready"})
+        _, digest = _program()
+        self.engine = EngineRuntime(self.workspace.root, program_digest=digest)
+        self.addCleanup(self.engine.close)
+
+    def startup(self, key="fictional-native", session="fictional-session"):
+        return {"op": "session_start", "binding": key, "day": DAY,
+                "event": {"hook_event_name": "SessionStart", "source": "startup", "session_id": session}}
+
+    def capture(self, turn, session="fictional-session", key="fictional-native"):
+        return {"op": "capture", "binding": key, "day": DAY,
+                "event": {"hook_event_name": "UserPromptSubmit", "session_id": session,
+                          "turn_id": turn, "prompt": "Fictional repeated plain input."}}
+
+    def book(self):
+        return self.workspace.broker.stores["private"].read()
+
+    def test_controlled_native_exact_receipt_and_distinct_occurrences(self):
+        from memorystrata.journal import stable
+        from memorystrata.wire import sha
+
+        engine = self.engine
+        self.assertEqual(engine.dispatch(self.startup()), {"status": "ready"})
+        owned = engine._sessions[("fictional-native", "fictional-session")]
+        self.assertEqual(owned.client.session._security_binding.binding_id, "fictional-native")
+        self.assertEqual(owned.client.call({"action": "capture", "id": "ordinary", "text": "fictional"}),
+                         {"status": "denied"})
+        self.assertEqual(engine.dispatch({**self.capture("turn-a"), "native_offer": {}}), {"status": "denied"})
+        self.assertEqual(engine.dispatch(self.capture("turn-a", session="not-bound")),
+                         {"status": "session_refresh_required"})
+        self.assertEqual(self.book().version, 0)
+        self.assertEqual(register_binding(self.workspace.root, binding_id="fictional-unconfigured", host="codex",
+                                          scope="unit", read_enabled=False, auto_capture=True), {"status":"ready"})
+        self.assertEqual(engine.dispatch(self.startup(key="fictional-unconfigured")), {"status":"denied"})
+        self.assertNotIn(("fictional-unconfigured", "fictional-session"), engine._sessions)
+
+        with patch.object(engine, "_admit_original", wraps=engine._admit_original) as old_prediction:
+            first = engine.dispatch(self.capture("turn-a"))
+            self.assertEqual(first["status"], "received")
+            again = engine.dispatch(self.capture("turn-a"))
+            self.assertEqual(again, {"status": "already_recorded", "receipt": first["receipt"]})
+            changed = self.capture("turn-a")
+            changed["event"]["prompt"] = "Fictional differing bytes."
+            self.assertEqual(engine.dispatch(changed), {"status":"denied"})
+            second = engine.dispatch(self.capture("turn-b"))
+            self.assertEqual(second["status"], "received")
+            old_prediction.assert_not_called()
+        book = self.book()
+        self.assertEqual(len(book.raw), 2)
+        self.assertNotEqual(first["receipt"], second["receipt"])
+        for response, turn in ((first,"turn-a"), (second,"turn-b")):
+            receipt = response["receipt"]
+            self.assertTrue(receipt.startswith("r-"))
+            self.assertEqual(book.raw[receipt]["text"], "Fictional repeated plain input.")
+            admission = book.events[receipt]["admission"]
+            self.assertEqual(admission["proof"], {"observation":"local_bound", "producer":"unverified",
+                                                 "authorization":"unverified", "execution":"unverified"})
+            self.assertEqual(admission["occurrence_id"], "h-"+sha(stable([
+                "native-capture", "unit", "fictional-native", "codex", "fictional-session", turn]))[:52])
+        self.assertEqual(book.security_history.turns, {})
+        self.assertEqual(engine._state["digests"], {})
+
+    def test_controlled_native_navigation_and_fifo_share_actual_client(self):
+        engine = self.engine
+        pair = ("fictional-reader", "reader-session")
+        result = engine.dispatch(self.startup(*pair))
+        self.assertEqual(result.get("status"), "selected")
+        self.assertTrue(result["navigation_only"])
+        self.assertEqual(result["persona"], {"status":"unmounted", "mounted":False, "mode":"off"})
+        owned = engine._sessions[pair]
+        before = self.book().version
+        reply = engine.dispatch(self.capture("turn", session=pair[1], key=pair[0]))
+        self.assertEqual(reply["status"], "received")
+        self.assertEqual(self.book().version, before+1)
+        self.assertIs(engine._sessions[pair], owned)
+        self.assertEqual(engine._sessions[pair].client.session._security_binding.binding_id, pair[0])
+        self.assertFalse(engine._retired)
+
+    def test_controlled_native_fifo_without_nested_workspace_expiry(self):
+        from contextlib import contextmanager
+        from memorystrata import local_engine, workspace
+
+        engine = self.engine
+        clock = [1000.0]
+        with patch.object(local_engine, "monotonic", side_effect=lambda: clock[0]):
+            self.assertEqual(engine.dispatch(self.startup("fictional-peer", "peer-session")), {"status":"ready"})
+            old = engine._sessions[("fictional-peer", "peer-session")]
+            clock[0] += 4
+            self.assertEqual(engine.dispatch(self.startup()), {"status":"ready"})
+            owned = engine._sessions[("fictional-native", "fictional-session")]
+            with patch.object(engine.core, "tick", return_value={"status":"idle"}):
+                self.assertEqual(engine.dispatch(self.capture("turn-a")), {"status":"queued"})
+                self.assertEqual(engine.dispatch(self.capture("turn-b")), {"status":"queued"})
+            first, second = tuple(engine.core._queue)
+            self.assertEqual(self.book().version, 0)
+            original = workspace.locked
+            depth = [0]
+            repeated = []
+
+            @contextmanager
+            def observe_lock(path, *args, **kwargs):
+                if path != self.workspace.lockfile:
+                    with original(path, *args, **kwargs):
+                        yield
+                    return
+                if depth[0]:
+                    repeated.append(True)
+                    raise AssertionError("recursive workspace acquisition")
+                with original(path, *args, **kwargs):
+                    depth[0] += 1
+                    try:
+                        yield
+                    finally:
+                        depth[0] -= 1
+
+            # The earlier unrelated live binding becomes due while this
+            # original waits; its cleanup must remain outside the write lock.
+            clock[0] = 1301.0
+            with patch.object(workspace, "locked", observe_lock), patch.object(local_engine, "locked", observe_lock):
+                self.assertEqual(engine.tick(), {"status":"capture_dispatched", "outcome":"received"})
+            self.assertEqual(repeated, [])
+            received = engine.core.result(owned.token, first.ticket)
+            self.assertEqual(received["status"], "received")
+            self.assertEqual(engine.core.result(owned.token, second.ticket), {"status":"queued"})
+            self.assertEqual(len(self.book().raw), 1)
+            self.assertNotIn(old.token, engine.core._bindings)
+            self.assertIsNone(engine._retired[("fictional-peer", "peer-session")].natural)
+            self.assertEqual(engine.dispatch(self.startup("fictional-peer", "peer-session")),
+                             {"status":"session_refresh_required"})
+            self.assertEqual(engine.tick(), {"status":"capture_dispatched", "outcome":"received"})
+            self.assertNotEqual(engine.core.result(owned.token, second.ticket)["receipt"], received["receipt"])
+            self.assertEqual(len(self.book().raw), 2)
+
+    def test_controlled_native_mute_and_unknown_outcome_without_replay(self):
+        from memorystrata.git_bridge import GitProcessError
+
+        engine = self.engine
+        self.assertEqual(engine.dispatch(self.startup()), {"status":"ready"})
+        owned = engine._sessions[("fictional-native", "fictional-session")]
+        with patch.object(engine.core, "tick", return_value={"status":"idle"}):
+            self.assertEqual(engine.dispatch(self.capture("discard")), {"status":"queued"})
+        discarded = engine.core._queue[0].ticket
+        engine.core.mute_capture(owned.token, True)
+        self.assertEqual(engine.core.result(owned.token, discarded), {"status":"discarded", "reason":"capture_muted"})
+        self.assertEqual(engine.tick(), {"status":"idle"})
+        self.assertEqual(self.book().version, 0)
+        engine.core.mute_capture(owned.token, False)
+
+        original = Client._commit_native_capture
+        # Simulate an acknowledgement lost after a real synthetic Git write;
+        # neither a physical failure nor a real transport operation occurs.
+        def unknown(client, offer, **kw):
+            result = original(client, offer, **kw)
+            self.assertEqual(result["status"], "received")
+            raise GitProcessError("update-ref", timed_out=True)
+
+        with patch.object(Client, "_commit_native_capture", unknown):
+            self.assertEqual(engine.dispatch(self.capture("unknown")), {"status":"unavailable"})
+        book = self.book()
+        receipt = next(iter(book.raw))
+        self.assertEqual(engine.tick(), {"status":"idle"})
+        self.assertEqual(self.book().version, book.version)
+        self.assertEqual(engine.dispatch(self.capture("unknown")), {"status":"already_recorded", "receipt":receipt})
+        self.assertEqual(self.book().version, book.version)
+
+
 if __name__ == "__main__":
     unittest.main()
