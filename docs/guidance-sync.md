@@ -1,6 +1,6 @@
 # 规则与技能的统一权威源和零拷贝映射
 
-本模块承接 [#272](https://github.com/liudaomanbu/MemoryStrata/issues/272)，依照 [总控裁定](https://github.com/liudaomanbu/MemoryStrata/issues/272#issuecomment-8036365642) 实现显式、本机、可信所有者的 Python 底座。**不是模型工具，不是授权系统，不是宿主安装器，不开启真实采集或执行技能。** 此阶段没有接入中心引擎、CLI 或现有非可信会话入口；后续须经独立验收与授权接线。
+本模块承接 [#272](https://github.com/liudaomanbu/MemoryStrata/issues/272)，依照 [总控裁定](https://github.com/liudaomanbu/MemoryStrata/issues/272#issuecomment-8036365642) 实现显式、本机、可信所有者的 Python 底座。**不是模型工具，不是授权系统，不是宿主安装器，不开启真实采集或执行技能。** 当前普通操作员 CLI 可只读预览静态映射及精确撤回已有登记；[#424](https://github.com/liudaomanbu/MemoryStrata/issues/424) 的真实静态激活仍待 `#385/#381` 所有者凭条接线，不能把旧底座的物理链接合成证据视为本阶段的新建或真实宿主验收。
 
 ## 真实目录，而不是第二份规则副本
 
@@ -51,17 +51,17 @@ guidance/
 
 ### 目录扫描型宿主
 
-`map_directory(vault, target, scope=None, kind="skills")` 由可信操作者明确给出外壳确切目标路径。它只将一个已经核实的真实 scope 的技能目录映射到总库外部、真实且受当前用户控制的目标父目录；不存在默认探测宿主、自动创建外部父目录或安装插件。Unix 使用目录符号链接；Windows 优先通过本机目录联接记录创建（不经 shell、不插值命令），仅在确认此次创建的普通空目录可安全清理后才尝试受控目录软链。Windows 实际权限和可用性取决于本机；失败不写降级副本。
+`plan_static_mapping(vault, target, scope=None, mode="directory", kind="skills")`（对应 `skill map --mode directory --target ABS_TARGET --preview`）只读核对显式绝对目标、已有的受控目标父目录及总库作用域，返回候选文件清单的确定性 `expected_closure` 摘要，覆盖 vault、目标、模式、kind、scope、规则及全部受管 procedure 正文、元数据与资源。静态根拒绝 `capability`、未受管内容及未接入完整执行授权的附属脚本。不自动探测宿主、创建目标父目录、物化 Unix 符号链接或 Windows 目录联接，也不复制降级副本。摘要不是授权。
 
-需要目录级规则映射的调用者可显式指定 `kind="rules"`，只映射单一真实规则作用域目录（其中含 `AGENTS.md` 与该范围自己的技能、元数据），不映射全库。支持 @ 引入的宿主可用 `rule_reference(vault, scope=None, host="antigravity")` 渲染 `@[MemoryStrata](path)` 或 `host="claude"` 的 `@path` 片段，供后来经授权的安装流程写入。这两种无引号模板尚无已独立验证的完整路径转义约定。因此仅在文本引入上接受以 `/` 分隔的绝对路径 ASCII 字母、数字、点、下划线和连字符段（Windows 可带普通盘符，如 `C:/...`）；空白、中文及 `#`、`%`、反斜杠等其他合法文件名字符均在渲染时拒绝，不静默截断、转义或改名。该约束**不限制真实权威目录及目录映射中的合法中文或其他路径**；使用经显式确认的目录映射代替。不猜测真实宿主语法能力，不擅改任何已有规则文件。
+`map_directory(vault, target, scope=None, kind="skills", expected_closure=None)` 只预核创建候选：缺失或不一致的闭包摘要拒绝，即使正确也因 `#385/#381` 的真实 `local_bound` `OwnerTurnReceipt` 控制面尚未接线而抛出 `OwnerReceiptNotWired`（CLI 返回 `owner_receipt_not_wired`，`owner_receipt_verified: false`、`host_load_verified: false`，退出码 1）。可复制摘要、目录属主或本机预览均不代授权。`kind="rules"` 的候选为单一 scope 规则目录（含 `AGENTS.md`、技能及元数据）；同样拒绝不合规子项，不映射全库。支持 @ 引入的宿主仍可用 `rule_reference(vault, scope=None, host="antigravity")` 渲染 `@[MemoryStrata](path)` 或 `host="claude"` 的 `@path` 片段，供后来经授权的安装流程写入。这两种无引号模板尚无已独立验证的完整路径转义约定，仅接受以 `/` 分隔的绝对路径 ASCII 字母、数字、点、下划线和连字符段（Windows 可带普通盘符，如 `C:/...`）；空白、中文及 `#`、`%`、反斜杠等其他合法文件名字符均在渲染时拒绝，不静默截断、转义或改名。此文本引入限制不改变真实权威目录的合法路径；不擅改已有规则文件。
 
 ### 声明式配置型宿主
 
-`plan_skill_entry(vault, scope=None, verified_model=None)` 只给配置项 `{"path": "...", "exclude": [...]}`；`map_antigravity(vault, target, scope=None, verified_model=None)` 针对操作者明确给出的 `skills.json` 安全登记或显式更新一条映射。在首次接入已存在的合法 JSON 文件时，保留所有无关字段及无关条目的逻辑值（格式/键顺序可能被重新序列化），拒绝接管用户已有的同路径项。已登记文件随后出现人工修改（身份或完整内容摘要改变）时，不合并猜测，不覆盖，报告冲突；一个配置可有多个单独登记的 scope 项。
+`plan_skill_entry(vault, scope=None, verified_model=None)`（CLI `skill map --mode plan`）只给配置项 `{"path": "...", "exclude": [...]}`，不登记或激活。`plan_static_mapping(vault, target, scope=None, mode="antigravity", kind="skills")`（CLI `skill map --mode antigravity --target ABS_TARGET/skills.json --preview`）则只读核对完整静态候选闭包。`map_antigravity(vault, target, scope=None, verified_model=None, expected_closure=None)` 仅预核操作者明确选择的 `skills.json`；即使正确摘要也同样因真实所有者凭条未接线而失败关闭，不新建或改写配置、不登记。已有配置的用户同路径项、已登记文件对象身份或完整内容摘要变更仍拒绝接管或覆盖；静态映射真实激活留待后续授权接线。
 
-`verified_model` 必须来自可信本地操作者已经独立核验的模型标识。未知或 None 不排除任何能力技能；已核模型只排除 `capability` 且精确命中 `satisfied_by` 的条目；`procedure` 永不排除。调用者不应从对话正文、模型自报或未核验回调生成该字段，模块本身不认证模型。目录本身的技能增删通过零拷贝映射立即可见，静态 exclude 仅在**显式同步**时重算，并非运行中模型切换感知，也并非禁止访问该技能的权限闸。目录扫描型宿主本身未承诺这种模型过滤。
+`verified_model` 必须来自可信本地操作者已经独立核验的模型标识。通用只读预览中，未知或 None 不排除任何能力技能；已核模型只排除 `capability` 且精确命中 `satisfied_by` 的条目，`procedure` 永不排除。CLI 固定未知模型，不从对话正文、模型自报或未核验回调取得该字段，模块本身不认证模型。静态候选则独立拒绝 `capability`；exclude 不是权限闸或物理隔离证明。已经登记的静态映射存续期间，同一管理锁内禁止 `add_skill / remove_skill / set_rule` 改变该作用域闭包，未改变内容的幂等操作仍可通过；登记目标缺失亦不能静默解除冻结。先精确撤回该作用域全部登记方可改动，不允许通过活链即时新增或改写指令，也不宣称防同账号其他软件直接改磁盘（见下节）。
 
-`unlink_target(vault, target)` 只移除本总库记录下、对象身份和目标重新匹配的 link 或受管理配置项；解绑 Windows 联接用非递归目录移除，Unix 符号链接用非递归链接移除。未登记、手动改变、不同来源、陌生文件/目录或目标父目录改变均失败关闭。解绑 JSON 时仅删除记录的项，保留其他数据（空配置保持合法）。解绑永远不删除总库规则与技能。仅当操作者明确调用删除技能本身时才移除已核对的权威文件。
+`unlink_target(vault, target)` 只移除本总库记录下、对象身份和目标重新匹配的 link 或受管理配置项；解绑 Windows 联接用非递归目录移除，Unix 符号链接用非递归链接移除。未登记的已有目标、手动改变、不同来源、陌生文件/目录或目标父目录改变均失败关闭。解绑 JSON 时仅删除记录的项，保留其他数据（空配置保持合法）。解绑永远不删除总库规则与技能；解除该作用域全部登记后，只有操作者明确调用删除技能本身才移除已核对的权威文件。当前普通隔离合成仅证明候选预核与已有登记撤回，真实激活及物理链接/真实宿主加载另归 `#385/#381`、`#88`。
 
 ## 安全契约与证据限制
 

@@ -443,26 +443,143 @@ class EngineCLI(unittest.TestCase):
         self.assertEqual(list(self.home.iterdir()), [])
         self.assertEqual(list(self.out.iterdir()), [])
 
-    def test_unlink_registered_ordinary_config_preserves_skill_and_user_entries(self):
-        from memorystrata import guidance_sync
+    def test_skill_map_static_preview_and_unwired_owner_receipt(self):
+        self.initialize()
+        self.guidance("skill", "add", "--name", "ordinary", "--scope", "fixture-a",
+                      payload=skill("ordinary").encode("utf-8"))
+        registry = self.home / "guidance" / "mappings.json"
+        before = registry.read_bytes()
+        refused = {"status": "unavailable", "reason": "owner_receipt_not_wired",
+                   "owner_receipt_verified": False, "host_load_verified": False}
+        heads = set()
+        for packaged in (False, True):
+            for mode, kind, target in (("directory", "skills", self.out/"skills"),
+                                       ("directory", "rules", self.out/"rules"),
+                                       ("antigravity", "skills", self.out/"skills.json")):
+                options = ["--scope", "fixture-a", "--mode", mode, "--kind", kind,
+                           "--target", target]
+                preview = self.guidance("skill", "map", *options, "--preview", packaged=packaged)
+                self.assertEqual(preview["status"], "preview")
+                self.assertFalse(preview["owner_receipt_verified"])
+                self.assertFalse(preview["host_load_verified"])
+                self.assertEqual(preview["closure"]["scope"], "fixture-a")
+                self.assertEqual(preview["closure"]["target"], str(target))
+                self.assertEqual(preview["closure"]["mode"], mode)
+                self.assertEqual(preview["closure"]["kind"], kind)
+                self.assertIn("skills/ordinary/SKILL.md", preview["closure"]["files"])
+                digest = preview["expected_closure"]
+                heads.add(digest)
+                for supplied in ([], ["--expected-closure", "0"*64]):
+                    self.assertEqual(self.guidance("skill", "map", *options, *supplied,
+                                                   code=1, packaged=packaged), {"status": "invalid"})
+                self.assertEqual(self.guidance("skill", "map", *options, "--expected-closure", digest,
+                                               code=1, packaged=packaged), refused)
+        self.assertEqual(len(heads), 3)
+        self.assertEqual(registry.read_bytes(), before)
+        self.assertFalse(list(self.out.iterdir()))
+
+    def test_skill_mapping_requires_explicit_appropriate_target(self):
+        self.initialize()
+        invalid = {"status": "invalid"}
+        registry = self.home / "guidance" / "mappings.json"
+        original = registry.read_bytes()
+        for options in (("--target", self.out / "unused"), ("--kind", "rules"),
+                        ("--mode", "directory"), ("--mode", "directory", "--target", "relative"),
+                        ("--mode", "antigravity"), ("--mode", "antigravity", "--target", "skills.json"),
+                        ("--mode", "antigravity", "--target", self.out / "wrong.json"),
+                        ("--mode", "antigravity", "--target", self.out / "skills.json", "--kind", "rules")):
+            with self.subTest(options=options):
+                self.assertEqual(self.guidance("skill", "map", *options, code=1), invalid)
+        self.assertEqual(self.guidance("skill", "map", "--mode", "plan")["status"], "preview")
+        self.assertEqual(registry.read_bytes(), original)
+        self.assertEqual(list(self.out.iterdir()), [])
+        forged = subprocess.run([sys.executable, "-I", str(self.program), "skill", "map",
+                                 "--home", str(self.home), "--mode", "antigravity",
+                                 "--target", str(self.out / "skills.json"), "--verified-model", "fixture-model"],
+                                cwd=self.lab, capture_output=True, timeout=60, check=False)
+        self.assertEqual(forged.returncode, 2)
+        self.assertIn(b"--verified-model", forged.stderr)
+        self.assertFalse((self.out / "skills.json").exists())
+
+    def test_skill_mapping_declines_unmanaged_targets(self):
+        self.initialize()
+        # Both conflicts use ordinary files/directories, never a physical link.
+        directory = self.out / "already-present"
+        directory.mkdir()
+        marker = directory / "user.txt"
+        marker.write_bytes(b"fixture")
+        config = self.out / "skills.json"
+        entry = self.guidance("skill", "map")["entry"]
+        contents = json.dumps({"entries": [entry]}).encode("utf-8")
+        config.write_bytes(contents)
+        for mode, target in (("directory", directory), ("antigravity", config)):
+            self.assertEqual(self.guidance("skill", "map", "--mode", mode, "--target", target, code=1),
+                             {"status": "conflict"})
+            self.assertEqual(self.guidance("skill", "unlink", "--target", target, code=1),
+                             {"status": "conflict"})
+        self.assertEqual(config.read_bytes(), contents)
+        self.assertEqual(marker.read_bytes(), b"fixture")
+
+    def test_antigravity_cli_capability_cannot_enter_static_mapping(self):
+        self.initialize()
+        self.guidance("skill", "add", "--name", "checker", "--kind", "capability",
+                      "--satisfied-by", "fixture-model", payload=skill("checker").encode("utf-8"))
+        self.assertEqual(self.guidance("skill", "map", "--mode", "plan")["entry"]["exclude"], [])
+        before = (self.home / "guidance" / "mappings.json").read_bytes()
+        for mode, kind, name in (("directory", "skills", "skills"), ("directory", "rules", "rules"),
+                                 ("antigravity", "skills", "skills.json")):
+            options = ["--mode", mode, "--kind", kind, "--target", self.out/name]
+            self.assertEqual(self.guidance("skill", "map", *options, "--preview", code=1),
+                             {"status": "invalid"})
+            self.assertEqual(self.guidance("skill", "map", *options, "--expected-closure", "0"*64, code=1),
+                             {"status": "invalid"})
+        self.assertEqual((self.home / "guidance" / "mappings.json").read_bytes(), before)
+        self.assertFalse(list(self.out.iterdir()))
+
+    def test_antigravity_cli_existing_config_unlink_and_frozen_writes(self):
+        from memorystrata import guidance_sync as sync
         self.initialize()
         original_skill = skill("ordinary").encode("utf-8")
-        self.guidance("skill", "add", "--name", "ordinary", payload=original_skill)
-        # Two normal JSON configuration files, no symlink, hardlink, ACL
-        # experiments, real host config or permission mutations.
-        original = {"entries": [{"path": "fixture-user-skills", "exclude": ["manual-user"]}],
-                    "enabled": True}
-        for i, packaged in enumerate((False, True)):
-            host = self.lab / f"fixture-host-{i}"
-            host.mkdir()
-            config = host / "skills.json"
-            config.write_text(json.dumps(original), encoding="utf-8")
-            self.assertEqual(guidance_sync.map_antigravity(self.home, config)["status"], "mapped")
-            self.assertEqual(self.guidance("skill", "unlink", "--target", config, packaged=packaged),
-                             {"status": "unmapped"})
-            self.assertEqual(json.loads(config.read_text("utf-8")), original)
-            self.assertEqual((self.home / "guidance" / "global" / "skills" / "ordinary" /
-                              "SKILL.md").read_bytes(), original_skill)
+        scope = ["--scope", "fixture-a"]
+        self.guidance("skill", "add", *scope, "--name", "ordinary", payload=original_skill)
+        root = self.home / "guidance"
+        source = root / "scopes" / "fixture-a" / "skills"
+        config = self.out / "skills.json"
+        original = {"entries": [{"path": "fixture-user-skills"}], "enabled": True}
+        entry = {"path": str(source), "exclude": []}
+        # Model the OLD, already registered mapping on a plain synthetic JSON
+        # file; not a new authorized mapping and not an owner receipt.
+        published = sync._json_bytes({**original, "entries": [*original["entries"], entry]})
+        config.write_bytes(published)
+        record = {"kind": "antigravity", "target": str(config),
+                  "parent": sync._identity(config.parent.stat(), parent=True),
+                  "identity": sync._identity(config.stat()), "digest": sha256(published).hexdigest(),
+                  "managed": [{"scope": "fixture-a", "entry": entry}]}
+        with sync._lock(root) as registry:
+            _, prior = sync._records(registry)
+            sync._save_records(registry, [record], prior)
+        before = (root / "mappings.json").read_bytes()
+        # A matching pre-existing record does not supply a new owner receipt.
+        options = ["--mode", "antigravity", "--target", config, *scope]
+        preview = self.guidance("skill", "map", *options, "--preview")
+        result = self.guidance("skill", "map", *options, "--expected-closure",
+                               preview["expected_closure"], code=1)
+        self.assertEqual(result["reason"], "owner_receipt_not_wired")
+        self.assertEqual(self.guidance("skill", "add", *scope, "--name", "ordinary", payload=original_skill),
+                         {"status": "unchanged"})
+        for args, payload in ((["skill", "add", "--name", "new"], skill("new").encode("utf-8")),
+                              (["skill", "remove", "--name", "ordinary"], b""),
+                              (["rule", "set"], b"# Changed synthetic rule")):
+            self.assertEqual(self.guidance(*args, *scope, payload=payload, code=1), {"status": "conflict"})
+        self.assertEqual((root / "mappings.json").read_bytes(), before)
+        self.assertEqual(config.read_bytes(), published)
+        self.assertEqual((source / "ordinary" / "SKILL.md").read_bytes(), original_skill)
+        self.assertEqual(self.guidance("skill", "unlink", "--target", config, packaged=True),
+                         {"status": "unmapped"})
+        self.assertEqual(json.loads(config.read_bytes()), original)
+        self.assertEqual((source / "ordinary" / "SKILL.md").read_bytes(), original_skill)
+        self.assertEqual(self.guidance("skill", "add", *scope, "--name", "new",
+                                       payload=skill("new").encode("utf-8")), {"status": "added"})
 
     def test_inactive_hook_entry_has_no_native_output(self):
         # Ordinary fictional startup events in known dialects. No real

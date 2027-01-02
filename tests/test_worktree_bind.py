@@ -2,6 +2,7 @@
 from argparse import ArgumentParser
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr
+from dataclasses import replace
 from io import BytesIO, StringIO
 from pathlib import Path, PurePath
 from shutil import which
@@ -207,7 +208,7 @@ class WorktreeBind(unittest.TestCase):
         fresh = Workspace(self.w.root)
         self.assertIsNotNone(binding.locate(fresh, same, self.repo, local_environment=True))
 
-    def test_separate_rounds_blank_and_fail_closed_guard(self):
+    def test_separate_rounds_blank_and_guarded_handoff(self):
         same = self.install(same=True)
         live = self.w.issue()
         self.w.owner("private", [task("round-a", "active", tid="alpha"),
@@ -220,12 +221,12 @@ class WorktreeBind(unittest.TestCase):
         for round_id, snapshot in (("alpha", first), ("beta", second)):
             ident = binding.HandoffExpectation(self.w.identity, "unit", "private", round_id,
                                                 snapshot["generation"], snapshot["version"])
-            with patch.object(self.w, "handoff", side_effect=AssertionError("legacy handoff forbidden")):
-                self.assertEqual(binding.guarded_handoff(self.w, same, self.linked, live,
-                                 expectation=ident, local_environment=True), {"status": "denied"})
-                self.assertEqual(binding.guarded_handoff(self.w, same, self.linked, live,
-                                 expectation=ident, content=handoff("changed"),
-                                 local_environment=True), {"status": "denied"})
+            with patch.object(self.w, "handoff", wraps=self.w.handoff) as core:
+                self.assertEqual(binding.guarded_handoff(self.w, same, self.repo, live,
+                                 expectation=ident, local_environment=True), snapshot)
+                core.assert_called_once_with(live, "private", "unit", round_id, content=None,
+                                             previous=snapshot["version"],
+                                             expected_generation=snapshot["generation"])
         self.w.broker.revoke(live)
         self.assertEqual(initial, {p.name: p.read_bytes() for p in (self.w.root / "work").iterdir()})
         self.run_git(self.repo, "worktree", "remove", str(self.linked))
@@ -356,6 +357,208 @@ print(json.dumps(b.navigation(w, owner, Path(sys.argv[6]), local_environment=Tru
                               str(self.app), str(self.git), str(self.linked)], cwd=self.app,
                              check=True, timeout=60, capture_output=True)
         self.assertEqual(json.loads(run.stdout), {"status": "navigation_only", "navigation_only": True})
+
+
+@unittest.skipUnless(which("git"), "requires Git")
+class GuardedHandoff(unittest.TestCase):
+    """Ordinary isolated local fixture, with no linked tree or real host."""
+
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.git = Path(which("git")).resolve(strict=True)
+        self.app, self.repo = self.root / "fixture-app", self.root / "fixture-project"
+        self.app.mkdir()
+        self.repo.mkdir()
+        subprocess.run([str(self.git), "-C", str(self.repo), "init", "-q"],
+                       check=True, capture_output=True, timeout=30)
+        subprocess.run([str(self.git), "-C", str(self.repo), "-c", "user.name=Fixture",
+                        "-c", "user.email=synthetic@example.invalid", "commit",
+                        "--allow-empty", "-qm", "fixture"],
+                       check=True, capture_output=True, timeout=30)
+        self.w = Workspace.create(self.root / "fixture-vault", default_config("unit"),
+                                  device_id="fixture-device")
+        self.w.owner("private", [task("fixture-round", "active", tid="alpha")], expected=0)
+        self.owner = binding.bind(self.w, "unit", self.repo, app_root=self.app,
+                                  git_executable=self.git, local_environment=True)
+        self.assertIsNotNone(self.owner)
+        self.location = binding.locate(self.w, self.owner, self.repo, local_environment=True)
+        self.assertIsNotNone(self.location)
+        self.live = self.w.issue(harness="codex")
+        self.expectation = binding.HandoffExpectation(self.w.identity, "unit", "private",
+                                                     "alpha", "fixture-round", None)
+
+    def call(self, expectation=None, *, content=None, prior=None, session=None):
+        return binding.guarded_handoff(
+            self.w, self.owner, self.repo, self.live if session is None else session,
+            expectation=self.expectation if expectation is None else expectation,
+            content=content, local_environment=True, prior=prior)
+
+    def current(self):
+        # Independent authorized read of the known synthetic fixture only.
+        return self.w.handoff(self.w.issue(), "private", "unit", "alpha",
+                              expected_generation=None)
+
+    def test_read_write_and_explicit_version(self):
+        self.assertEqual(self.call(prior=self.location),
+                         {"status": "absent", "generation": "fixture-round", "version": None})
+        self.assertEqual(list((self.w.root / "work").iterdir()), [])
+        with patch.object(self.w, "handoff", wraps=self.w.handoff) as core:
+            first = self.call(content=handoff("first checkpoint"), prior=self.location)
+            core.assert_called_once_with(self.live, "private", "unit", "alpha",
+                                         content=handoff("first checkpoint"), previous=None,
+                                         expected_generation="fixture-round")
+        self.assertEqual(first["status"], "ready")
+        self.assertEqual(first["device_id"], "fixture-device")
+        self.assertEqual(first["harness"], "codex")
+        self.assertTrue(first["same_device"])
+        known = replace(self.expectation, previous_version=first["version"])
+        self.assertEqual(self.call(known), first)
+        second = self.call(known, content=handoff("next checkpoint"))
+        self.assertNotEqual(second["version"], first["version"])
+        self.assertEqual(second["content"], handoff("next checkpoint"))
+        self.assertEqual(self.call(known), {"status": "stale"})
+        self.assertEqual(self.call(known, content=handoff("outdated edit")), {"status": "stale"})
+        self.assertEqual(self.current(), second)
+
+    def test_late_ordinary_write_does_not_cross_generation(self):
+        self.w.owner("private", [task("fixture-finish", "completed", "fixture-round",
+                                     tid="alpha", confirm=True)], expected=1)
+        self.assertEqual(self.call(), {"status": "denied"})
+        self.w.owner("private", [task("fixture-reopen", "active", "fixture-finish",
+                                     tid="alpha", reopen=True)], expected=2)
+        with patch.object(self.w, "handoff", wraps=self.w.handoff) as core:
+            self.assertEqual(self.call(content=handoff("late prior round")), {"status": "stale"})
+            core.assert_called_once_with(self.live, "private", "unit", "alpha",
+                                         content=handoff("late prior round"), previous=None,
+                                         expected_generation="fixture-round")
+        self.assertEqual(list((self.w.root / "work").iterdir()), [])
+        self.assertEqual(self.call(), {"status": "stale"})
+        self.assertEqual(self.current(), {"status": "absent",
+                                         "generation": "fixture-reopen", "version": None})
+
+    def test_bad_expectations_are_not_task_lookups(self):
+        e = self.expectation
+
+        class Derived(binding.HandoffExpectation):
+            pass
+
+        malformed = [
+            object(), Derived(e.vault_identity, e.scope, e.level, e.task_id,
+                              e.expected_generation, e.previous_version),
+            replace(e, vault_identity="another-vault"), replace(e, vault_identity=1),
+            replace(e, scope="another-scope"), replace(e, level="missing-level"),
+            replace(e, level=["private"]), replace(e, task_id="invalid task"),
+            replace(e, expected_generation=None), replace(e, expected_generation=""),
+            replace(e, previous_version=1), replace(e, previous_version=""),
+        ]
+        with patch.object(binding, "locate", wraps=binding.locate) as locate, patch.object(
+                self.w, "handoff", wraps=self.w.handoff) as core:
+            for value in malformed:
+                with self.subTest(value=value):
+                    self.assertEqual(self.call(value), {"status": "denied"})
+            locate.assert_not_called()
+            core.assert_not_called()
+
+    def test_prior_and_location_failures_do_not_reach_transaction(self):
+        # These two opaque location results model normal stale registration
+        # and replacement notifications; do not manipulate physical links.
+        wrong = replace(self.location, root_id=("fixture-older-location",))
+        with patch.object(self.w, "handoff", wraps=self.w.handoff) as core:
+            self.assertEqual(self.call(prior=wrong), {"status": "denied"})
+            with patch.object(binding, "locate", return_value=None):
+                self.assertEqual(self.call(content=handoff("no location")), {"status": "denied"})
+            core.assert_not_called()
+
+    def test_unissued_and_revoked_sessions_are_denied(self):
+        self.assertEqual(self.call(session=object()), {"status": "denied"})
+        self.w.broker.revoke(self.live)
+        self.assertEqual(self.call(content=handoff("no active session")), {"status": "denied"})
+        self.assertEqual(self.current()["status"], "absent")
+
+    def test_location_changes_hide_readback_and_do_not_retry_writes(self):
+        first = self.call(content=handoff("first"))
+        known = replace(self.expectation, previous_version=first["version"])
+        with patch.object(binding, "locate", side_effect=[self.location, None]) as locate, patch.object(
+                self.w, "handoff", wraps=self.w.handoff) as core:
+            self.assertEqual(self.call(known), {"status": "denied"})
+            self.assertEqual(locate.call_args.kwargs["prior"], self.location)
+            self.assertEqual(core.call_count, 1)
+        replacement = replace(self.location, root_id=("fixture-new-location",))
+        with patch.object(binding, "locate", side_effect=[self.location, replacement]), patch.object(
+                self.w, "handoff", wraps=self.w.handoff) as core:
+            self.assertEqual(self.call(known, content=handoff("possible commit")),
+                             {"status": "unconfirmed"})
+            self.assertEqual(core.call_count, 1)
+        self.assertEqual(self.current()["content"], handoff("possible commit"))
+
+    def test_revocation_during_location_revalidation_hides_result(self):
+        first = self.call(content=handoff("initial"))
+        known = replace(self.expectation, previous_version=first["version"])
+        for content, status in [(None, "denied"), (handoff("possible update"), "unconfirmed")]:
+            with self.subTest(status=status):
+                self.live = self.w.issue()
+
+                def locate(*args, **kwargs):
+                    if kwargs["prior"] is self.location:
+                        self.w.broker.revoke(self.live)
+                    return self.location
+
+                with patch.object(binding, "locate", side_effect=locate), patch.object(
+                        self.w, "handoff", wraps=self.w.handoff) as core:
+                    self.assertEqual(self.call(known, content=content), {"status": status})
+                    self.assertEqual(core.call_count, 1)
+        self.assertEqual(self.current()["content"], handoff("possible update"))
+
+    def test_lost_write_receipt_is_not_a_definite_denial(self):
+        actual = self.w.handoff
+
+        def lose_reply(*args, **kwargs):
+            actual(*args, **kwargs)
+            raise OSError("synthetic return failure")
+
+        with patch.object(self.w, "handoff", side_effect=lose_reply) as core:
+            self.assertEqual(self.call(content=handoff("accepted before reply failure")),
+                             {"status": "unconfirmed"})
+            self.assertEqual(core.call_count, 1)
+        self.assertEqual(self.current()["content"], handoff("accepted before reply failure"))
+
+    def test_portable_guarded_entry_point(self):
+        # Import the ordinary packaged application in a separate process,
+        # reusing only this test's fresh isolated fixture.
+        source = Path(__file__).resolve().parents[1]
+        program = self.app / "memorystrata.pyz"
+        subprocess.run([sys.executable, "-I", str(source / "tools/build_zipapp.py"), str(program)],
+                       check=True, timeout=60, capture_output=True)
+        script = r'''
+import sys
+sys.path.insert(0, sys.argv[1])
+from pathlib import Path
+from dataclasses import replace
+from memorystrata import worktree_bind as b
+from memorystrata.workspace import Workspace
+assert str(b.__file__).startswith(sys.argv[1])
+w = Workspace(Path(sys.argv[2]))
+repo, app, git = map(Path, sys.argv[3:])
+owner = b.bind(w, "unit", repo, app_root=app, git_executable=git, local_environment=True)
+assert owner is not None
+loc = b.locate(w, owner, repo, local_environment=True)
+assert loc is not None
+s = w.issue()
+initial = w.handoff(s, "private", "unit", "alpha", expected_generation=None)
+e = b.HandoffExpectation(w.identity, "unit", "private", "alpha", initial["generation"], initial["version"])
+content = {"goal": "synthetic package", "next": "one step", "ruled_out": "",
+           "constraints": "fixture only", "pointers": "local summary"}
+def call(expectation, content=None):
+    return b.guarded_handoff(w, owner, repo, s, expectation=expectation, content=content,
+                             local_environment=True, prior=loc)
+assert call(e) == initial
+current = call(e, content)
+assert current["status"] == "ready" and current["content"] == content
+assert call(replace(e, previous_version=current["version"])) == current
+'''
+        subprocess.run([sys.executable, "-I", "-c", script, str(program), str(self.w.root),
+                        str(self.repo), str(self.app), str(self.git)], cwd=self.app,
+                       check=True, timeout=60, capture_output=True)
 
 
 @unittest.skipUnless(which("git"), "requires Git")
