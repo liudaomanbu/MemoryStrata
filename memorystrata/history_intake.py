@@ -75,19 +75,24 @@ def _constant(_):
     raise HistoryError("invalid_json")
 
 
-def _decode(data):
+def _decode_value(data):
     try:
         obj = json.loads(data.decode("utf-8"), object_pairs_hook=_unique, parse_constant=_constant)
         # Python JSON accepts an escaped unpaired surrogate; it is not UTF-8 text.
         _need(all(not any(0xD800 <= ord(c) <= 0xDFFF for c in s)
                   for s in _strings(obj)), "invalid_unicode")
-        _need(type(obj) is dict, "invalid_json_object")
         _stable(obj)  # also reject numeric overflow (1e999) and unbounded recursion
         return obj
     except HistoryError:
         raise
     except (UnicodeError, ValueError, RecursionError, OverflowError):
         raise HistoryError("invalid_json_or_utf8") from None
+
+
+def _decode(data):
+    obj = _decode_value(data)
+    _need(type(obj) is dict, "invalid_json_object")
+    return obj
 
 
 def _strings(obj):
@@ -102,57 +107,82 @@ def _strings(obj):
             yield from _strings(v)
 
 
+TOOL_ENVELOPES = (
+    "function_call", "function_call_output", "tool_use", "tool_result",
+    "CommandExecution", "McpToolCall", "DynamicToolCall", "FunctionCallOutput",
+)
+TOOL_PAYLOAD_FIELDS = (
+    "arguments", "input", "output", "result", "aggregated_output",
+    "tool_input", "tool_response", "content",
+)
+
+
+def _combined_text(items):
+    # Only join actual text values / structured text blocks, not arbitrary
+    # keys or metadata from an object.
+    return "".join(v if type(v) is str else v.get("text", "")
+                   if type(v) is dict and type(v.get("text")) is str else "" for v in items)
+
+
 def _classify(obj):
-    """Existing screen plus explicit metadata/path category; never lower to public."""
-    try:
-        if screen(obj) == "sensitive":
+    """Same pre-fold screen and path categories on raw AND decoded tool structure."""
+    high = False
+
+    def shape(value):
+        nonlocal high
+        if screen(value) == "sensitive":
             high = True
-        else:
-            high = False
-        # Screen complete text block combinations BEFORE denaturing paths/splitting.
-        if type(obj) is dict:
-            for value in obj.values():
-                if type(value) is list:
-                    joined = "".join(
-                        v if type(v) is str else v.get("text", "")
-                        if type(v) is dict and type(v.get("text")) is str else ""
-                        for v in value)
-                    if joined and screen(joined) == "sensitive":
+        if any(HIGH_PATH.search(unicodedata.normalize("NFKC", text)) for text in _strings(value)):
+            high = True
+
+    def tool_json(value, field, depth):
+        # Only enter here from an identified tool envelope/payload. Do not
+        # interpret ordinary human/model free text as JSON.
+        text = value if type(value) is str else _combined_text(value) if type(value) is list else None
+        if not text or not text.lstrip().startswith(("{", "[")):
+            return
+        _need(depth < 16, "unverified_tool_payload")
+        try:
+            decoded = _decode_value(text.encode("utf-8"))
+        except HistoryError as exc:
+            # Output may be plain prose/logs beginning with a bracket. Only a
+            # complete structured JSON value is decoded. Malformed expected
+            # structured arguments or ambiguous duplicate fields fail closed.
+            if str(exc) != "invalid_json_or_utf8" or field in ("arguments", "input", "tool_input"):
+                raise HistoryError("unverified_tool_payload") from None
+            return
+        if type(decoded) in (dict, list):
+            shape(decoded)
+            nested(decoded, True, depth + 1, field)
+
+    def nested(value, in_tool=False, depth=0, payload_field=None):
+        nonlocal high
+        if type(value) is dict:
+            tool = in_tool or value.get("type") in TOOL_ENVELOPES
+            for k, v in value.items():
+                key = "".join(c for c in unicodedata.normalize("NFKC", k)
+                              if unicodedata.category(c) != "Cf")
+                if SECRET_KEY.fullmatch(key) and v not in (None, "", [], {}):
+                    raise HistoryError("credential_blocked")
+                if key in ("level", "classification", "sensitivity", "tier"):
+                    if type(v) is not str or v.casefold() not in ("public", "private", "mentionable"):
                         high = True
-        for value in _strings(obj):
-            if HIGH_PATH.search(unicodedata.normalize("NFKC", value)):
-                high = True
-        def nested(value):
-            if type(value) is dict:
-                for k, v in value.items():
-                    key = "".join(c for c in unicodedata.normalize("NFKC", k)
-                                  if unicodedata.category(c) != "Cf")
-                    if SECRET_KEY.fullmatch(key) and v not in (None, "", [], {}):
-                        raise HistoryError("credential_blocked")
-                    if k in ("level", "classification", "sensitivity", "tier"):
-                        if type(v) is not str or v.casefold() not in ("public", "private", "mentionable"):
-                            # Unknown classifications are not lowered by a local pattern miss.
-                            yield True
-                    if k in ("arguments", "input", "tool_input", "tool_response") and type(v) is str:
-                        # Some dialects embed JSON as a string rather than an object.
-                        if v.lstrip().startswith("{"):
-                            try:
-                                decoded = _decode(v.encode("utf-8"))
-                            except HistoryError:
-                                raise HistoryError("unverified_tool_payload") from None
-                            if screen(decoded) == "sensitive":
-                                yield True
-                            yield from nested(decoded)
-                    yield from nested(v)
-            elif type(value) is list:
-                joined = "".join(
-                    v if type(v) is str else v.get("text", "")
-                    if type(v) is dict and type(v.get("text")) is str else "" for v in value)
-                if joined and screen(joined) == "sensitive":
-                    yield True
-                for v in value:
-                    yield from nested(v)
-        high = any(list(nested(obj))) or high
+                field = key if tool and key in TOOL_PAYLOAD_FIELDS else None
+                if field and type(v) is str:
+                    tool_json(v, field, depth)
+                nested(v, tool, depth, field)
+        elif type(value) is list:
+            joined = _combined_text(value)
+            if joined:
+                shape(joined)
+                if in_tool:
+                    tool_json(value, payload_field or "content", depth)
+            for v in value:
+                nested(v, in_tool, depth)
+
+    try:
+        shape(obj)
+        nested(obj)
         return "high_sensitive" if high else None
     except Invalid:
         return "credential_blocked"
@@ -298,8 +328,6 @@ def _session(entry, frames):
             return "session_identity_mismatch"
         if p.get("forked_from_id") or p.get("forked_from_ordinal_exclusive") is not None:
             return "fork_origin_unverified"
-        if _classify(first):
-            return "session_metadata_protected"
         if p.get("parent_thread_id") or p.get("agent_path") not in (None, "", "/root"):
             return "subagent_stream"
         if type(p.get("source")) is dict or p.get("source") in ("subagent", "sub_agent") or p.get("thread_source") in ("subagent", "sub_agent", "agent"):
@@ -331,6 +359,7 @@ class Observation:
     mirror: bool = False
     tool: str | None = None
     origin: str = "unverified_logged_role"
+    client_uid: str | None = None
 
 
 def _blocks(items, kind, *, reasoning=False):
@@ -347,13 +376,15 @@ def _blocks(items, kind, *, reasoning=False):
     return texts
 
 
-def _message(role, texts, uid, at, model=None, mirror=False, origin="unverified_logged_role"):
-    _need(role in ("user", "assistant") and (uid is None or _id(uid)), "invalid_occurrence_identity")
+def _message(role, texts, uid, at, model=None, mirror=False, origin="unverified_logged_role",
+             client_uid=None):
+    _need(role in ("user", "assistant") and (uid is None or _id(uid))
+          and (client_uid is None or (role == "user" and _id(client_uid))), "invalid_occurrence_identity")
     _need(all(type(x) is str for x in texts), "unknown_content_shape")
     _need(any(texts), "no_visible_text")
     # preserve original text code points byte-exactly for single and concatenated blocks
     return Observation("message", uid, role, "".join(texts), [role, "".join(texts)],
-                       at, model, mirror, origin=origin)
+                       at, model, mirror, origin=origin, client_uid=client_uid)
 
 
 def _tool(kind, uid, name, original, at):
@@ -410,15 +441,14 @@ def _codex(frame, dialect):
                 _need(item.get("role", role) == role and _id(uid), "ambiguous_message_identity")
                 if not _shown(item):
                     return [], "undisplayed_draft"
-                if role == "user" and item.get("client_id") is not None:
-                    _need(_id(item["client_id"]), "ambiguous_message_identity")
-                    uid = "client:" + item["client_id"]
+                client_uid = item.get("client_id") if role == "user" else None
+                _need(client_uid is None or _id(client_uid), "ambiguous_message_identity")
                 # A rendered/moderated item may not be the displayed raw model text.
                 _need(not item.get("moderation") and not item.get("format")
                       and not item.get("rendered"), "unverified_display")
                 texts = _blocks(item.get("content"), {"text"})
                 return [_message(role, texts, uid, at, item.get("model"),
-                                 origin=_claim_origin(item, role))], None
+                                 origin=_claim_origin(item, role), client_uid=client_uid)], None
             if typ in ("CommandExecution", "McpToolCall", "DynamicToolCall", "FunctionCallOutput"):
                 if not _shown(item):
                     return [], "transient_tool"
@@ -438,13 +468,12 @@ def _codex(frame, dialect):
             _need(p.get("role", role) == role, "ambiguous_message_identity")
             if not _shown(p):
                 return [], "undisplayed_draft"
-            if role == "user" and p.get("client_id") is not None:
-                _need(_id(p["client_id"]), "ambiguous_message_identity")
-                uid = "client:" + p["client_id"]
+            client_uid = p.get("client_id") if role == "user" else None
+            _need(client_uid is None or _id(client_uid), "ambiguous_message_identity")
             if mirror:
-                _need(_id(uid), "unproven_mirror")
+                _need(_id(uid) or _id(client_uid), "unproven_mirror")
             return [_message(role, [p["message"]], uid, at, p.get("model"), mirror,
-                             _claim_origin(p, role))], None
+                             _claim_origin(p, role), client_uid=client_uid)], None
         raise HistoryError("unknown_event_type")
     if t == "response_item":
         kind = p.get("type")
@@ -461,7 +490,10 @@ def _codex(frame, dialect):
                 return [], "undisplayed_draft"
             texts = _blocks(p.get("content"), {"input_text"} if role == "user" else {"output_text"})
             _need(_id(p.get("id")), "unproven_context_mirror")
-            return [_message(role, texts, p["id"], at, p.get("model"), True)], None
+            origin = _claim_origin(p, role)
+            if _claim_origin(o, role) == "unverified_owner_relay":
+                origin = "unverified_owner_relay"
+            return [_message(role, texts, p["id"], at, p.get("model"), True, origin)], None
         if kind in ("function_call", "function_call_output"):
             k = "tool_call" if kind == "function_call" else "tool_result"
             _need(_id(p.get("call_id")), "invalid_tool_identity")
@@ -535,14 +567,80 @@ def _parse_observations(entry, frame):
         raise HistoryError("unknown_frame_shape") from None
 
 
-def _identity(entry, frame, obs):
-    native = ["native_id", obs.uid] if obs.uid is not None else ["byte_start", frame.start, frame.prefix]
-    # Same native id in incompatible role/record kind must not silently mask
-    # a conflicting observation. Tool call and result are separate events.
-    kind = "message" if obs.part == "message" else obs.part
+def _stream_key(entry):
     family = "codex-rollout" if entry["dialect"].startswith("codex-") else "claude-code-jsonl"
-    identity = [entry["source_ns"], family, entry["session_stream_id"], [kind, *native]]
-    return _digest(_stable(identity)), identity
+    return entry["source_ns"], family, entry["session_stream_id"]
+
+
+def _identities(entry, frame, obs):
+    # The domain is part of the occurrence identity. A native string
+    # "client:x" cannot collide with a client id "x".
+    keys = []
+    if obs.uid is not None:
+        keys.append(["native_id", obs.uid])
+    if obs.client_uid is not None:
+        keys.append(["client_id", obs.client_uid])
+    if not keys:
+        keys.append(["byte_start", frame.start, frame.prefix])
+    identities = [[*_stream_key(entry), [obs.part, *key]] for key in keys]
+    return [(_digest(_stable(identity)), identity) for identity in identities]
+
+
+def _block(*reasons):
+    return "credential_blocked" if "credential_blocked" in reasons else next(
+        (reason for reason in reasons if reason), None)
+
+
+class _OccurrenceGroups:
+    """Union only native/client aliases co-observed in a valid structured event."""
+
+    def __init__(self):
+        self.parent = {}
+        self.identities = {}
+        self.observations = []
+        self.blocked = []
+
+    def _root(self, key):
+        while self.parent[key] != key:
+            self.parent[key] = self.parent[self.parent[key]]
+            key = self.parent[key]
+        return key
+
+    def add(self, identities, observation=None, blocked=None, *, link=True):
+        for key, identity in identities:
+            self.parent.setdefault(key, key)
+            self.identities[key] = identity
+        first = identities[0][0]
+        if link:
+            for key, _ in identities[1:]:
+                a, b = self._root(first), self._root(key)
+                if a != b:
+                    self.parent[max(a, b)] = min(a, b)
+        if observation is not None:
+            self.observations.append((first, observation))
+        if blocked:
+            # On a malformed envelope its individual valid ids may be
+            # quarantined, but its claimed pairing is not proof of an alias.
+            for key, _ in identities:
+                self.blocked.append((key, blocked))
+
+    def groups(self):
+        groups = {}
+        for key, identity in self.identities.items():
+            group = groups.setdefault(self._root(key), {"aliases": {}, "observations": [], "blocked": None})
+            group["aliases"][key] = identity
+        for key, observation in self.observations:
+            groups[self._root(key)]["observations"].append(observation)
+        for key, blocked in self.blocked:
+            group = groups[self._root(key)]
+            group["blocked"] = _block(group["blocked"], blocked)
+        return groups.values()
+
+
+def _ordered_aliases(group):
+    # Prefer the client id when both domains are structurally linked: this
+    # retains the early legacy submission identity when an item arrives later.
+    return sorted(group["aliases"], key=lambda key: (group["aliases"][key][3][1], key))
 
 
 def _declared_occurrence(entry, frame):
@@ -552,6 +650,7 @@ def _declared_occurrence(entry, frame):
     Do not try to recover one from damaged raw text.
     """
     obj = frame.obj
+    client_uid = None
     if entry["dialect"].startswith("codex-"):
         p = obj.get("payload")
         if type(p) is not dict:
@@ -568,10 +667,8 @@ def _declared_occurrence(entry, frame):
         elif not ((obj.get("type") == "event_msg" and typ in ("user_message", "agent_message"))
                   or (obj.get("type") == "response_item" and typ == "message")):
             return None
-        if typ in ("UserMessage", "user_message") and p.get("client_id") is not None:
-            if not _id(p["client_id"]):
-                return None
-            uid = "client:" + p["client_id"]
+        if typ in ("UserMessage", "user_message") and _id(p.get("client_id")):
+            client_uid = p["client_id"]
     elif obj.get("type") in ("user", "assistant"):
         m = obj.get("message")
         if type(m) is not dict:
@@ -580,9 +677,11 @@ def _declared_occurrence(entry, frame):
         uid = m.get("id") if obj["type"] == "assistant" else obj.get("uuid")
     else:
         return None
-    if not _id(uid):
+    uid = uid if _id(uid) else None
+    if uid is None and client_uid is None:
         return None
-    return _identity(entry, frame, Observation(kind, uid, "unknown", "", None, None))
+    return _identities(entry, frame, Observation(kind, uid, "unknown", "", None, None,
+                                                  client_uid=client_uid))
 
 
 def _parts(text, frame):
@@ -647,7 +746,9 @@ def _claim(value):
 def preview(selection):
     """Return deterministic private preview; never open a database or write files."""
     sources, tombstones, known, prior = _selection(selection)
-    snapshots, isolates, stripped, occurrences, framesets = [], [], [], {}, []
+    snapshots, isolates, stripped, framesets = [], [], [], []
+    occurrences = _OccurrenceGroups()
+    protected_streams, protected_fallback_streams = set(), set()
     total, count_frames = 0, 0
 
     def hold(index, frame, reason):
@@ -675,6 +776,10 @@ def preview(selection):
         frames = _frames(data)
         complete = not any(f.problem for f in frames)
         reason = _session(e, frames)
+        # A valid session header can impose a higher floor on its every
+        # observation. Do not skip it before resolving exact mirror aliases.
+        protection = (_classify(frames[0].obj) if reason is None and e["dialect"].startswith("codex-")
+                      else None)
         selection_id = _digest(_stable([e["source_ns"], e["session_stream_id"], str(path)]))
         old = prior.get(selection_id)
         if old is not None:
@@ -695,9 +800,11 @@ def preview(selection):
                         break
         snap = {"source_index": i, "selection_id": selection_id, "sha256": _digest(data),
                 "bytes": len(data), "complete_jsonl": complete, "complete_event_shapes": shape_complete,
-                "status": "isolated" if reason or not complete else "selected"}
+                "status": "isolated" if reason or protection or not complete else "selected"}
         snapshots.append(snap)
-        framesets.append((i, e, data, frames, snap, reason))
+        framesets.append((i, e, data, frames, snap, reason, protection))
+        if protection:
+            hold(i, None, "session_metadata_protected")
         if reason:
             hold(i, None, reason)
         for f in frames:
@@ -710,11 +817,11 @@ def preview(selection):
 
     # Equal/short streams can be suppressed only after a strict byte and
     # complete-frame prefix check under the same declared native stream.
-    for i, e, data, frames, snap, reason in framesets:
-        if reason or not snap["complete_event_shapes"]:
+    for i, e, data, frames, snap, reason, protection in framesets:
+        if reason or protection or not snap["complete_event_shapes"]:
             continue
-        same = [(j, d, s) for j, other, d, _, s, err in framesets
-                if j != i and not err and s["complete_event_shapes"]
+        same = [(j, d, s) for j, other, d, _, s, err, protected in framesets
+                if j != i and not err and not protected and s["complete_event_shapes"]
                 and all(e[k] == other[k] for k in ("source_ns", "dialect", "session_stream_id"))]
         supersets = [(j, d) for j, d, _ in same if d.startswith(data) and
                      (len(d) > len(data) or (d == data and j < i))]
@@ -726,8 +833,8 @@ def preview(selection):
 
     # Process every complete replica even if prefix/equal; this guarantees a
     # blocked identity in any mirror cannot be washed by selecting another.
-    for i, e, data, frames, snap, reason in framesets:
-        if reason or not snap["complete_jsonl"]:
+    for i, e, data, frames, snap, reason, protection in framesets:
+        if reason or (not snap["complete_jsonl"] and not protection):
             continue
         # A structured assistant fragment grouping not known to be complete is
         # quarantined together rather than guessing how delta/rewrites combine.
@@ -738,23 +845,24 @@ def preview(selection):
                 if f.obj.get("type") == "assistant" and type(m) is dict and _id(m.get("id")):
                     repeats[m["id"]] = repeats.get(m["id"], 0) + 1
         for f in frames:
+            if f.problem:
+                continue
             obj = f.obj
-            problem = _classify(obj)
+            problem = _block(protection, _classify(obj))
             try:
                 obs, discard = _parse_observations(e, f)
             except HistoryError as exc:
-                cause = problem or str(exc)
+                cause = _block(problem, str(exc))
                 hold(i, f, cause)
                 declared = _declared_occurrence(e, f)
                 if declared is not None and cause not in ("unproven_tool_result_mirror", "unproven_mirror"):
-                    oid, identity = declared
-                    if oid in tombstones:
-                        occurrences[oid] = {"state": "cleared"}
-                    else:
-                        group = occurrences.setdefault(oid, {"state": "pending", "identity": identity,
-                                                              "observations": []})
-                        if group.get("blocked") != "credential_blocked":
-                            group["blocked"] = cause
+                    occurrences.add(declared, blocked=cause, link=False)
+                elif protection and str(exc) in ("unproven_context_mirror", "unproven_mirror"):
+                    # This recognized message in a protected replica lacks an
+                    # exact id. Its counterpart cannot be proven distinct
+                    # merely by choosing another copy of the same stream.
+                    protected_streams.add(_stream_key(e))
+                    protected_fallback_streams.add(_stream_key(e))
                 continue
             m = obj.get("message")
             if type(m) is dict and _id(m.get("id")) and repeats.get(m["id"], 0) > 1:
@@ -765,32 +873,53 @@ def preview(selection):
                 else:
                     stripped.append({"source_index": i, "raw_byte_span": [f.start, f.end], "reason": discard})
             for o in obs:
-                problem = problem or _classify(o.original)
-                oid, identity = _identity(e, f, o)
-                # Tombstones before known-identity and duplicate lookups. No
-                # body, original digest, or source hash on a tombstone result.
-                if oid in tombstones:
-                    occurrences[oid] = {"state": "cleared"}
-                    continue
-                group = occurrences.setdefault(oid, {"state": "pending", "identity": identity, "observations": []})
-                if problem:
-                    # Credential refusal has priority over other quarantines.
-                    if group.get("blocked") != "credential_blocked":
-                        group["blocked"] = problem
-                    hold(i, f, problem)
+                obs_problem = _block(problem, _classify(o.original))
+                identities = _identities(e, f, o)
+                if obs_problem:
+                    occurrences.add(identities, blocked=obs_problem)
+                    if protection:
+                        stream = tuple(identities[0][1][:3])
+                        protected_streams.add(stream)
+                        if identities[0][1][3][1] == "byte_start":
+                            protected_fallback_streams.add(stream)
+                    hold(i, f, obs_problem)
                     continue
                 original_hash = _digest(_stable(o.original))
-                group["observations"].append((i, f, o, original_hash))
+                occurrences.add(identities, observation=(i, f, o, original_hash))
 
     records = []
-    for oid, group in sorted(occurrences.items()):
-        if group["state"] == "cleared":
-            records.append({"occurrence_id": oid, "state": "cleared"})
-            continue
+    for group in sorted(occurrences.groups(), key=lambda group: _ordered_aliases(group)[0]):
+        aliases = _ordered_aliases(group)
+        oid = aliases[0]
         choices = group["observations"]
         eligible = [x for x in choices if not x[2].mirror]
         hashes = {x[3] for x in choices}
-        problem = group.get("blocked")
+        problem = group["blocked"]
+        domains = [identity[3][1] for identity in group["aliases"].values()]
+        # A component with more than one distinct id in either domain is
+        # ambiguous, not permission to merge different real occurrences.
+        cleared = [key for key in aliases if key in tombstones]
+        if len(set(domains)) != len(domains):
+            problem = _block(problem, "ambiguous_occurrence_alias")
+            # Only an explicitly cleared id is reported cleared when the
+            # graph itself is ambiguous; all unproven alternatives stay held.
+            records.extend({"occurrence_id": key, "state": "cleared"} for key in cleared)
+            records.extend({"occurrence_id": key, "state": "quarantined", "reason": problem}
+                           for key in aliases if key not in cleared)
+            for i, f, _, _ in choices:
+                hold(i, f, problem)
+            continue
+        # All proven aliases precede known/index lookup and output selection.
+        if cleared:
+            records.append({"occurrence_id": cleared[0], "state": "cleared"})
+            continue
+        identity = group["aliases"][oid]
+        stream = tuple(identity[:3])
+        # A protected replica lacking an exact native/client id cannot be
+        # assumed distinct based on changed offsets or bytes. The ambiguity
+        # is local to that declared stream, never other namespaces/sessions.
+        if stream in protected_fallback_streams or ("byte_start" in domains and stream in protected_streams):
+            problem = _block(problem, "ambiguous_protected_mirror")
         if problem or len(hashes) != 1 or not eligible:
             state = problem or ("occurrence_conflict" if len(hashes) > 1 else "unproven_mirror")
             records.append({"occurrence_id": oid, "state": "quarantined", "reason": state})
@@ -798,13 +927,14 @@ def preview(selection):
                 hold(i, f, state)
             continue
         original_hash = next(iter(hashes))
-        if oid in known:
-            if known[oid] != original_hash:
+        matched_known = [key for key in aliases if key in known]
+        if matched_known:
+            if any(known[key] != original_hash for key in matched_known):
                 records.append({"occurrence_id": oid, "state": "quarantined", "reason": "occurrence_conflict"})
                 for i, f, _, _ in choices:
                     hold(i, f, "occurrence_conflict")
             else:
-                records.append({"occurrence_id": oid, "state": "already_known"})
+                records.append({"occurrence_id": matched_known[0], "state": "already_known"})
             continue
         i, f, o, _ = min(eligible, key=lambda x: (x[1].start, x[1].raw_hash, x[0]))
         cleaned = HOME.sub("<HOME>", o.text)
@@ -819,7 +949,9 @@ def preview(selection):
         origin_claim = ("unverified_owner_relay" if any(
             x[2].origin == "unverified_owner_relay" for x in choices) else o.origin)
         records.append({
-            "occurrence_id": oid, "identity": group["identity"], "state": "candidate",
+            "occurrence_id": oid, "identity": identity, "state": "candidate",
+            "identity_aliases": [{"occurrence_id": key, "identity": group["aliases"][key]}
+                                 for key in aliases],
             "level_floor": "private", "layer": 3, "action_scope": "none", "worker_eligible": False,
             "source_index": i, "observation_count": len(choices), "original_content_sha256": original_hash,
             "representation_kind": "purified" if o.part != "message" or cleaned != o.text else "observed_text",

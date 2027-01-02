@@ -449,6 +449,197 @@ class HistoryIntake(unittest.TestCase):
         self.assertIn("unknown_content_shape", str(result))
         self.assertIn("unknown_display_marker", str(result))
 
+    def test_decoded_tool_json_paths_array_keys_output_and_cross_blocks(self):
+        fictional = "fiction-" + "credential-placeholder"
+        # Each escaped spelling is only present in a synthetic JSON tool
+        # payload; its decoded structure must be screened before folding.
+        high_path = r'{"path":"/home/fiction/\u006dedical/record"}'
+        array_key = r'[{"\u0061pi_key":"' + fictional + '"}]'
+        output_key = r'{"\u0061pi_key":"' + fictional + '"}'
+        split = [{"type": "text", "text": r'[{"\u0061pi_'},
+                 {"type": "text", "text": 'key":"' + fictional + '"}]'}]
+        ordinary = r'{"path":"/home/fiction/notes/a.md"}'
+        self.source("a", [header(),
+            response("function_call", call_id="high-path", name="Read", arguments=high_path),
+            response("function_call", call_id="array-key", name="Read", arguments=array_key),
+            response("function_call_output", call_id="output-key", output=output_key),
+            response("function_call_output", call_id="split-output", output=split),
+            response("function_call", call_id="ordinary", name="Read", arguments=ordinary),
+            response("function_call_output", call_id="ordinary", output="[INFO] fictional text")])
+        result = self.preview()
+        rows = candidates(result)
+        self.assertEqual(len(rows), 2)
+        self.assertNotIn(fictional, str(result))
+        self.assertNotIn("medical", str(result))
+        states = result["manifest"]["occurrences"]
+        self.assertEqual(sum(x.get("reason") == "credential_blocked" for x in states), 3)
+        self.assertEqual(sum(x.get("reason") == "high_sensitive" for x in states), 1)
+        self.assertTrue(all(x["attribution"]["actual_outcome"] == "unknown" for x in rows))
+
+    def test_tool_nested_decoded_fields_and_human_literal_not_guessed(self):
+        fictional = "fiction-" + "credential-placeholder"
+        nested = json.dumps({"output": r'[{"\u0061pi_key":"' + fictional + '"}]'})
+        quote = r'讨论编码文本：{"\u0061pi_key":"synthetic-only-placeholder"}'
+        self.source("a", [header(),
+            response("function_call", call_id="nested", name="Read", arguments=nested),
+            response("function_call_output", call_id="combined-path", output=[
+                {"type":"text","text": "/home/fiction/med"},
+                {"type":"text","text": "ical/record"}]),
+            event("user_message", id="quote", message=quote)])
+        result = self.preview()
+        self.assertEqual([body(x) for x in candidates(result)], [quote])
+        self.assertNotIn(fictional, str(result))
+        self.assertIn("credential_blocked", str(result))
+        self.assertIn("high_sensitive", str(result))
+
+    def test_typed_native_and_client_id_domains_do_not_merge(self):
+        self.source("a", [header(),
+            complete("UserMessage", "client:u1", content=[{"type":"text","text":"同文"}]),
+            complete("UserMessage", "u2", client_id="u1", content=[{"type":"text","text":"同文"}])],
+            dialect="codex-rollout-items-v1")
+        rows = candidates(self.preview())
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(len({r["occurrence_id"] for r in rows}), 2)
+        self.assertEqual(len({r["original_content_sha256"] for r in rows}), 1)
+        self.assertEqual(sorted(len(r["identity_aliases"]) for r in rows), [1,2])
+
+    def test_native_client_alias_coalesces_raw_mirror_and_legacy(self):
+        self.source("a", [header(),
+            complete("UserMessage", "item-1", client_id="client-1", content=[{"type":"text","text":"原话"}]),
+            response("message", role="user", id="item-1", content=[{"type":"input_text","text":"原话"}]),
+            event("user_message", client_id="client-1", message="原话")], dialect="codex-rollout-items-v1")
+        result = self.preview()
+        rows = candidates(result)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["observation_count"], 3)
+        self.assertEqual({x["identity"][3][1] for x in rows[0]["identity_aliases"]},
+                         {"native_id", "client_id"})
+        self.assertFalse(result["manifest"]["isolations"])
+
+    def test_alias_conflicting_raw_mirror_quarantines_entire_occurrence(self):
+        self.source("a", [header(),
+            complete("UserMessage", "item-1", client_id="client-1", content=[{"type":"text","text":"甲"}]),
+            response("message", role="user", id="item-1", content=[{"type":"input_text","text":"乙"}]),
+            event("user_message", client_id="client-1", message="甲")], dialect="codex-rollout-items-v1")
+        result = self.preview()
+        self.assertFalse(candidates(result))
+        self.assertEqual(result["manifest"]["occurrences"][0]["reason"], "occurrence_conflict")
+
+    def test_alias_known_and_tombstone_precedence_each_domain(self):
+        path = self.source("a", [header(), complete("UserMessage", "n1", client_id="c1",
+                    content=[{"type":"text","text":"待清正文"}])], dialect="codex-rollout-items-v1")
+        row = candidates(self.preview())[0]
+        alias = {x["identity"][3][1]: x["occurrence_id"] for x in row["identity_aliases"]}
+        self.selection["known_occurrences"][alias["native_id"]] = row["original_content_sha256"]
+        known = self.preview()["manifest"]["occurrences"]
+        self.assertEqual(known, [{"occurrence_id": alias["native_id"], "state": "already_known"}])
+        # Any known alias disagreement blocks.
+        self.selection["known_occurrences"][alias["client_id"]] = "0" * 64
+        self.assertEqual(self.preview()["manifest"]["occurrences"][0]["reason"], "occurrence_conflict")
+        path.write_bytes(line(header())+line(complete("UserMessage","n1",client_id="c1",
+                             content=[{"type":"text","text":"已异文"}])))
+        for identity in alias.values():
+            self.selection["tombstones"] = [identity]
+            result = self.preview()
+            self.assertEqual(result["manifest"]["occurrences"],
+                             [{"occurrence_id":identity, "state":"cleared"}])
+            self.assertNotIn("已异文", str(result))
+
+    def test_alias_ambiguous_many_to_one_quarantines_not_merges(self):
+        self.source("a", [header(),
+            complete("UserMessage", "native-a", client_id="same-client", content=[{"type":"text","text":"同文"}]),
+            complete("UserMessage", "native-b", client_id="same-client", content=[{"type":"text","text":"同文"}])],
+            dialect="codex-rollout-items-v1")
+        result = self.preview()
+        self.assertFalse(candidates(result))
+        self.assertEqual({x["reason"] for x in result["manifest"]["occurrences"]},
+                         {"ambiguous_occurrence_alias"})
+
+    def test_protected_header_exact_mirror_and_unrelated_source(self):
+        self.source("clean", [header(), event("user_message", id="u1", message="共用正文"),
+            event("user_message", id="u2", message="独立真实轮次")])
+        self.source("protected-copy", [header(cwd="/home/fiction/restricted/work"),
+            event("user_message", id="u1", message="共用正文")])
+        self.source("separate", [header(), event("user_message", id="u1", message="另一独立来源")],
+                    ns="separate-archive")
+        result = self.preview()
+        self.assertEqual({body(x) for x in candidates(result)}, {"独立真实轮次", "另一独立来源"})
+        self.assertNotIn("共用正文", str(result))
+        self.assertIn("session_metadata_protected", str(result))
+        self.assertIn("high_sensitive", {x.get("reason") for x in result["manifest"]["occurrences"]})
+
+    def test_protected_header_shared_alias_blocks_raw_clean_mirror(self):
+        self.source("a", [header(), complete("UserMessage", "item-1", client_id="client-1",
+                    content=[{"type":"text","text":"共用正文"}])], dialect="codex-rollout-items-v1")
+        self.source("b", [header(cwd="/home/fiction/restricted/work"),
+            response("message", id="item-1", role="user",
+                     content=[{"type":"input_text","text":"共用正文"}])], dialect="codex-rollout-items-v1")
+        result = self.preview()
+        self.assertFalse(candidates(result))
+        self.assertNotIn("共用正文", str(result))
+
+    def test_protected_header_no_native_identity_holds_ambiguous_stream_only(self):
+        self.source("a", [header(), event("user_message", message="字节定位歧义")])
+        self.source("b", [header(cwd="/home/fiction/restricted/work"),
+                    event("user_message", message="字节定位歧义")])
+        self.source("separate", [header(), event("user_message", message="别源正常")],
+                    ns="separate-archive")
+        result = self.preview()
+        self.assertEqual([body(x) for x in candidates(result)], ["别源正常"])
+        self.assertIn("ambiguous_protected_mirror", str(result))
+        self.assertNotIn("字节定位歧义", str(result))
+
+    def test_shared_raw_mirror_retains_explicit_relay_claim(self):
+        self.source("a", [header(),
+            complete("UserMessage","n1",client_id="c1",content=[{"type":"text","text":"委托"}]),
+            response("message",role="user",id="n1",parent_agent_id="other-agent",
+                     content=[{"type":"input_text","text":"委托"}])], dialect="codex-rollout-items-v1")
+        rows = candidates(self.preview())
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["attribution"]["origin_claim"], "unverified_owner_relay")
+        self.assertEqual(rows[0]["attribution"]["speaker_proof"], "unverified")
+        self.assertEqual(rows[0]["attribution"]["authorization_proof"], "unknown")
+        self.assertEqual(rows[0]["action_scope"], "none")
+
+    def test_encoded_tool_block_array_requires_full_decode(self):
+        fictional = "fiction-" + "credential-placeholder"
+        output = json.dumps([{"type": "text", "text": r'{"\u0061pi_'},
+                             {"type": "text", "text": 'key":"' + fictional + '"}'}])
+        self.source("a", [header(),
+            response("function_call_output", call_id="json-blocks", output=output),
+            response("function_call_output", call_id="ordinary",
+                output=json.dumps([{"type":"text","text":"普通输出"}]))])
+        result = self.preview()
+        self.assertEqual(len(candidates(result)), 1)
+        self.assertIn("credential_blocked", str(result))
+        self.assertNotIn(fictional, str(result))
+
+    def test_protected_unidentified_context_does_not_promote_clear_copy(self):
+        self.source("a", [header(), event("user_message", id="u1", message="会话内歧义")])
+        self.source("b", [header(cwd="/home/fiction/restricted/work"),
+            response("message", role="user", content=[{"type":"input_text","text":"会话内歧义"}])])
+        self.source("separate", [header(), event("user_message", id="u1", message="别源可核")],
+                    ns="separate-archive")
+        result = self.preview()
+        self.assertEqual([body(x) for x in candidates(result)], ["别源可核"])
+        self.assertIn("ambiguous_protected_mirror", str(result))
+        self.assertNotIn("会话内歧义", str(result))
+
+    def test_ambiguous_alias_with_tombstone_does_not_recreate_text(self):
+        path = self.source("a", [header(),
+            complete("UserMessage","n1",client_id="c1",content=[{"type":"text","text":"已清原话"}])],
+            dialect="codex-rollout-items-v1")
+        row = candidates(self.preview())[0]
+        client = next(x["occurrence_id"] for x in row["identity_aliases"] if x["identity"][3][1]=="client_id")
+        self.selection["tombstones"] = [client]
+        with path.open("ab") as f:
+            f.write(line(complete("UserMessage","n2",client_id="c1",content=[{"type":"text","text":"另一声明"}])))
+        result = self.preview()
+        self.assertFalse(candidates(result))
+        self.assertIn({"occurrence_id":client,"state":"cleared"}, result["manifest"]["occurrences"])
+        self.assertNotIn("已清原话", str(result))
+        self.assertNotIn("另一声明", str(result))
+
     def test_actual_source_cli_no_output_after_stale_snapshot(self):
         path = self.source("a", [header(), event("user_message", message="测试")])
         sel = self.root/"selection.json"
