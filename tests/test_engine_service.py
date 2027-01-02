@@ -1031,6 +1031,22 @@ class EngineServiceTests(unittest.TestCase):
         self.assertEqual(sum(item["text"] == "Fictional repeated normal input"
                              for item in book.raw.values()), 2)
 
+    def test_ordinary_resume_and_fork_retain_existing_startup_contract(self):
+        # The new source-continuity guard is confined to controlled mode.
+        register_binding(self.workspace.root, binding_id="demo-codex", host="codex",
+                         scope="unit", read_enabled=False, auto_capture=True)
+        engine = self._runtime()
+        for source in ("resume", "fork"):
+            with self.subTest(source=source):
+                native = "fictional-" + source
+                self.assertEqual(engine.dispatch({"op": "session_start", "binding": "demo-codex", "day": DAY,
+                    "event": {"hook_event_name": "SessionStart", "source": source, "session_id": native}}),
+                    {"status": "ready"})
+                self.assertEqual(engine.dispatch({"op": "capture", "binding": "demo-codex", "day": DAY,
+                    "event": {"hook_event_name": "UserPromptSubmit", "session_id": native,
+                              "turn_id": "turn-"+source, "prompt": "Fictional ordinary input."}})["status"], "received")
+        self.assertEqual(len(self.workspace.broker.stores["private"].read().raw), 2)
+
     def test_registered_startup_resolves_only_current_ordinary_persona_metadata(self):
         from memorystrata import persona
 
@@ -1214,7 +1230,7 @@ def _controlled_native_config():
     cfg = default_config("unit")
     rows = []
     for ident, host in (("fictional-native", "codex"), ("fictional-peer", "codex"),
-                        ("fictional-reader", "codex")):
+                        ("fictional-reader", "codex"), ("fictional-claude", "claude-code")):
         rows.append({"id": ident, "host": host, "profile": "local", "scope": "unit",
                      "device_id": "node-fixture", "principal_id": "workstation-fixture",
                      "tier_id": "private", "route": _local_route(ident).record()})
@@ -1240,13 +1256,15 @@ class ControlledNativeEngineTests(unittest.TestCase):
             self.assertEqual(register_binding(self.workspace.root, binding_id=key, host="codex",
                                               scope="unit", read_enabled=key == "fictional-reader", auto_capture=True),
                              {"status": "ready"})
+        self.assertEqual(register_binding(self.workspace.root, binding_id="fictional-claude", host="claude-code",
+                                          scope="unit", read_enabled=False, auto_capture=True), {"status":"ready"})
         _, digest = _program()
         self.engine = EngineRuntime(self.workspace.root, program_digest=digest)
         self.addCleanup(self.engine.close)
 
-    def startup(self, key="fictional-native", session="fictional-session"):
+    def startup(self, key="fictional-native", session="fictional-session", source="startup"):
         return {"op": "session_start", "binding": key, "day": DAY,
-                "event": {"hook_event_name": "SessionStart", "source": "startup", "session_id": session}}
+                "event": {"hook_event_name": "SessionStart", "source": source, "session_id": session}}
 
     def capture(self, turn, session="fictional-session", key="fictional-native"):
         return {"op": "capture", "binding": key, "day": DAY,
@@ -1316,6 +1334,100 @@ class ControlledNativeEngineTests(unittest.TestCase):
         self.assertIs(engine._sessions[pair], owned)
         self.assertEqual(engine._sessions[pair].client.session._security_binding.binding_id, pair[0])
         self.assertFalse(engine._retired)
+
+    def test_controlled_native_resume_preserves_same_actual_source_closure(self):
+        engine = self.engine
+        self.assertEqual(engine.dispatch(self.startup()), {"status":"ready"})
+        key = ("fictional-native", "fictional-session")
+        owned = engine._sessions[key]
+        first = engine.dispatch(self.capture("first"))
+        self.assertEqual(first["status"], "received")
+        with patch.object(engine, "_open", wraps=engine._open) as open_session:
+            self.assertEqual(engine.dispatch(self.startup(source="resume")), {"status":"ready"})
+            # A continuation callback naming this same established window
+            # may only use its still-live Client, never fork or reopen it.
+            self.assertEqual(engine.dispatch(self.startup(source="fork")), {"status":"ready"})
+            # A different native fork ID lacks a live closure. It does not
+            # disturb this already complete window or become a new writer.
+            self.assertEqual(engine.dispatch(self.startup(session="fictional-fork", source="fork")),
+                             {"status":"session_refresh_required"})
+            open_session.assert_not_called()
+        self.assertIs(engine._sessions[key], owned)
+        self.assertNotIn((key[0], "fictional-fork"), engine._sessions)
+        self.assertEqual(engine.dispatch(self.capture("fork", session="fictional-fork")),
+                         {"status":"session_refresh_required"})
+        second = engine.dispatch(self.capture("second"))
+        self.assertEqual(second["status"], "received")
+        admission = self.book().events[second["receipt"]]["admission"]
+        for group in ("C", "K_c", "K_i"):
+            self.assertEqual(admission[group], [first["receipt"]])
+
+    def test_controlled_native_restart_cannot_create_clean_resume_or_fork(self):
+        engine = self.engine
+        self.assertEqual(engine.dispatch(self.startup()), {"status":"ready"})
+        first = engine.dispatch(self.capture("before-restart"))
+        self.assertEqual(first["status"], "received")
+        prior = self.book()
+        engine.close()
+        _, digest = _program()
+        fresh = EngineRuntime(self.workspace.root, program_digest=digest)
+        self.addCleanup(fresh.close)
+        self.assertFalse(fresh._sessions)
+        self.assertFalse(fresh._retired)
+        with patch.object(fresh, "_open", wraps=fresh._open) as open_session:
+            for source, native in (("resume", "fictional-session"), ("fork", "fictional-unknown-parent")):
+                with self.subTest(source=source):
+                    self.assertEqual(fresh.dispatch(self.startup(session=native, source=source)),
+                                     {"status":"session_refresh_required"})
+                    self.assertEqual(fresh.dispatch(self.capture("after-restart", session=native)),
+                                     {"status":"session_refresh_required"})
+            open_session.assert_not_called()
+        self.assertFalse(fresh._sessions)
+        self.assertEqual(self.book().version, prior.version)
+        self.assertEqual(self.book().events[first["receipt"]], prior.events[first["receipt"]])
+        # Established new-window callbacks still work with their own native IDs.
+        for source in ("startup", "clear"):
+            self.assertEqual(fresh.dispatch(self.startup(session="new-"+source, source=source)), {"status":"ready"})
+        new = fresh.dispatch(self.capture("new", session="new-clear"))
+        self.assertEqual(new["status"], "received")
+        self.assertEqual(self.book().events[new["receipt"]]["admission"]["C"], [])
+        self.assertEqual(len(self.book().raw), len(prior.raw)+1)
+
+    def test_controlled_claude_source_continuity_at_native_entry(self):
+        engine = self.engine
+        pair = ("fictional-claude", "claude-fictional-session")
+        for source in ("resume", "fork"):
+            self.assertEqual(engine.dispatch(self.startup(*pair, source=source)),
+                             {"status":"session_refresh_required"})
+        self.assertEqual(engine.dispatch(self.startup(*pair, source="clear")), {"status":"ready"})
+        owned = engine._sessions[pair]
+        self.assertEqual(engine.dispatch(self.startup(*pair, source="resume")), {"status":"ready"})
+        self.assertIs(engine._sessions[pair], owned)
+        frame = {"op":"capture", "binding":pair[0], "day":DAY,
+                 "event":{"hook_event_name":"UserPromptSubmit", "session_id":pair[1],
+                          "prompt_id":"12345678-1234-4234-9234-123456789abc", "prompt":"Fictional input."}}
+        self.assertEqual(engine.dispatch(frame)["status"], "received")
+        self.assertEqual(len(self.book().raw), 1)
+
+    def test_controlled_native_expired_resume_and_fork_do_not_renew(self):
+        from memorystrata import local_engine
+        engine = self.engine
+        clock = [1000.0]
+        with patch.object(local_engine, "monotonic", side_effect=lambda: clock[0]):
+            self.assertEqual(engine.dispatch(self.startup()), {"status":"ready"})
+            owned = engine._sessions[("fictional-native", "fictional-session")]
+            clock[0] += 301
+            with patch.object(engine, "_open", wraps=engine._open) as open_session:
+                for source in ("resume", "fork"):
+                    self.assertEqual(engine.dispatch(self.startup(source=source)),
+                                     {"status":"session_refresh_required"})
+                open_session.assert_not_called()
+            self.assertFalse(engine._sessions)
+            self.assertNotIn(owned.token, engine.core._bindings)
+            self.assertIsNone(engine._retired[("fictional-native", "fictional-session")].natural)
+            self.assertEqual(engine.dispatch(self.capture("after-expiry")),
+                             {"status":"session_refresh_required"})
+        self.assertEqual(self.book().version, 0)
 
     def test_controlled_native_fifo_without_nested_workspace_expiry(self):
         from contextlib import contextmanager

@@ -608,6 +608,15 @@ class EngineRuntime:
                 return DENIED.copy()
             pair = (key, native_id)
             owned = self._sessions.get(pair)
+            if (self.workspace.security_enabled and rec["host"] in ("codex", "claude-code")
+                    and event.get("source") in ("resume", "fork")):
+                # A native continuation is not a new clean context. A fresh
+                # process/retired/other native window has no proof of all old
+                # read and control sources. Only the exact, still-owned live
+                # Client retains its complete observation closure; the native
+                # callback label or ledger's after chain cannot reconstruct it.
+                if owned is None or owned.record != rec or not self.core.session_active(owned.token):
+                    return REFRESH_REQUIRED.copy()
             if owned is None:
                 if pair in self._retired:
                     owned = self._renew_read(key, rec, native_id)

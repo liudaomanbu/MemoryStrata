@@ -388,13 +388,14 @@ def _navigation_reply(host, kind, reply):
 
 
 def _capture_reply(reply):
-    if reply["status"] == "received":
-        # Only the engine can know the real published receipt. Never pass
+    if reply["status"] in ("received", "already_recorded"):
+        # Both are actual authority receipts; only the engine can know
+        # whether a write was new or an exact earlier publication. Never pass
         # that internal ID, the original, or an arbitrary dict to the hook.
         receipt = reply.get("receipt")
         require(type(receipt) is str and re.fullmatch(r"r-[0-9a-f]{52}", receipt),
                 "publication was not confirmed")
-        return {"status": "received"}
+        return {"status": reply["status"]}
     return _state(reply)
 
 
@@ -449,7 +450,7 @@ def _hook(args, stream):
     reply = _request(args.home, body, start=True)
     if kind == "input":
         checked = _capture_reply(reply)
-        if checked["status"] == "received":
+        if checked["status"] in ("received", "already_recorded"):
             return harness_plugins.encode_capture_success(args.host)
         return checked
     return _navigation_reply(args.host, kind, reply)
