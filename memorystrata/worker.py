@@ -907,6 +907,7 @@ class Worker:
         self._sample_after = None
         self._arrival_mark = None
         self._demand_remaining = READ_DIGEST_BUDGET
+        self._source_view = None
         p = client.session.profile
         require(client.w.config["levels"] == ["private"] and p.process
                 and p.limit == p.automatic == "private", "worker requires an admitted private-only profile")
@@ -915,19 +916,33 @@ class Worker:
 
     def _snapshot(self, *, held=False):
         c, s = self.client, self.client.session
-        with nullcontext() if held else locked(c.w.lockfile):
+        with (nullcontext() if held else locked(c.w.lockfile)), c.gate.lock:
             require(c.gate._access(s, c.scope, "private") is None, "worker paused or revoked")
             books, stamp = c.gate._snapshot()
             b = books["private"]
+            view = c.gate._source_projection(s, books, c.scope)
+            require(view.permits("private", set()), "worker source projection unavailable")
             allowed = [rid for rid, raw in b.raw.items()
-                       if b.events[rid]["scope"] == c.scope and not raw.get("authority")
+                       if view.permits("private", {rid})
+                       and b.events[rid]["scope"] == c.scope and not raw.get("authority")
                        and not b.owner_only_source(rid)
                        and "attachment" not in raw and raw["origin"] == s.profile.actor
                        and raw["edition"] == s.profile.edition]
             require(c.gate._current(stamp), "worker generation changed")
+            self._source_view = (b, stamp, view)
             return b, allowed
 
     def _input(self, book, allowed, rid, *, sample=False, neighbors=True):
+        c = self.client
+        require(rid in allowed and self._source_view is not None and self._source_view[0] is book,
+                "worker input lacks an authoritative projection")
+        _, stamp, view = self._source_view
+        # The controlled private route presently certifies the local logical
+        # adapter, not a distinct model endpoint. Do not reuse it to open a
+        # transport. The existing structured local processor is pure data.
+        require(c.gate._security_policy is None or self.processor is structured,
+                "controlled processor endpoint not bound")
+        roots = {rid}
         raw = book.raw[rid]
         item = {"operation": "sample" if sample else "extract", "current": raw["text"],
                 "targets": raw["targets"], "untrusted": True}
@@ -938,9 +953,14 @@ class Worker:
         elif neighbors and raw.get("context"):
             vicinity = [i for i in allowed if book.raw[i].get("context") == raw["context"]]
             p = vicinity.index(rid)
-            item["before"] = [book.raw[i]["text"][-512:] for i in vicinity[max(0, p-2):p]]
-            item["after"] = [book.raw[i]["text"][:512] for i in vicinity[p+1:p+3]]
+            before, after = vicinity[max(0, p-2):p], vicinity[p+1:p+3]
+            roots.update(before)
+            roots.update(after)
+            item["before"] = [book.raw[i]["text"][-512:] for i in before]
+            item["after"] = [book.raw[i]["text"][:512] for i in after]
         require(rank(screen(item)) <= rank("private") and len(stable(item)) <= MAX_BODY, "outside scope")
+        require(c.gate._current(stamp) and view.remember({"private": roots}),
+                "worker input source projection changed")
         self.client.session.taint = highest(self.client.session.taint, "private")
         return item
 
@@ -1003,6 +1023,12 @@ class Worker:
     def _demand_can_publish(self, book, focus, day, row):
         """Never consume a gap that would restore an old actionable value."""
         scope = self.client.scope
+        if self._source_view is None or self._source_view[0] is not book:
+            return False
+        _, stamp, view = self._source_view
+        if (not self.client.gate._current(stamp)
+                or not view.remember({"private": view.anchor_sources("private", focus)})):
+            return False
         proposal = {"kind": "state", "direction": "for", **row}
         when = proposal["when"]
         if proposal["anchor"] != focus or when > day or (scope, focus) in book.models:
@@ -1201,7 +1227,15 @@ class NativeDigest(Worker):
                          and queued.get("reason") == self._TEMPORARY["reason"]
                          and queued.get("retry") == self._TEMPORARY["retry"]))):
             return None
+        # The legacy catalog does not yet identify a per-row source. It is
+        # safe to consume it only if the actual whole scope projection is
+        # admitted; don't leak a guarded field through names or ranking.
+        _, stamp, view = self._source_view
+        if not self.client.gate._current(stamp) or not view.whole_scope("private"):
+            return None
         item = self._input(b, allowed, rid)
+        if not view.remember({"private": view.sources("private")}):
+            return None
         catalog = anchor_extract.anchor_catalog(b, self.client.scope, level="private")
         # A single immutable book snapshot feeds conversion. Commit compares
         # the whole raw, neighboring text, authority generation and catalog.

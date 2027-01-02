@@ -108,6 +108,111 @@ class Session:
         return "th-" + sha(self.nonce.encode())[:16]
 
 
+class _SourceProjection:
+    """Request-local eligibility over the one authoritative, unfiltered Book.
+
+    This is an index of permitted source IDs, not a second ledger nor a
+    truncated replay. In particular, a hidden newer value must not be
+    replaced with an older visible value. History may select an accepted
+    cutoff, but the policy and governance checks always use the full head.
+    """
+
+    def __init__(self, gate, session, scope, books, current=None):
+        self.gate, self.session, self.scope = gate, session, scope
+        self.books = books
+        self.current = books if current is None else current
+        self._indices = {}
+
+    def sources(self, level):
+        b = self.books[level]
+        return {rid for rid in b.raw if b.events[rid]["scope"] == self.scope}
+
+    def anchor_sources(self, level, anchor):
+        b = self.books[level]
+        # The decision is affected by earlier/corrected claims and unresolved
+        # originals, including pending originals without declared anchors.
+        # Never select only the surviving value and omit a hidden influence.
+        roots = {c["receipt"] for key, claims in b.by_key.items()
+                 if key[:2] == (self.scope, anchor) for c in claims}
+        roots.update(r for r in b.queue
+                     if b.events[r]["scope"] == self.scope and
+                     (not b.raw[r]["targets"] or anchor in b.raw[r]["targets"]))
+        # A derived owner-dated source retains its actual original dependency.
+        todo = list(roots)
+        while todo:
+            rid = todo.pop()
+            parent = b.raw.get(rid, {}).get("owner_source")
+            if parent and parent not in roots:
+                roots.add(parent)
+                todo.append(parent)
+        return roots
+
+    def permits(self, level, receipts, *, payload=""):
+        try:
+            g, s, scope = self.gate, self.session, self.scope
+            roots = set(receipts)
+            b, full = self.books[level], self.current[level]
+            if g._access(s, scope, level) or any(
+                    rid not in b.raw or rid not in full.raw or
+                    b.events[rid]["scope"] != scope or full.events[rid] != b.events[rid]
+                    for rid in roots):
+                return False
+            if g._security_policy is None:
+                # The ordinary existing product paths keep their original
+                # behavior. New security-labelled inputs must not silently
+                # fall back to scalar policy if no current policy is loaded.
+                return not any("admission" in full.events[r] for r in roots)
+            binding = g._security_local_scope(s, scope, assigning=False)
+            if level != "private" or next(reversed(full.security_history.governance),
+                                            binding.policy_epoch) != binding.governance_frontier:
+                return False
+            if level not in self._indices:
+                self._indices[level] = full.security_history.view(
+                    accepted=full.version, governance=full.version)
+            index = self._indices[level]
+            # Actual source IDs only. The already-seen free reasoning window
+            # remains in both secrecy and potential control dependencies.
+            window = roots | s._security_seen
+            closure = {"C": sorted(window), "K_c": sorted(window), "K_i": sorted(window)}
+            return route_allowed(g._security_policy, binding.route,
+                                 own_tier=binding.tier_id, payload=payload,
+                                 sources=index, source_closure=closure,
+                                 live=True, evidence_ok=True, authority_ok=True, sink="sink-0",
+                                 protection_by_partition=g._security_protection, assigning=False)
+        except (Invalid, KeyError, TypeError, AttributeError, OSError):
+            return False
+
+    def for_anchor(self, levels, anchor):
+        return {l: self.anchor_sources(l, anchor) for l in levels}
+
+    def allows(self, by_level):
+        return all(self.permits(l, roots) for l, roots in by_level.items())
+
+    def remember(self, by_level):
+        # Caller has checked the actual latest authority and returned only
+        # this selection. Never let a caller-supplied receipt ID mint a grant.
+        if not self.allows(by_level):
+            return False
+        if self.gate._security_policy is not None:
+            for roots in by_level.values():
+                self.session._security_seen.update(roots)
+        return True
+
+    def whole_scope(self, level):
+        return self.permits(level, self.sources(level))
+
+    def task_allowed(self, level, task):
+        # These existing task events do not yet carry stable logical tier and
+        # source metadata. In a controlled configuration do not infer it from
+        # a physical partition or title. Ordinary non-security workspaces
+        # retain their current behavior and dependency checks.
+        if self.gate._security_policy is not None:
+            return False
+        return all(self.permits(level, self.anchor_sources(level, anchor))
+                   for anchor in task["requirements"])
+
+
+
 class Broker:
     """One serialized broker per workspace. Acquire a fresh head at each use."""
 
@@ -294,13 +399,19 @@ class Broker:
                 levels.add(level)
         return sorted(levels, key=rank)
 
-    def _resolve(self, session, books, scope, anchor, valid_at):
+    def _source_projection(self, session, books, scope, *, current=None):
+        return _SourceProjection(self, session, scope, books, current)
+
+    def _resolve(self, session, books, scope, anchor, valid_at, *, projection=None):
         needed = self._route(books, scope, anchor)
         level = needed[-1]
         for item in reversed(needed):
             denied = self._access(session, scope, item)
             if denied:
                 return denied, None
+        view = projection if projection is not None else self._source_projection(session, books, scope)
+        if not view.allows(view.for_anchor(needed, anchor)):
+            return DENIED.copy(), None
         candidates = []
         for item in needed:
             b = books[item]
@@ -347,7 +458,7 @@ class Broker:
         # its exact pinned on-disk tar bytes must still be verified each time.
         preloaded, fingerprint = None, None
         key = (scope, anchor, valid_at)
-        if (known_at is None and self.stores.keys() == {"private"}
+        if (known_at is None and self._security_policy is None and self.stores.keys() == {"private"}
                 and self.defaults[scope] == "private" and not self._access(session, scope, "private")):
             oid, raw = self._archive("private")
             preloaded = {"private": (oid, raw)}
@@ -355,10 +466,17 @@ class Broker:
                 fingerprint = (self.policy, session.profile, oid, sha(raw), tuple(sorted(self.floors.items())))
                 saved = session.direct_reads.get(key)
                 if saved and saved[0] == fingerprint:
-                    return deepcopy(saved[1]), "private", {"private": oid}
+                    return deepcopy(saved[1]), "private", {"private": oid}, None
                 session.direct_reads.pop(key, None)
         books, stamp = self._snapshot(known_at, preloaded=preloaded)
-        result, level = self._resolve(session, books, scope, anchor, valid_at)
+        full = None
+        if known_at is not None and self._security_policy is not None:
+            full, latest = self._snapshot()
+            if stamp != latest:
+                return PENDING.copy(), None, stamp, None
+        view = self._source_projection(session, books, scope, current=full)
+        roots = view.for_anchor(self._route(books, scope, anchor), anchor)
+        result, level = self._resolve(session, books, scope, anchor, valid_at, projection=view)
         if (fingerprint is not None and level == "private" and result["status"] == "ready"
                 and len(stable(result)) <= MAX_DIRECT_BYTES and rank(screen(result)) <= rank(level)
                 and self._current(stamp)
@@ -366,16 +484,20 @@ class Broker:
             if len(session.direct_reads) >= MAX_DIRECT_ENTRIES:
                 session.direct_reads.pop(next(iter(session.direct_reads)))
             session.direct_reads[key] = (fingerprint, deepcopy(result))
-        return result, level, stamp
+        return result, level, stamp, (view, roots)
 
     def read(self, session, scope, anchor, valid_at, *, known_at=None):
         with self.lock:
             if not name(scope) or not name(anchor) or not effective_time(valid_at) or not self._live(session, scope):
                 return DENIED.copy()
             try:
-                result, level, stamp = self._direct_view(session, scope, anchor, valid_at, known_at)
+                result, level, stamp, delivery = self._direct_view(session, scope, anchor, valid_at, known_at)
                 if not self._current(stamp) or not self._live(session, scope):
                     return PENDING.copy()
+                if level and result["status"] in ("ready", "disputed", "absent"):
+                    require(rank(screen(result)) <= rank(level), "classification mismatch")
+                    if delivery is not None and not delivery[0].remember(delivery[1]):
+                        return DENIED.copy()
                 if level and result["status"] in ("ready", "disputed"):
                     require(rank(screen(result)) <= rank(level), "classification mismatch")
                     session.taint = highest(session.taint, level)
@@ -408,7 +530,7 @@ class Broker:
             if date_used != valid_at:
                 return PENDING.copy()
             try:
-                fresh, _, now = self._direct_view(session, scope, anchor, valid_at)
+                fresh, _, now, _ = self._direct_view(session, scope, anchor, valid_at)
                 if now != stamp or not self._current(now):
                     return PENDING.copy()
                 if fresh["status"] != "ready":
@@ -436,10 +558,15 @@ class Broker:
                 if (receipt not in b.raw or b.events[receipt]["scope"] != scope
                         or b.owner_only_source(receipt)):
                     return DENIED.copy()
+                view = self._source_projection(session, books, scope)
+                if not view.permits(level, {receipt}):
+                    return DENIED.copy()
                 data = b.raw[receipt]["text"]
                 require(rank(screen(data)) <= rank(level), "unsafe source")
                 if not self._current(stamp) or not self._live(session, scope):
                     return PENDING.copy()
+                if not view.remember({level: {receipt}}):
+                    return DENIED.copy()
                 session.taint = highest(session.taint, level)
                 return {"status": "ready", "text": data, "untrusted": True}
             except (OSError, Invalid):

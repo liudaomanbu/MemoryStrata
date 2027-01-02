@@ -393,3 +393,76 @@ class WorkspaceLocalBinding(unittest.TestCase):
         self.assertEqual(w.broker._observe_controlled_local(bound, "unit", "fixture-occurrence", "fictional text"),
                          {"status": "already_recorded", "receipt": receipt})
         self.assertEqual(store.read().version, 2)
+
+    @unittest.skipUnless(which("git"), "git is required")
+    def test_source_projection_keeps_unverified_material_and_blocks_mismatched_route(self):
+        from memorystrata.book import Book
+        from memorystrata.workspace import Workspace
+        root = Path(self.enterContext(TemporaryDirectory()))
+        w = Workspace.create(root/"fixture", self.config(), device_id="node-fixture")
+        bound = w._issue_local_bound("local", "unit")
+        # An in-memory replay fixture, no source is written or permission
+        # issued by these invented fields. All four claims are unverified.
+        book = Book()
+        for ident, tier, target in (("visible", "private", "independent"),
+                                    ("older", "private", "shared"),
+                                    ("hidden", "mentionable", "shared")):
+            meta = admission(book.version+1, ident)
+            meta["tier_id"] = tier
+            meta["proof"] = dict.fromkeys(OBS, "unverified")
+            book.accept(event(ident, "capture", {
+                "origin": "local", "edition": "default", "text": "ordinary fictional material",
+                "targets": [target]}, admission=meta))
+        originals = deepcopy(book.events)
+        gate = w.broker
+        books = {"private": book}
+        view = gate._source_projection(bound, books, "unit")
+        self.assertTrue(view.permits("private", {"visible"}))
+        self.assertTrue(view.permits("private", {"older"}))
+        self.assertFalse(view.permits("private", {"hidden"}))
+        # Do not drop the hidden newer/pending influence and use older.
+        self.assertEqual(view.anchor_sources("private", "shared"), {"older", "hidden"})
+        self.assertEqual(gate._resolve(bound, books, "unit", "shared", "2031-05-02")[0],
+                         {"status": "denied"})
+        self.assertEqual(gate._resolve(bound, books, "unit", "independent", "2031-05-02")[0],
+                         {"status": "pending"})
+        self.assertFalse(view.whole_scope("private"))
+        self.assertTrue(view.remember({"private": {"visible"}}))
+        self.assertEqual(bound._security_seen, {"visible"})
+        self.assertFalse(view.remember({"private": {"hidden"}}))
+        self.assertEqual(book.events, originals)
+        self.assertEqual(set(book.raw), {"visible", "older", "hidden"})
+        self.assertEqual(w.broker.stores["private"].read().version, 0)
+
+    @unittest.skipUnless(which("git"), "git is required")
+    def test_unbound_client_cannot_read_controlled_projection_as_ordinary(self):
+        from memorystrata.client import Client
+        from memorystrata.workspace import Workspace
+        from memorystrata.worker import Worker
+        root = Path(self.enterContext(TemporaryDirectory()))
+        w = Workspace.create(root/"fixture", self.config(), device_id="node-fixture")
+        c = Client(w, "unit")
+        self.addCleanup(c.close)
+        # Existing ordinary wire profile selection is not a controlled
+        # binding. Use fictional current material; do not exercise a native
+        # owner control plane, model, governance operation or external host.
+        raw = c.call({"action": "capture", "id": "fictional", "text": "ordinary sample"})
+        self.assertEqual(raw["status"], "received")
+        for request in (
+            {"action": "pending", "level": "private"},
+            {"action": "start", "day": "2031-05-02"},
+            {"action": "recall", "day": "2031-05-02"},
+            {"action": "read", "anchor": "example", "day": "2031-05-02"},
+            {"action": "reflect", "anchors": ["example"], "day": "2031-05-02"},
+        ):
+            self.assertEqual(c.call(request), {"status": "denied"})
+        health = c.call({"action": "health", "level": "private", "reference_day": "2031-05-02",
+                         "candidate_age_days": 4})
+        self.assertEqual(health, {"status": "unverified"})
+        self.assertEqual(c.call({"action": "triage", "level": "private", "cap": 1}),
+                         {"status": "unverified"})
+        # In the configured but not-yet-integrated controlled workspace the
+        # ordinary structured processor cannot receive unbound material.
+        with self.assertRaises(Invalid):
+            Worker(c)._snapshot()
+        self.assertEqual(w.broker.stores["private"].read().version, 1)

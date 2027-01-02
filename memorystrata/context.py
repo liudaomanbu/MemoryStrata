@@ -178,9 +178,14 @@ def startup(client, day, *, required=(), lines=8, budget=4096, task=None, task_m
     proof = {}
     policy, floors = g.policy, g.floors.copy()
     books, heads = g._snapshot(proof=proof)
+    projection = g._source_projection(s, books, scope)
+    if g._security_policy is not None and not projection.permits(g.defaults[scope], set()):
+        return DENIED.copy()
+    consulted = {}
     # Pin visibility before reading any guidance or task metadata. A
     # withdrawal during either lookup must invalidate the whole response.
-    visible_books = [(level, b) for level, b in books.items() if not g._access(s, scope, level)]
+    visible_books = [(level, b) for level, b in books.items()
+                     if not g._access(s, scope, level) and projection.permits(level, set())]
     baseline = s.taint
     try:
         guidance = w.guidance(s, scope)
@@ -198,12 +203,17 @@ def startup(client, day, *, required=(), lines=8, budget=4096, task=None, task_m
     named_levels = [level for level, b in visible_books if (scope, task) in b.tasks]
     unique = not exact_task or len(named_levels) == 1
     for level, b in visible_books:
-        if any(b.events[rid]["scope"] == scope for rid in b.queue):
+        open_ids = {rid for rid in b.queue if b.events[rid]["scope"] == scope
+                    and projection.permits(level, {rid})}
+        if open_ids:
             open_levels.append(level)
+            consulted.setdefault(level, set()).update(open_ids)
         if not unique:
             continue
         for (domain, uid), t in b.tasks.items():
             if domain != scope or (exact_task and uid != task):
+                continue
+            if not projection.task_allowed(level, t):
                 continue
             if any(g._route(books, scope, key) != [level] for key in t["requirements"]):
                 continue
@@ -220,6 +230,8 @@ def startup(client, day, *, required=(), lines=8, budget=4096, task=None, task_m
                 row["checkpoint"] = ckpt
             require(rank(screen(row)) <= rank(level), "task visibility changed")
             task_rows.append(row)
+            for anchor in t["requirements"]:
+                consulted.setdefault(level, set()).update(projection.anchor_sources(level, anchor))
     order = {"awaiting_evidence": 0, "active": 1, "planned": 2}
     task_rows.sort(key=lambda x: (x["task"] != task, order[x["phase"]], x["task"]))
     navigation = w.config.get("navigation", {}).get(scope, {})
@@ -234,11 +246,12 @@ def startup(client, day, *, required=(), lines=8, budget=4096, task=None, task_m
 
     def view_current():
         return (g._current(heads) and g._live(s, scope) and g.policy == policy and g.floors == floors
-                and visible_level_set == {lvl for lvl in books if not g._access(s, scope, lvl)})
+                and visible_level_set == {lvl for lvl in books if not g._access(s, scope, lvl)
+                                          and projection.permits(lvl, set())})
 
     def over_budget():
         # Even a size warning depends on which tasks and rules are visible.
-        return {"status": "budget_exceeded"} if view_current() else PENDING.copy()
+        return {"status": "budget_exceeded"} if view_current() and projection.remember(consulted) else PENDING.copy()
 
     if g.policy != policy or g.floors != floors:
         return PENDING.copy()
@@ -250,7 +263,7 @@ def startup(client, day, *, required=(), lines=8, budget=4096, task=None, task_m
         # recall order using the pinned books, without another replay.
         if found["reason"] == "time_precision_required":
             for anchor in sorted(required):
-                if g._resolve(s, books, scope, anchor, day)[0] == found:
+                if g._resolve(s, books, scope, anchor, day, projection=projection)[0] == found:
                     recall_level = highest(baseline, g._route(books, scope, anchor)[-1])
                     break
             else:
@@ -269,7 +282,8 @@ def startup(client, day, *, required=(), lines=8, budget=4096, task=None, task_m
         visible = {k[1] for level, b in books.items() if not g._access(s, scope, level)
                    for k in b.by_key if k[0] == scope}
         loaded = {r["anchor"] for r in found["items"]}
-        if any(g._resolve(s, books, scope, key, day)[0]["status"] == "disputed" for key in visible-loaded):
+        if any(g._resolve(s, books, scope, key, day, projection=projection)[0]["status"] == "disputed"
+               for key in visible-loaded):
             return over_budget()
     key = token_hex(20)
     result = {"status": "selected", "snapshot": key, "guidance": guidance,
@@ -294,7 +308,7 @@ def startup(client, day, *, required=(), lines=8, budget=4096, task=None, task_m
         parsed = parse_device_anchor(row["anchor"])
         return parsed is not None and parsed[0] == cur_dev
 
-    if optional and navigation.get("half_life"):
+    if optional and navigation.get("half_life") and g._security_policy is None:
         before, truncated = len(result["items"]), result["truncated"]
         _fill(result, "items", optional, lines, budget)
         displayed = {r["anchor"] for r in result["items"][before:]}
@@ -314,7 +328,7 @@ def startup(client, day, *, required=(), lines=8, budget=4096, task=None, task_m
         return over_budget()
     item_levels = [levels[item["anchor"]] for item in result["items"]]
     focus_level = w.config["scopes"][scope]
-    if focus_level in visible_level_set:
+    if focus_level in visible_level_set and g._security_policy is None:
         try:
             peers = [th for th in w._visible_threads_unlocked(s, scope, visible_level_set)
                      if not th["is_self"]]
@@ -334,9 +348,9 @@ def startup(client, day, *, required=(), lines=8, budget=4096, task=None, task_m
     work = _work(w, scope, result["tasks"])
     # Thread lookup and checkpoint reads can take time. Recheck the whole
     # task scan before changing focus, taint or the session's snapshot set.
-    if not view_current():
+    if not view_current() or not projection.remember(consulted):
         return PENDING.copy()
-    if focus_level in visible_level_set:
+    if focus_level in visible_level_set and g._security_policy is None:
         try:
             if any(r["task"] == task for r in result["tasks"]):
                 # Bind only a uniquely visible task in its actual partition,
@@ -375,11 +389,18 @@ def _mounted_rows(g, s, books, scopes, level, day, navigation):
     book = books[level]
     mandatory, tasks, landmarks = [], [], []
     for i, scope in enumerate(scopes):
-        pending = any(book.events[r]["scope"] == scope for r in book.queue)
+        view = g._source_projection(s, books, scope)
+        if not view.permits(level, set()):
+            continue
+        consulted = {r for r in book.queue if book.events[r]["scope"] == scope
+                     and view.permits(level, {r})}
+        pending = bool(consulted)
         for anchor in sorted({k[1] for k in book.by_key if k[0] == scope}):
             if g._route(books, scope, anchor) != [level]:
                 continue  # never show a lower copy of a mixed-level fact
-            result, _ = g._resolve(s, books, scope, anchor, day)
+            result, _ = g._resolve(s, books, scope, anchor, day, projection=view)
+            if result["status"] != "denied":
+                consulted.update(view.anchor_sources(level, anchor))
             if result["status"] == "pending" or result.get("action_status"):
                 pending = True  # a scope-level notice, never a candidate value or name
             elif result["status"] == "disputed":
@@ -393,10 +414,15 @@ def _mounted_rows(g, s, books, scopes, level, day, navigation):
         for (domain, uid), task in book.tasks.items():
             if domain != scope or any(g._route(books, scope, k) != [level] for k in task["requirements"]):
                 continue
+            if not view.task_allowed(level, task):
+                continue
+            for key in task["requirements"]:
+                consulted.update(view.anchor_sources(level, key))
             phase = status(book, scope, uid, day)["effective_phase"]
             if phase in phases:
                 row = {"scope": scope, "kind": "task", "task": uid, "phase": phase, "goal": task["goal"]}
                 tasks.append((phases[phase], i, uid, row))
+        require(view.remember({level: consulted}), "mounted source projection changed")
     tasks.sort()
     landmarks.sort()
     return mandatory, [t[-1] for t in tasks[:3]] + [item[-1] for item in landmarks], len(tasks) > 3
@@ -503,11 +529,14 @@ def _mount_use(client, snapshot, day, op, *, scope=None, anchor=None, pin=None):
                 return PENDING.copy()
             if g._route(books, scope, anchor) != [m.level]:
                 return DENIED.copy()
-            answer, _ = g._resolve(s, books, scope, anchor, day)
+            view = g._source_projection(s, books, scope)
+            answer, _ = g._resolve(s, books, scope, anchor, day, projection=view)
             blocked = _mount_status(client, m, day)
             if blocked:
                 return blocked
             state = answer["status"]
+            if state in ("ready", "disputed") and not view.remember({m.level: view.anchor_sources(m.level, anchor)}):
+                return DENIED.copy()
             if state == "absent":
                 # A miss and an unreadable routed dependency have the same
                 # shape. This optional API does not serve as a key directory.

@@ -166,7 +166,8 @@ class Client:
 
     def _semantic_allowed(self):
         s, g = self.session, self.gate
-        return (self.w.config["levels"] == ["private"] and set(g.stores) == {"private"}
+        return (g._security_policy is None and self.w.config["levels"] == ["private"]
+                and set(g.stores) == {"private"}
                 and g.defaults.get(self.scope) == "private" and not self._mount_scopes
                 and s.profile.limit == "private" and s.profile.automatic == "private"
                 and not s.profile.raw_access and s.profile.loopback_port is None
@@ -388,7 +389,14 @@ class Client:
                 # Verify actual ledger bytes before consulting any scheduler. A
                 # portable non-project ledger has no project triage projection.
                 _, _, book = read_snapshot(view)
-                inputs = (self._triage_source(scope, level, oid) if self._triage_source else None)
+                projection = g._source_projection(s, {level: book}, scope)
+                if not projection.whole_scope(level):
+                    return {"status": "unverified"}
+                # Existing external ranking callbacks have no per-source
+                # proof contract for a controlled route. The verified urgent
+                # projection is still available without inventing deliveries.
+                inputs = (self._triage_source(scope, level, oid)
+                          if self._triage_source and g._security_policy is None else None)
                 if inputs is not None:
                     published, policy, cards, deliveries = inputs
                     if published != oid:
@@ -412,12 +420,14 @@ class Client:
                         return {"status": "unverified"}
                     policy = replace(policy, cap=min(policy.cap, cap), quiet_cap=min(policy.quiet_cap, cap))
                     reply = triage.plan(g, s, scope, level, now=int(time()), policy=policy,
-                                        cards=cards, deliveries=deliveries)
+                                        cards=cards, deliveries=deliveries, _projection=projection)
                 if not allowed():
                     return DENIED.copy()
                 if not still_published(path, oid):
                     return {"status": "unverified"}
                 if reply.get("status") == "review_only":
+                    if not projection.remember({level: projection.sources(level)}):
+                        return {"status": "unverified"}
                     s.taint = highest(s.taint, level)
                 return reply
             except (Invalid, OSError, UnicodeError, KeyError, TypeError, ValueError, OverflowError):
@@ -489,9 +499,10 @@ class Client:
             return {**reply, "capture": rid}
         return {"status": "assessed", "receipt": rid, "claim": cid, "level": level}
 
-    def _pending_allowed(self, book, rid):
+    def _pending_allowed(self, book, rid, *, projection=None, level=None):
         p, raw = self.session.profile, book.raw[rid]
-        return (book.events[rid]["scope"] == self.scope and not raw.get("authority")
+        return ((projection is None or projection.permits(level, {rid}))
+                and book.events[rid]["scope"] == self.scope and not raw.get("authority")
                 and not book.owner_only_source(rid)
                 and (p.raw_access or raw["origin"] == p.actor))
 
@@ -560,7 +571,11 @@ class Client:
                     return denied
                 books, stamp = g._snapshot()
                 book = books[level]
-                order = [rid for rid in book.raw if self._pending_allowed(book, rid)]
+                view = g._source_projection(s, books, scope)
+                if not view.permits(level, set()):
+                    return DENIED.copy()
+                order = [rid for rid in book.raw if self._pending_allowed(
+                    book, rid, projection=view, level=level)]
                 eligible = set(order).intersection(book.queue).difference(tried)
                 items = []
 
@@ -575,6 +590,8 @@ class Client:
                     return PENDING.copy()
                 self._reserve_intake(level, "client_process_once", order, eligible, check=check)
                 if items:
+                    if not view.remember({level: {item["receipt"] for item in items}}):
+                        return DENIED.copy()
                     s.taint = highest(s.taint, level)
                 return {"status": "ready", "items": items}
         except (_IntakeScheduleUnavailable, GitProcessError):
@@ -595,13 +612,18 @@ class Client:
             return denied
         books, stamp = g._snapshot()
         book = books[level]
+        view = g._source_projection(s, books, scope)
+        if not view.permits(level, set()):
+            return DENIED.copy()
+        delivered = set()
         if op == "pending":
             limit = a.get("limit", 10)
             require(s.profile.process and type(limit) is int and 1 <= limit <= 50, "not an admitted processor")
             items = []
             for rid in book.queue:
-                if self._pending_allowed(book, rid):
+                if self._pending_allowed(book, rid, projection=view, level=level):
                     items.append(self._pending_item(book, rid))
+                    delivered.add(rid)
                     if len(items) >= limit:
                         break
         else:
@@ -610,11 +632,15 @@ class Client:
             include_runtime = a.get("include_runtime", False)
             require(type(include_all) is bool and type(include_runtime) is bool, "invalid task flags")
             by_task = {}
-            if include_runtime:
+            if include_runtime and g._security_policy is None:
                 by_task = _threads_by_focus(scope, self.w._visible_threads_unlocked(s, scope, {level}))
             items = []
             for (domain, tid), task in book.tasks.items():
                 if domain != scope or ("task" in a and tid != a["task"]):
+                    continue
+                if not view.task_allowed(level, task):
+                    if "task" in a:
+                        return DENIED.copy()
                     continue
                 # A prompt cannot use a lower-level task's status as a side
                 # channel for a restricted dependency.
@@ -634,10 +660,14 @@ class Client:
                         )
                         row["active_threads"] = by_task.get((scope, level, tid, task["generation"]), [])
                     items.append(row)
+                    for anchor in task["requirements"]:
+                        delivered.update(view.anchor_sources(level, anchor))
         if not g._current(stamp) or not g._live(s, scope):
             return PENDING.copy()
         if items:
             require(rank(screen(items)) <= rank(level), "classification changed")
+            if not view.remember({level: delivered}):
+                return DENIED.copy()
             s.taint = highest(s.taint, level)
         return {"status": "ready", "items": items}
 

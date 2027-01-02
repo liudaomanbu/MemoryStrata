@@ -65,7 +65,7 @@ def _order(card):
     return (not card.impact, not card.difficult, not card.tension, not card.active, card.key)
 
 
-def plan(broker, session, scope, level, *, now, policy, cards, deliveries):
+def plan(broker, session, scope, level, *, now, policy, cards, deliveries, _projection=None):
     """Plan one authorized partition. See docs/triage.md for host responsibilities."""
     with broker.lock:
         if level not in ORDER or not broker._live(session, scope):
@@ -75,12 +75,24 @@ def plan(broker, session, scope, level, *, now, policy, cards, deliveries):
         if level not in broker.stores or rank(session.taint) > rank(level):
             return DENIED.copy()
         require(type(policy) is Policy and _uint(now), "invalid attention request")
+        # A controlled route cannot accept anonymous precomputed card/count
+        # inputs. The client pins the actual authoritative Book before any
+        # provider is consulted. Legacy trusted synthetic planning remains
+        # independent of a disk index in an ordinary configuration.
+        if broker._security_policy is not None and _projection is None:
+            return {"status": "unverified"}
+        if _projection is not None and (
+                _projection.gate is not broker or _projection.session is not session
+                or _projection.scope != scope or not _projection.whole_scope(level)):
+            return {"status": "unverified"}
         result = _select((scope, level), now, policy, cards, deliveries)
         # Recheck after consuming input; caller-supplied iterators may take time.
         if blocked := broker._access(session, scope, level):
             return blocked
         if rank(session.taint) > rank(level):
             return DENIED.copy()
+        if _projection is not None and not _projection.remember({level: _projection.sources(level)}):
+            return {"status": "unverified"}
         session.taint = highest(session.taint, level)  # counts are information, too
         return result
 

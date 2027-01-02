@@ -207,11 +207,11 @@ def _relevant_hint(query, terms, key, value):
     return False
 
 
-def _candidate_hints(allowed, scope, day, query, terms, resolved, profile):
+def _candidate_hints(allowed, scope, day, query, terms, resolved, profile, *, projection=None):
     found = {}
     if not query.strip():
         return []
-    for book in allowed.values():
+    for source_level, book in allowed.items():
         for key in book.cards:
             domain, anchor, when = key
             routed = resolved.get(anchor)
@@ -220,7 +220,8 @@ def _candidate_hints(allowed, scope, day, query, terms, resolved, profile):
                 continue
             for c in book.unreviewed(key):
                 rid = c["receipt"]
-                if (book.owner_only_source(rid) or c["direction"] != "for" or c["kind"] == "stop"
+                if ((projection is not None and not projection.permits(source_level, {rid}))
+                        or book.owner_only_source(rid) or c["direction"] != "for" or c["kind"] == "stop"
                         or (c.get("until") and day >= c["until"])
                         or (c["kind"] == "event" and when != day)
                         or (not profile.raw_access and book.raw[rid]["origin"] != profile.actor)):
@@ -323,6 +324,10 @@ class Navigator:
                     if not gate._live(session, scope):
                         return PENDING.copy()
                 allowed = {l: b for l, b in books.items() if not gate._access(session, scope, l)}
+                projection = gate._source_projection(session, books, scope)
+                if gate._security_policy is not None and not projection.permits(gate.defaults[scope], set()):
+                    return DENIED.copy()
+                consulted = {}
                 # Do not enumerate keys from inaccessible partitions. For
                 # required keys use exactly the same dependency check as read.
                 keys = {k[1] for b in allowed.values() for k in b.by_key if k[0] == scope}
@@ -330,13 +335,19 @@ class Navigator:
                 rows, levels, words, heats = {}, {}, {}, {}
                 hint_routes = {}
                 for key in sorted(keys):
-                    answer, level = gate._resolve(session, books, scope, key, valid_at)
+                    answer, level = gate._resolve(session, books, scope, key, valid_at, projection=projection)
                     status = answer["status"]
+                    roots = projection.for_anchor(gate._route(books, scope, key), key)
+                    if level is not None and status in ("ready", "disputed", "absent"):
+                        for part, ids in roots.items():
+                            consulted.setdefault(part, set()).update(ids)
                     if include_hints and status in ("ready", "absent") and level is not None:
                         hint_routes[key] = (level, answer.get("from", ""))
                     if status == "ready" and answer.get("action_status"):
                         if key in required:
                             if rank(screen(answer)) > rank(level):
+                                return PENDING.copy()
+                            if not gate._current(stamp) or not projection.remember(consulted):
                                 return PENDING.copy()
                             session.taint = highest(session.taint, level)
                             reason = answer["action_status"]
@@ -354,7 +365,7 @@ class Navigator:
                     words[key] = fold(key + "\n" + row.get("value", ""))
                     # With no decay policy every heat is neutral. Counting
                     # all signals once per key would not affect the ranking.
-                    heats[key] = 0.0 if half_life is None else fsum(
+                    heats[key] = 0.0 if half_life is None or gate._security_policy is not None else fsum(
                         attention(b, scope, key, valid_at, half_life)["heat"] for b in allowed.values())
                 term = fold(query)
                 scores = {}
@@ -362,7 +373,7 @@ class Navigator:
                 if mode == "question":
                     scores = _question(words, term, terms)
                     hits = set(scores)
-                    if self.semantic is not None:
+                    if self.semantic is not None and gate._security_policy is None:
                         ballots = []
                         try:
                             query_level = highest(session.taint, screen(query))
@@ -390,7 +401,7 @@ class Navigator:
                             hits.update(fusion)
                     for key in hits | set(required):
                         rows[key]["match"] = scores[key][2] if key in scores else "required"
-                elif index is not None and not any(map(protected_level, allowed)):
+                elif index is not None and gate._security_policy is None and not any(map(protected_level, allowed)):
                     header = {"format": "literal-trigram", "scope": scope, "day": valid_at,
                               "levels": sorted(allowed), "policy": gate.policy, "model": session.profile.model,
                               "embedding": None, "dimension": 0, "pool": None,
@@ -412,7 +423,12 @@ class Navigator:
                 result = {"status": "selected", "items": selected, "truncated": len(selected) < len(ordered),
                           "bytes": len(stable(selected))}
                 if include_hints:
-                    options = _candidate_hints(allowed, scope, valid_at, query, terms, hint_routes, session.profile)
+                    options = _candidate_hints(allowed, scope, valid_at, query, terms, hint_routes,
+                                               session.profile, projection=projection)
+                    for item, _ in options:
+                        for part, book in allowed.items():
+                            if item["intake_id"] in book.raw:
+                                consulted.setdefault(part, set()).add(item["intake_id"])
                     hints = _trim([r for r, _ in options], lines-sum(map(_lines, selected)), budget-result["bytes"])
                     shown = {(r["intake_id"], r["summary"]) for r in hints}
                     delivered.update(l for r, l in options if (r["intake_id"], r["summary"]) in shown)
@@ -420,6 +436,8 @@ class Navigator:
                 if (not gate._current(stamp) or not gate._live(session, scope)
                         or any(gate._access(session, scope, l) for l in delivered)):
                     return PENDING.copy()
+                if not projection.remember(consulted):
+                    return DENIED.copy()
                 if not set(required) <= {r["anchor"] for r in selected}:
                     return {"status": "budget_exceeded"}
                 if delivered:
@@ -440,9 +458,13 @@ class Navigator:
                 return DENIED.copy()
             try:
                 books, stamp = g._snapshot()
+                projection = g._source_projection(session, books, scope)
+                consulted = {}
                 rows, levels, warnings, guarded = [], {}, [], []
                 for key in anchors:
-                    answer, level = g._resolve(session, books, scope, key, valid_at)
+                    answer, level = g._resolve(session, books, scope, key, valid_at, projection=projection)
+                    for part, ids in projection.for_anchor(g._route(books, scope, key), key).items():
+                        consulted.setdefault(part, set()).update(ids)
                     if answer["status"] not in ("ready", "disputed"):
                         return answer
                     row = {"anchor": key, **answer}
@@ -457,6 +479,8 @@ class Navigator:
                         rows.append(row)
                 if not g._current(stamp) or not g._live(session, scope):
                     return PENDING.copy()
+                if not projection.remember(consulted):
+                    return DENIED.copy()
                 if warnings:
                     if len(stable(warnings)) > budget:
                         return {"status": "budget_exceeded"}
