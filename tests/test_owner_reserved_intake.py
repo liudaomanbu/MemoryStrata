@@ -33,7 +33,7 @@ class OwnerReserved(unittest.TestCase):
         cfg = default_config(SCOPE)
         cfg["profiles"]["local"]["raw_access"] = True
         cfg["profiles"]["reserved-lookalike"] = {
-            **cfg["profiles"]["local"], "actor": "owner-reserved", "edition": "owner-intake-1"}
+            **cfg["profiles"]["local"], "actor": "owner-reserved", "edition": "owner-intake"}
         self.vault = self.root / "vault"
         self.w = Workspace.create(self.vault, cfg)
         self.c = Client(self.w, SCOPE)

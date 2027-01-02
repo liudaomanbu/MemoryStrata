@@ -27,6 +27,24 @@ class RecoveryTests(unittest.TestCase):
         self.kit = Kit.create(self.root/"independent", self.w)
         self.bundle, self.dest = self.root/"archive", self.root/"new"
 
+    def test_incompatible_inner_format_is_rejected_before_destination_creation(self):
+        # Build an authentic ordinary synthetic archive via its normal writer.
+        # Its only incompatible feature is the inner journal schema.
+        from memorystrata.journal import stable
+        from memorystrata.wire import sha
+        def prior_packet(level, events):
+            body = {"protocol": "project-v1", "level": level, "events": list(events)}
+            return stable({"journal": body, "sha256": sha(stable(body))})
+        with patch.object(recovery, "recovery_packet", side_effect=prior_packet):
+            self.kit.backup(self.w, self.bundle)
+        original = {p.name: p.read_bytes() for p in self.bundle.iterdir()}
+        for check in (lambda: self.kit.verify_backup(self.bundle),
+                      lambda: self.kit.restore(self.bundle, self.dest)):
+            with self.assertRaisesRegex(Invalid, "damaged journal"):
+                check()
+            self.assertFalse(self.dest.exists())
+            self.assertEqual(original, {p.name: p.read_bytes() for p in self.bundle.iterdir()})
+
     def test_complete_restore_ack_and_temporary_exclusion(self):
         self.w.owner("private", [task("stage", "active")], expected=5)
         self.w.handoff(self.w.issue(), "private", "unit", "task", content=handoff("temporary-message"))

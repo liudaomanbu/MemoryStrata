@@ -344,6 +344,127 @@ class NativeDigestTests(unittest.TestCase):
         self.rt.tick()
         self.assertIsNone(self.rt._digest_attempt)
 
+    def test_unconfirmed_head_yields_across_restart_and_retries_fresh(self):
+        self.grant(3)
+        self.event("a")
+        receipts = {self.event("a", raw, turn)["receipt"]: raw
+                    for raw, turn in ((self.A, "one"), (self.C, "two"))}
+        # Do not assume random receipt identities or a particular first capture.
+        self.rt.tick()
+        first = self.rt._digest_attempt
+        head = first[2]
+        other, = receipts.keys() - {head}
+        first[-2].join(5)
+        self.assertFalse(first[-2].is_alive())
+        with patch.object(first[4].client.gate, "assess", return_value={"status": "pending"}) as submit:
+            self.rt.tick()
+        self.assertEqual(submit.call_args.args[-1]["outcome"], "ok")
+        self.restart()
+        self.assertEqual(self.rt.dispatch({"op": "status"})["status"], "ready")
+        plan = self.rt._state["digests"]["native-a"]
+        self.assertEqual((set(plan["todo"]), plan["remaining"]), ({head, other}, 2))
+        self.finish()
+        self.assertEqual(self.calls, [receipts[head], receipts[other]])
+        book = self.book()
+        self.assertNotIn(other, book.queue)
+        self.assertEqual(book.queue[head]["status"], "received")
+        self.assertEqual(self.rt._state["digests"]["native-a"]["remaining"], 1)
+
+        # The original still fails to publish. Its fresh evaluation consumes
+        # the last attempt, never reusing the proposal from before the restart.
+        self.answers[receipts[head]] = {"outcome": "degraded", "claims": []}
+        self.rt.tick()
+        again = self.rt._digest_attempt
+        self.assertEqual(again[2], head)
+        again[-2].join(5)
+        self.assertFalse(again[-2].is_alive())
+        with patch.object(again[4].client.gate, "assess", return_value={"status": "pending"}) as submit:
+            self.rt.tick()
+        self.assertEqual(submit.call_args.args[-1]["outcome"], "degraded")
+        self.restart()
+        self.rt.tick()
+        self.assertIsNone(self.rt._digest_attempt)
+        self.assertEqual(self.calls, [receipts[head], receipts[other], receipts[head]])
+        plan = self.rt._state["digests"]["native-a"]
+        self.assertEqual((set(plan["todo"]), plan["remaining"]), ({head}, 0))
+        self.assertEqual(self.book().queue[head]["status"], "received")
+
+    def test_semantic_recall_between_digest_attempts_keeps_cursor_and_budget(self):
+        from memorystrata.journal import stable
+        from memorystrata.semantic_sqlite import LocalEncoder
+        owner_fact(self.rt.workspace)
+        self.event("a")
+        encoded = []
+
+        def encode(value):
+            encoded.append(value)
+            return [1.0, 0.0]
+
+        encoder = LocalEncoder("synthetic-local", 2, "mean", encode)
+        day = "2025-04-03"
+        self.assertTrue(self.rt.configure_semantic("native-a", "a", encoder))
+        self.assertTrue(self.rt.build_semantic("native-a", "a", day))
+        self.assertEqual(self.op("a", "recall", day=day, mode="question", query="citrus")["items"][0]["match"], "semantic")
+        self.grant(3)
+        receipts = {self.event("a", raw, turn)["receipt"]: raw for raw, turn in
+                    ((self.A, "one"), (self.C, "two"))}
+        self.rt.tick()
+        first = self.rt._digest_attempt
+        head = first[2]
+        other, = receipts.keys() - {head}
+        first[-2].join(5)
+        self.assertFalse(first[-2].is_alive())
+        with patch.object(first[4].client.gate, "assess", return_value={"status": "pending"}):
+            self.rt.tick()
+        plan = self.rt._state["digests"]["native-a"]
+        self.assertEqual((plan["cursor"], plan["remaining"], set(plan["todo"])), (head, 2, set(receipts)))
+        before = stable(plan)
+        count = len(encoded)
+        model_count = len(self.calls)
+        result = self.op("a", "recall", day=day, mode="question", query="orange")
+        self.assertEqual((result["status"], result["items"]), ("selected", []))
+        current = self.op("a", "read", day=day, anchor="tiles")
+        self.assertEqual(current["status"], "pending")
+        self.assertNotIn("value", current)  # current guard forbids an old lexical or semantic value
+        self.assertEqual(len(encoded), count)  # new Git publication invalidated cache
+        self.assertEqual(len(self.calls), model_count)
+        self.assertEqual(stable(self.rt._state["digests"]["native-a"]), before)
+        self.finish()
+        self.assertEqual(self.calls, [receipts[head], receipts[other]])
+        self.assertNotIn(other, self.book().queue)
+        self.assertEqual(self.book().queue[head]["status"], "received")
+        self.assertEqual(self.rt._state["digests"]["native-a"]["remaining"], 1)
+
+    def test_one_attempt_grants_keep_turn_across_two_unconfirmed_receipts(self):
+        self.grant(1)
+        self.event("a")
+        receipts = {self.event("a", raw, turn)["receipt"] for raw, turn in
+                    ((self.A, "one"), (self.B, "two"), (self.C, "three"))}
+        seen = set()
+        for index in range(3):
+            if index:
+                self.restart()
+                self.grant(1)  # replacement budget, not a new queue
+            self.rt.tick()
+            job = self.rt._digest_attempt
+            self.assertIsNotNone(job)
+            rid = job[2]
+            self.assertNotIn(rid, seen)
+            seen.add(rid)
+            job[-2].join(5)
+            self.assertFalse(job[-2].is_alive())
+            if index < 2:
+                with patch.object(job[4].client.gate, "assess", return_value={"status": "pending"}):
+                    self.rt.tick()
+            else:
+                self.rt.tick()
+            self.rt.tick()
+            self.assertIsNone(self.rt._digest_attempt)
+            self.assertEqual(self.rt._state["digests"]["native-a"]["remaining"], 0)
+        self.assertEqual(seen, receipts)
+        self.assertEqual(set(self.book().queue), receipts - {rid})
+        self.assertEqual(set(self.rt._state["digests"]["native-a"]["todo"]), receipts - {rid})
+
     def test_unpublished_denied_waits_for_explicit_new_budget(self):
         self.grant(1)
         self.event("a")
@@ -814,6 +935,50 @@ class EngineServiceTests(unittest.TestCase):
         self.assertEqual((read["status"], read["value"]), ("ready", "orange tiles"))
         self.assertEqual(engine.dispatch({**base, "op": "check",
                                           "request": {"pin": read["pin"], "day": DAY}})["status"], "ready")
+
+    def test_owned_semantic_recall_is_host_opt_in_without_session_creation(self):
+        from memorystrata.semantic_sqlite import LocalEncoder
+        owner_fact(self.workspace)
+        register_binding(self.workspace.root, binding_id="ordinary", host="codex", scope="unit")
+        engine = self._runtime()
+        with _lock(engine.runtime/"engine-registry.lock", _deadline(5)):
+            engine._refresh()
+            rec = engine._state["bindings"]["ordinary"]
+            owned = engine._open("ordinary", rec, "fictional-conversation")
+            engine._open("ordinary", rec, "fictional-peer")
+        base = {"binding": "ordinary", "session": "fictional-conversation"}
+        request = {**base, "op": "recall", "request": {"day": DAY, "mode": "question", "query": "citrus"}}
+        calls = []
+
+        def encode(value):
+            calls.append(value)
+            return [1.0, 0.0]
+
+        encoder = LocalEncoder("synthetic-local", 2, "mean", encode)
+        self.assertEqual(engine.dispatch(request)["items"], [])
+        self.assertFalse(engine.configure_semantic("ordinary", "absent", encoder))
+        self.assertFalse(engine.build_semantic("ordinary", "absent", DAY))
+        self.assertEqual(engine.dispatch({**request, "session": "absent"}), {"status": "session_refresh_required"})
+        self.assertEqual(engine.dispatch({**request, "request": {**request["request"], "encoder": "synthetic-local"}}),
+                         {"status": "denied"})
+        self.assertEqual(engine.dispatch({"op": "status"})["active_sessions"], 2)
+        self.assertFalse(calls)
+        self.assertTrue(engine.configure_semantic("ordinary", "fictional-conversation", encoder))
+        self.assertEqual(engine.dispatch(request)["items"], [])
+        self.assertTrue(engine.build_semantic("ordinary", "fictional-conversation", DAY))
+        self.assertEqual(engine.dispatch(request)["items"][0]["match"], "semantic")
+        read = engine.dispatch({**base, "op": "read", "request": {"anchor": "tiles", "day": DAY}})
+        self.assertEqual(read["value"], "orange tiles")
+        self.assertEqual(engine.dispatch({**base, "op": "check", "request": {"pin": read["pin"], "day": DAY}}),
+                         {"status": "ready"})
+        count = len(calls)
+        self.assertEqual(engine.dispatch({**request, "session": "fictional-peer"})["items"], [])
+        # Ordinary in-process retirement, not a stale native credential probe.
+        engine.core.release(owned.token)
+        self.assertFalse(engine.configure_semantic("ordinary", "fictional-conversation", encoder))
+        self.assertEqual(engine.dispatch(request), {"status": "session_refresh_required"})
+        self.assertEqual(engine.dispatch({**request, "session": "fictional-peer"})["items"], [])
+        self.assertEqual(len(calls), count)
 
     def test_automatic_draft_mute_preserves_manual_and_received(self):
         client = Client(self.workspace, "unit")

@@ -12,7 +12,7 @@ from .operator import operate
 from .recovery import Kit
 from .security import protected
 from .transport import MAX_REQUEST, serve
-from .wire import Invalid, require
+from .wire import DEFAULT_EDITION, Invalid, require
 from .workspace import Workspace, default_config
 
 
@@ -96,7 +96,7 @@ def register(commands):
             p.add_argument("--context")
             p.add_argument("--target", dest="targets", action="append",
                            help="one checked affected field; repeat only if the full range is known")
-            p.add_argument("--edition", default="v1")
+            p.add_argument("--edition", default=DEFAULT_EDITION)
             p.add_argument("--inspection", type=Path)
             p.add_argument("--approve")
         if verb == "intake-batch":

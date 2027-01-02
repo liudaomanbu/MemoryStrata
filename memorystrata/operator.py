@@ -2,14 +2,14 @@
 from __future__ import annotations
 
 from . import git_bridge
-from .book import challenges, date_review_material, exact, name, owner_date_claim_id, text
+from .book import POLICY, challenges, date_review_material, exact, name, owner_date_claim_id, text
 from .ledger import effective_time, exact_effective
 from .journal import read_snapshot, same_submission, stable
 from .recall import Lexicon, Navigator, historical_urgent, review_queue, urgent_metadata, urgent_update
 from .recovery import Kit
 from .security import protected, utc
 from .tasks import status
-from .wire import Reuse, Stale, encode, require, sha
+from .wire import DEFAULT_EDITION, Reuse, Stale, encode, require, sha
 from .workspace import Workspace
 
 
@@ -67,7 +67,7 @@ def _owner_nomination_draft(w, book, level, scope, anchor, when):
     require(eligible, "no active owner nomination for this review stage")
     require(w.scope_active(scope), "owner nomination scope changed; review again")
     body = {**draft, "stage": stage, "eligible": eligible}
-    return {**body, "ticket": sha(stable(["owner-nomination-review-1", list(authority), body]))}, authority
+    return {**body, "ticket": sha(stable(["owner-nomination-review", list(authority), body]))}, authority
 
 
 def _owner_nomination_check(w, store, current, level, scope, data, when, selected, *, replay):
@@ -105,7 +105,7 @@ def _date_candidate(w, store, book, level, scope, data):
     require(not raw.get("authority") and "attachment" not in raw, "owner text proposal required")
     identity = [w.identity, w.policy, level, scope, ticket]
     if protected_review:
-        identity.append("owner-nomination-review-1")
+        identity.append("owner-nomination-review")
     base = "date-"+sha(stable(identity))[:44]
     sourced = base+"-source"
     authority = None
@@ -130,7 +130,7 @@ def _date_candidate(w, store, book, level, scope, data):
     # original source. The two receipts share one lineage, never two votes.
     material = date_review_material(pending, when, reason)
     require(len(material) <= 65536, "select a smaller complete quoted passage")
-    capture = {"origin": "owner-date-review", "edition": "v1", "text": material, "targets": [anchor],
+    capture = {"origin": "owner-date-review", "edition": DEFAULT_EDITION, "text": material, "targets": [anchor],
                "trace": raw.get("trace", pending["receipt"]), "timezone": book.zones[scope, anchor]}
     cited = {"id": proposal, "anchor": anchor, "when": when, "grade": "reported",
              "kind": pending["kind"],
@@ -166,7 +166,7 @@ def _partial_draft(w, book, level, scope, receipt, anchor):
             "remaining": sorted(set(raw["targets"]) - set(queued.get("partial_approved", []))),
             "other_blockers": book.other_pending_sources(scope, anchor, receipt),
             "current": [book.effective(key) for key in sorted(book.slots(scope, anchor))]}
-    return {**body, "ticket": sha(stable([w.identity, "partial-review-1", body]))}
+    return {**body, "ticket": sha(stable([w.identity, "partial-review", body]))}
 
 
 def _partial_decide(w, book, level, scope, data):
@@ -191,7 +191,7 @@ def _partial_decide(w, book, level, scope, data):
                            or (candidate["when"] == "unknown" and not exact_effective(when))),
             "verify the effective date; do not alter a dated option")
     raw = book.raw[rid]
-    capture = {"origin": "owner-partial-review", "edition": "v1", "targets": [anchor],
+    capture = {"origin": "owner-partial-review", "edition": DEFAULT_EDITION, "targets": [anchor],
                "text": raw["text"], "trace": raw.get("trace", rid), "timezone": raw.get("timezone", "UTC")}
     cited = {**candidate, "id": proposal, "when": when}
     assess = {"receipt": source, "outcome": "ok", "claims": [cited]}
@@ -215,7 +215,7 @@ def _review_update(w, store, level, scope, data):
     def cursor(version):
         prefix = snapshot["history"][version-1]["receipt"] if version else None
         return {"version": version, "digest": sha(stable([
-            "urgent-update-v1", w.identity, w.policy, level, scope, anchor, when,
+            "urgent-update", w.identity, w.policy, level, scope, anchor, when,
             version, prefix]))}
 
     before = None
@@ -243,7 +243,7 @@ def _urgent_list(w, store, level, scope, data):
 
     def cursor(anchor, when):
         return {"anchor": anchor, "when": when, "digest": sha(stable([
-            "urgent-list-v1", w.identity, w.policy, level, scope, oid, anchor, when]))}
+            "urgent-list", w.identity, w.policy, level, scope, oid, anchor, when]))}
 
     after = "", ""
     if "after" in data:
@@ -273,7 +273,7 @@ def _owner_intake_ticket(w, b, level, scope, rid):
 
 def _owner_capture_basis(authority, level, scope, anchor, when, version):
     return {"when": when, "version": version, "proof": sha(stable([
-        "owner-capture-v1", list(authority), level, scope, anchor, when, version]))}
+        "owner-capture", list(authority), level, scope, anchor, when, version]))}
 
 
 def _prepare_owner_capture(w, store, level, scope, data):
@@ -314,7 +314,7 @@ def _owner_intake(w, b, level, scope, op, data):
         uid = data["id"]
         require(name(uid) and name(data["anchor"]) and text(data["source"])
                 and len(data["source"]) <= 4096, "invalid reserved receipt")
-        raw = {"origin": "owner-reserved", "edition": "owner-intake-1", "text": data["source"],
+        raw = {"origin": "owner-reserved", "edition": "owner-intake", "text": data["source"],
                "targets": [data["anchor"]],
                "owner_review": {"value": data["value"], "rationale": data["rationale"]}}
         if uid in b.raw and "owner_review" in b.raw[uid]:
@@ -416,7 +416,7 @@ def operate(w: Workspace, scope, request):
     if op == "status":
         exact(data, "")
         return {"scope": scope, "level": level, "version": b.version, "policy": w.policy,
-                "policy_version": "project-v1", "authority": "markdown-git",
+                "policy_version": POLICY, "authority": "markdown-git",
                 "progress": b.progress(), "tasks": sum(k[0] == scope for k in b.tasks)}
     if op == "submit":
         exact(data, "events expected")
@@ -474,7 +474,7 @@ def operate(w: Workspace, scope, request):
         if protected_review:
             require(effective_time(data["when"]) and name(data["choose"]),
                     "choose an explicitly dated nomination")
-            identity.append("owner-nomination-review-1")
+            identity.append("owner-nomination-review")
         uid = "d-" + sha(stable(identity))[:52]
         authority = None
         if protected_review:

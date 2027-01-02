@@ -15,7 +15,7 @@ from .book import name, names, qualified, text
 from .ledger import effective_time
 from .git_bridge import GitProcessError, REF, _git, archive_bytes, snapshot_archive
 from .journal import Journal, read_snapshot, stable
-from .wire import Invalid, require, sha
+from .wire import DEFAULT_EDITION, Invalid, require, sha
 
 from .security import DENIED, PENDING, ORDER, highest, protected, rank, screen, utc
 
@@ -39,7 +39,7 @@ class Profile:
     raw_access: bool = False
     source: str | None = None
     reader: str | None = None
-    edition: str = "v1"
+    edition: str = DEFAULT_EDITION
     loopback_port: int | None = None
     device_id: str | None = None
     harness: str | None = None
@@ -402,7 +402,7 @@ class Broker:
             except (OSError, Invalid):
                 return PENDING.copy()
 
-    def _capture_fields(self, session, scope, external_id, content, *, targets=None, edition="v1", context=None):
+    def _capture_fields(self, session, scope, external_id, content, *, targets=None, edition=DEFAULT_EDITION, context=None):
         require(name(scope) and self._live(session, scope) and session.profile.collect
                 and name(external_id) and name(edition) and text(content) and len(content) <= 65536
                 and (targets is None or names(targets)) and (context is None or name(context)),
@@ -421,7 +421,7 @@ class Broker:
                     data[key] = group
         return level, uid, data
 
-    def collect(self, session, scope, external_id, content, *, targets=None, edition="v1", context=None):
+    def collect(self, session, scope, external_id, content, *, targets=None, edition=DEFAULT_EDITION, context=None):
         """Untrusted collection cannot choose credentials, rank or provenance."""
         with self.lock:
             try:

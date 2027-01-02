@@ -19,7 +19,7 @@ def _baseline(w, book, scope, anchor, day):
     require(current["status"] == "ready" and current["kind"] == "state"
             and current["from"] == day, "choose an accepted state at its exact boundary")
     review = _draft(w, book, "private", scope, anchor, day)
-    meta = {"format": "state-1", "vault": w.identity, "scope": scope,
+    meta = {"format": "state", "vault": w.identity, "scope": scope,
             "anchor": anchor, "day": day, "version": book.version, "baseline": review["ticket"]}
     return meta, current, review
 
@@ -47,7 +47,9 @@ def _parse(raw):
             "keep the original three header lines")
     header = lines[1].removesuffix("\r").encode("utf-8")
     meta = parse(header)
-    require(type(meta) is dict and stable(meta) == header, "draft identity changed")
+    require(type(meta) is dict and meta.keys() == {"format", "vault", "scope", "anchor", "day", "version", "baseline"}
+            and meta["format"] == "state" and name(meta["anchor"]) and effective_time(meta["day"])
+            and type(meta["version"]) is int and meta["version"] >= 0 and stable(meta) == header, "draft identity changed")
     body = lines[-1]
     fragment = body.removesuffix("\n").removesuffix("\r")
     value = fragment.replace("\r\n", "\n")
@@ -98,7 +100,7 @@ def edit(w, scope, path, *, anchor=None, day=None, reason=None, approve=None):
     if "until" in review["card"]:
         claim["until"] = review["card"]["until"]
     events = [
-        _stamp(book, scope, src, "capture", {"origin": "owner", "edition": "state-1",
+        _stamp(book, scope, src, "capture", {"origin": "owner", "edition": "state",
                "text": original, "targets": [anchor], "timezone": before["timezone"]}),
         _stamp(book, scope, rid, "assess", {"receipt": src, "outcome": "ok", "claims": [claim]}),
         _stamp(book, scope, uid, "review", {"anchor": anchor, "when": day, "actor": "owner",

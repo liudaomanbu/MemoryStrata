@@ -39,6 +39,21 @@ class GuidanceSyncTests(unittest.TestCase):
     def catalog(self, scope=None):
         return [item["name"] for item in sync.list_skills(self.vault, scope=scope)]
 
+    def registered_config_fixture(self, target, *, scope=None, original=None):
+        # Previously registered ordinary JSON fixture for withdrawal, NOT a
+        # receipt or a way to invoke a new mapping without confirmation.
+        original = {"entries": []} if original is None else original
+        entry = sync.plan_skill_entry(self.vault, scope=scope)
+        data = sync._json_bytes({**original, "entries": [*original["entries"], entry]})
+        target.write_bytes(data)
+        record = {"kind": "antigravity", "target": str(target),
+                  "parent": sync._identity(target.parent.stat(), parent=True),
+                  "identity": sync._identity(target.stat()), "digest": sync.sha(data),
+                  "managed": [{"scope": scope, "entry": entry}]}
+        with sync._lock(self.root) as registry:
+            records, prior = sync._records(registry)
+            sync._save_records(registry, [*records, record], prior)
+
     def test_authoritative_global_and_scope_rules_separate_and_idempotent(self):
         self.assertEqual(sync.init_guidance(self.vault, ["project-a"]), self.root)
         default = sync.read_rule(self.vault)
@@ -64,7 +79,7 @@ class GuidanceSyncTests(unittest.TestCase):
     def test_format_mismatch_refuses_edits_and_withdrawal_without_changing_sources(self):
         self.add("manual", scope="project-a")
         target = self.host_a/"skills.json"
-        sync.map_antigravity(self.vault, target, scope="project-a")
+        self.registered_config_fixture(target, scope="project-a")
         skill_root = self.project/"skills"/"manual"
         objects = (
             (self.root/"manifest.json", lambda: sync.init_guidance(self.vault)),
@@ -119,70 +134,123 @@ class GuidanceSyncTests(unittest.TestCase):
         self.assertFalse((self.global_root/".agents").exists())
         self.assertEqual(adapter.rules(), sync.read_rule(self.vault))
 
-    def test_zero_copy_global_scoped_and_rules_links_and_safe_unlink(self):
-        one, two, project = self.host_a/"skills", self.host_b/"skills", self.host_b/"project-skills"
-        rule = self.host_a/"rules"
-        self.assertEqual(sync.map_directory(self.vault, one)["status"], "mapped")
-        self.assertEqual(sync.map_directory(self.vault, two)["status"], "mapped")
-        self.assertEqual(sync.map_directory(self.vault, project, scope="project-a")["status"], "mapped")
-        self.assertEqual(sync.map_directory(self.vault, rule, kind="rules")["status"], "mapped")
-        self.assertEqual(sync.map_directory(self.vault, one)["status"], "unchanged")
+    def test_static_mapping_closure_pins_scope_target_rules_and_resources(self):
         self.add("common", resources={"references/note.md": "Fictional note"})
         self.add("local-only", scope="project-a")
-        source = self.global_root/"skills"/"common"/"SKILL.md"
-        original = source.read_bytes()
-        for mapping in (one, two):
-            self.assertTrue(os.path.samefile(mapping/"common"/"SKILL.md", source))
-            self.assertFalse((mapping/"local-only").exists())
-        self.assertTrue(os.path.samefile(project/"local-only"/"SKILL.md",
-                                        self.project/"skills"/"local-only"/"SKILL.md"))
-        self.assertFalse((project/"common").exists())
+        one, two, project = self.host_a/"skills", self.host_b/"skills", self.host_b/"project-skills"
+        rule = self.host_a/"rules"
+        config = self.host_a/"skills.json"
+        registry = self.root/"mappings.json"
+        original = registry.read_bytes()
+        hashes = set()
+        for mode, kind, target, scope in (("directory", "skills", one, None),
+                                             ("directory", "skills", two, None),
+                                             ("directory", "skills", project, "project-a"),
+                                             ("directory", "rules", rule, None),
+                                             ("antigravity", "skills", config, None)):
+            plan = sync.plan_static_mapping(self.vault, target, scope=scope, mode=mode, kind=kind)
+            hashes.add(plan["expected_closure"])
+            self.assertIn("AGENTS.md", plan["closure"]["files"])
+            if scope is None:
+                self.assertIn("skills/common/references/note.md", plan["closure"]["files"])
+            kwargs = {"scope": scope}
+            mapper = sync.map_antigravity if mode == "antigravity" else sync.map_directory
+            if mode == "directory":
+                kwargs["kind"] = kind
+            for missing in (None, "0"*64):
+                with self.subTest(target=target.name), self.assertRaisesRegex(Invalid, "missing or changed static closure"):
+                    mapper(self.vault, target, expected_closure=missing, **kwargs)
+            with self.assertRaises(sync.OwnerReceiptNotWired):
+                mapper(self.vault, target, expected_closure=plan["expected_closure"], **kwargs)
+            self.assertFalse(target.exists())
+        self.assertEqual(len(hashes), 5)
+        self.assertEqual(registry.read_bytes(), original)
+        old = sync.plan_static_mapping(self.vault, rule, mode="directory", kind="rules")
         sync.set_rule(self.vault, "# New fictional rule")
-        self.assertEqual((rule/"AGENTS.md").read_text(encoding="utf-8"), "# New fictional rule")
-        self.assertEqual(sync.unlink_target(self.vault, one)["status"], "unmapped")
-        self.assertFalse(one.exists())
-        self.assertEqual(source.read_bytes(), original)
-        self.assertTrue(os.path.samefile(two/"common"/"SKILL.md", source))
-        sync.remove_skill(self.vault, "common")
-        self.assertFalse((two/"common").exists())
-        self.assertTrue((project/"local-only"/"SKILL.md").exists())
-        self.assertEqual(sync.unlink_target(self.vault, two)["status"], "unmapped")
-        self.assertEqual(sync.unlink_target(self.vault, project)["status"], "unmapped")
-        self.assertEqual(sync.unlink_target(self.vault, rule)["status"], "unmapped")
-        self.assertEqual(sync.unlink_target(self.vault, one)["status"], "absent")
-        self.assertTrue((self.project/"skills"/"local-only"/"SKILL.md").exists())
-        self.assertEqual(sync.read_rule(self.vault), "# New fictional rule")
+        with self.assertRaisesRegex(Invalid, "missing or changed static closure"):
+            sync.map_directory(self.vault, rule, kind="rules", expected_closure=old["expected_closure"])
+        self.assertFalse(rule.exists())
+        old = sync.plan_static_mapping(self.vault, one)
+        self.assertEqual(sync.remove_skill(self.vault, "common")["status"], "removed")
+        self.add("common", resources={"references/note.md": "Changed fictional note"})
+        self.assertNotEqual(sync.plan_static_mapping(self.vault, one)["expected_closure"],
+                            old["expected_closure"])
+        with self.assertRaisesRegex(Invalid, "missing or changed static closure"):
+            sync.map_directory(self.vault, one, expected_closure=old["expected_closure"])
 
-    def test_antigravity_explicit_filtering_preserves_existing_user_settings(self):
+    def test_antigravity_explicit_filtering_is_preview_only(self):
         path = self.host_a/"skills.json"
         original = {"entries": [{"path": "fixture-user-skills", "exclude": ["manual-user"]}],
-                    "enabled": True, "number": 3, "nested": {"note": "Fictional setting"}}
+                    "enabled": True}
         path.write_text(json.dumps(original), encoding="utf-8")
+        before = path.read_bytes()
         self.add("checker", kind="capability", models=["verified-model"])
         self.add("manual", kind="procedure", models=["verified-model"])
-        self.add("project-skill", scope="project-a")
         self.assertEqual(sync.plan_skill_entry(self.vault, verified_model=None)["exclude"], [])
         self.assertEqual(sync.plan_skill_entry(self.vault, verified_model="unknown-version")["exclude"], [])
         self.assertEqual(sync.plan_skill_entry(self.vault, verified_model="verified-model")["exclude"], ["checker"])
-        sync.map_antigravity(self.vault, path, verified_model="verified-model")
-        config = self.config(path)
-        self.assertEqual(config["entries"][0], original["entries"][0])
-        self.assertEqual(config["entries"][1]["exclude"], ["checker"])
-        self.assertEqual(Path(config["entries"][1]["path"]), self.global_root/"skills")
-        self.assertEqual(sync.map_antigravity(self.vault, path, verified_model="verified-model")["status"], "unchanged")
-        sync.map_antigravity(self.vault, path, scope="project-a")
-        self.assertEqual(len(self.config(path)["entries"]), 3)
-        self.add("new-check", kind="capability", models=["verified-model"])
-        # The live directory updates, but exclude is a static configuration hint.
-        self.assertTrue((Path(self.config(path)["entries"][1]["path"])/"new-check"/"SKILL.md").exists())
-        self.assertEqual(self.config(path)["entries"][1]["exclude"], ["checker"])
-        sync.map_antigravity(self.vault, path, verified_model="verified-model")
-        self.assertEqual(self.config(path)["entries"][1]["exclude"], ["checker", "new-check"])
-        sync.map_antigravity(self.vault, path, verified_model=None)
-        self.assertEqual(self.config(path)["entries"][1]["exclude"], [])
+        for mode, kind, target in (("antigravity", "skills", path),
+                                   ("directory", "rules", self.host_b/"rules"),
+                                   ("directory", "skills", self.host_b/"skills")):
+            with self.assertRaisesRegex(Invalid, "non-procedure"):
+                sync.plan_static_mapping(self.vault, target, mode=mode, kind=kind)
+        with self.assertRaisesRegex(Invalid, "non-procedure"):
+            sync.map_antigravity(self.vault, path, verified_model="verified-model", expected_closure="0"*64)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(self.catalog(), ["checker", "manual"])
+
+    def test_existing_static_scopes_freeze_all_effective_changes_until_exact_unlink(self):
+        path = self.host_a/"skills.json"
+        self.add("manual", scope="project-a")
+        original = {"entries": [{"path": "fixture-user-skills"}]}
+        self.registered_config_fixture(path, scope="project-a", original=original)
+        files = [self.project/"AGENTS.md", self.project/"skills"/"manual"/"SKILL.md",
+                 self.root/"mappings.json", path]
+        before = [file.read_bytes() for file in files]
+        for operation in (lambda: self.add("new", scope="project-a"),
+                          lambda: self.add("checker", scope="project-a", kind="capability"),
+                          lambda: sync.remove_skill(self.vault, "manual", scope="project-a"),
+                          lambda: sync.set_rule(self.vault, "# New rule", scope="project-a")):
+            with self.assertRaises(sync.Conflict):
+                operation()
+        self.assertEqual([file.read_bytes() for file in files], before)
+        self.assertEqual(self.add("manual", scope="project-a")["status"], "unchanged")
+        self.assertEqual(self.add("new", scope="project-b")["status"], "added")
         self.assertEqual(sync.unlink_target(self.vault, path)["status"], "unmapped")
         self.assertEqual(self.config(path), original)
-        self.assertEqual(self.catalog(), ["checker", "manual", "new-check"])
+        self.assertEqual(self.add("new", scope="project-a")["status"], "added")
+
+    def test_recorded_rules_parent_also_freezes_source_scope_when_target_is_absent(self):
+        # Simulate a missing previously registered target using only ordinary
+        # metadata and no link creation, so a lost target cannot unfreeze a
+        # still-recorded mapping by silently abandoning its registration.
+        target = self.host_a/"rules"
+        prior_identity = sync._identity(self.host_a.stat())
+        record = {"kind": "rules-link", "target": str(target), "source": str(self.global_root),
+                  "scope": None, "parent": sync._identity(self.host_a.stat(), parent=True),
+                  "identity": prior_identity}
+        with sync._lock(self.root) as registry:
+            _, prior = sync._records(registry)
+            sync._save_records(registry, [record], prior)
+        before = (self.root/"mappings.json").read_bytes()
+        with self.assertRaises(sync.Conflict):
+            self.add("new")
+        with self.assertRaises(sync.Conflict):
+            sync.set_rule(self.vault, "# Changed rule")
+        self.assertEqual((self.root/"mappings.json").read_bytes(), before)
+        self.assertFalse(target.exists())
+        self.assertEqual(self.catalog(), [])
+
+    def test_static_closure_rejects_unmanaged_resources_and_scripts(self):
+        self.add("manual", resources={"references/note.md": "Fictional note"})
+        extra = self.global_root/"skills"/"manual"/"references"/"extra.md"
+        extra.write_text("Unregistered fictional resource.", encoding="utf-8")
+        with self.assertRaises(Invalid):
+            sync.plan_static_mapping(self.vault, self.host_a/"skills")
+        extra.unlink()
+        self.add("scripted", resources={"scripts/example.txt": "Fictional nonexecuted example."})
+        with self.assertRaisesRegex(Invalid, "script activation"):
+            sync.plan_static_mapping(self.vault, self.host_a/"skills")
 
     def test_conflicting_user_file_or_directory_is_neither_adopted_nor_deleted(self):
         target = self.host_a/"skills"
@@ -205,10 +273,10 @@ class GuidanceSyncTests(unittest.TestCase):
             sync.unlink_target(self.vault, config)
         self.assertEqual(config.read_bytes(), before)
 
-    def test_changed_managed_config_and_replaced_link_fail_closed(self):
+    def test_changed_managed_config_fails_closed(self):
         path = self.host_a/"skills.json"
         self.add("manual")
-        sync.map_antigravity(self.vault, path)
+        self.registered_config_fixture(path)
         config = self.config(path)
         config["owner-setting"] = "Fictional manually edited setting"
         path.write_text(json.dumps(config), encoding="utf-8")
@@ -218,18 +286,7 @@ class GuidanceSyncTests(unittest.TestCase):
         with self.assertRaises(sync.Conflict):
             sync.unlink_target(self.vault, path)
         self.assertEqual(path.read_bytes(), edited)
-        target = self.host_b/"skills"
-        sync.map_directory(self.vault, target)
-        # Ordinary fixture replacement, never follow/delete its old target.
-        if getattr(target.lstat(), "st_reparse_tag", 0) == 0xA0000003:
-            target.rmdir()
-        else:
-            target.unlink()
-        target.mkdir(mode=0o700)
-        (target/"replacement.md").write_text("Fictional replacement", encoding="utf-8")
-        with self.assertRaises(Invalid):
-            sync.unlink_target(self.vault, target)
-        self.assertEqual((target/"replacement.md").read_text(encoding="utf-8"), "Fictional replacement")
+        # No new physical link is created while the owner receipt is unwired.
         self.assertTrue((self.global_root/"skills"/"manual"/"SKILL.md").is_file())
 
     def test_public_only_full_frontmatter_and_resource_validation_before_publication(self):
@@ -324,7 +381,7 @@ class GuidanceSyncTests(unittest.TestCase):
             sync.set_rule(self.vault, "# Different fictional rule")
         self.assertEqual(other.read_text(encoding="utf-8"), "# Fictional rule")
 
-    def test_rule_include_ambiguous_path_rejected_but_explicit_directory_mapping_works(self):
+    def test_rule_include_ambiguous_path_rejected_but_directory_can_be_previewed(self):
         alternate = self.lab/"vault with space"
         alternate.mkdir(mode=0o700)
         sync.init_guidance(alternate)
@@ -332,9 +389,10 @@ class GuidanceSyncTests(unittest.TestCase):
             with self.subTest(host=host), self.assertRaises(Invalid):
                 sync.rule_reference(alternate, host=host)
         target = self.host_a/"rules"
-        sync.map_directory(alternate, target, kind="rules")
-        self.assertTrue(os.path.samefile(target/"AGENTS.md", alternate/"guidance"/"global"/"AGENTS.md"))
-        sync.unlink_target(alternate, target)
+        preview = sync.plan_static_mapping(alternate, target, kind="rules")
+        with self.assertRaises(sync.OwnerReceiptNotWired):
+            sync.map_directory(alternate, target, kind="rules", expected_closure=preview["expected_closure"])
+        self.assertFalse(target.exists())
         self.assertTrue((alternate/"guidance"/"global"/"AGENTS.md").is_file())
 
     def test_rule_include_only_unambiguous_path_segments(self):
@@ -355,9 +413,9 @@ class GuidanceSyncTests(unittest.TestCase):
                     with self.subTest(host=host), self.assertRaises(Invalid):
                         sync.rule_reference(alternate, host=host)
                 target = self.host_b/f"rules-{i}"
-                sync.map_directory(alternate, target, kind="rules")
-                self.assertTrue(os.path.samefile(target/"AGENTS.md", rule_path))
-                sync.unlink_target(alternate, target)
+                preview = sync.plan_static_mapping(alternate, target, kind="rules")
+                with self.assertRaises(sync.OwnerReceiptNotWired):
+                    sync.map_directory(alternate, target, kind="rules", expected_closure=preview["expected_closure"])
                 self.assertFalse(target.exists())
                 self.assertEqual(rule_path.read_bytes(), original)
 
@@ -388,10 +446,11 @@ class GuidanceSyncTests(unittest.TestCase):
         self.assertEqual(config.read_bytes(), before)
         self.assertFalse((leaf/"skills").exists())
         shared.chmod(0o1777)
-        sync.map_directory(self.vault, leaf/"skills")
-        sync.map_antigravity(self.vault, config)
-        sync.unlink_target(self.vault, config)
-        sync.unlink_target(self.vault, leaf/"skills")
+        for mode, target, mapper in (("directory", leaf/"skills", sync.map_directory),
+                                      ("antigravity", config, sync.map_antigravity)):
+            preview = sync.plan_static_mapping(self.vault, target, mode=mode)
+            with self.assertRaises(sync.OwnerReceiptNotWired):
+                mapper(self.vault, target, expected_closure=preview["expected_closure"])
         self.assertEqual(self.config(config), initial)
         self.assertFalse((leaf/"skills").exists())
 

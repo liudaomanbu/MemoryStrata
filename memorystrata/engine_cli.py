@@ -46,11 +46,13 @@ def register_cli(subparsers):
     remove.add_argument("--name", required=True)
     listing = _verb(actions, "list", "list the selected scope's skill descriptors")
     _home(listing)
-    mapping = _verb(actions, "map", "plan a local guidance entry; native mapping is staged")
+    mapping = _verb(actions, "map", "preview guidance or check an explicit static mapping")
     _home(mapping)
     mapping.add_argument("--mode", choices=("plan", "directory", "antigravity"), default="plan")
     mapping.add_argument("--target", type=Path)
     mapping.add_argument("--kind", choices=("skills", "rules"), default="skills")
+    mapping.add_argument("--preview", action="store_true", help="read-only static closure")
+    mapping.add_argument("--expected-closure", help="candidate identity, not an owner receipt")
     unlink = _verb(actions, "unlink", "retire only an exact registered mapping")
     _home(unlink, scoped=False)
     unlink.add_argument("--target", type=Path, required=True)
@@ -137,13 +139,24 @@ def _skill(args, stream):
         # existing guidance implementation. No generic filesystem deletion.
         return guidance_sync.unlink_target(args.home, args.target)
     if verb == "map":
-        if args.mode != "plan":
-            raise Unavailable("native_mapping_not_wired")
-        require(args.target is None and args.kind == "skills", "plan only")
-        # Model claims are not model verification. No --verified-model
-        # switch, metadata identity, or host discovery in this boundary.
-        entry = guidance_sync.plan_skill_entry(args.home, scope=args.scope)
-        return {"status": "preview", "entry": entry}
+        # No host discovery or trusted model identity from CLI switches.
+        if args.mode == "plan":
+            require(args.target is None and args.kind == "skills" and not args.preview
+                    and args.expected_closure is None, "plan only")
+            entry = guidance_sync.plan_skill_entry(args.home, scope=args.scope)
+            return {"status": "preview", "entry": entry}
+        require(args.target is not None and args.target.is_absolute(), "absolute target required")
+        require(args.mode == "directory" or (args.mode == "antigravity" and args.kind == "skills"),
+                "invalid static mapping mode or kind")
+        if args.preview:
+            require(args.expected_closure is None, "preview only")
+            return guidance_sync.plan_static_mapping(args.home, args.target, scope=args.scope,
+                                                     mode=args.mode, kind=args.kind)
+        if args.mode == "directory":
+            return guidance_sync.map_directory(args.home, args.target, scope=args.scope,
+                                               kind=args.kind, expected_closure=args.expected_closure)
+        return guidance_sync.map_antigravity(args.home, args.target, scope=args.scope,
+                                             verified_model=None, expected_closure=args.expected_closure)
     if verb == "list":
         return {"status": "ready", "skills": guidance_sync.list_skills(args.home, scope=args.scope)}
     if verb == "remove":
@@ -464,6 +477,9 @@ def run_cli(args, *, stream=None, output=None, errors=None):
             # admission only. Ignores and actual publications are distinct.
             if result["status"] not in ("queued", "ignored"):
                 status = 1
+    except guidance_sync.OwnerReceiptNotWired:
+        result, status = {"status": "unavailable", "reason": "owner_receipt_not_wired",
+                          "owner_receipt_verified": False, "host_load_verified": False}, 1
     except guidance_sync.Conflict:
         result, status = {"status": "conflict"}, 1
     except Unavailable as exc:

@@ -56,7 +56,7 @@ class CoreTests(unittest.TestCase):
         e, b = self.core()
         original = "Synthetic ordinary selected input."
         ticket = self.submit(e, b, "first", original)
-        same, queued = e.submit_capture(b, "first", original, edition="v1")
+        same, queued = e.submit_capture(b, "first", original, edition="default")
         self.assertIs(same, ticket)
         self.assertEqual(queued, {"status": "queued"})
         self.assertEqual(e.result(b, ticket), {"status": "queued"})
@@ -74,6 +74,19 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(e.tick()["outcome"], "received")
         self.assertEqual(e.result(b, retry), receipt)
         self.assertEqual(self.book().version, 1)
+        # A caller's explicit external edition is a distinct source identity.
+        other, queued = e.submit_capture(b, "first", original, edition="v1")
+        self.assertIsNotNone(other)
+        self.assertIsNot(other, ticket)
+        self.assertEqual(queued, {"status": "queued"})
+        self.assertEqual(e.tick()["outcome"], "received")
+        separate = e.result(b, other)
+        self.assertNotEqual(separate["receipt"], receipt["receipt"])
+        book = self.book()
+        self.assertEqual(book.version, 2)
+        self.assertEqual(book.raw[receipt["receipt"]]["edition"], "default")
+        self.assertEqual(book.raw[separate["receipt"]]["edition"], "v1")
+        self.assertEqual(book.raw[separate["receipt"]]["text"], original)
 
     def test_capacity_and_fifo(self):
         e, b = self.core(capacity=1)
@@ -161,6 +174,39 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(e.tick()["outcome"], "received")
         self.assertEqual(e.call(b, {"action": "read", "anchor": "channel", "day": DAY}),
                          {"status": "pending"})
+
+    def test_semantic_recall_keeps_the_original_binding_and_drops_on_retirement(self):
+        from memorystrata.semantic_sqlite import LocalEncoder
+        from test_journal import DAY as FIXTURE_DAY
+        from test_recall import key
+        self.w.broker.stores["private"].commit(key("fruit", "orange trees"))
+        e = LocalEngineCore(self.w)
+        self.addCleanup(e.close)
+        a, b = Client(self.w, "unit"), Client(self.w, "unit")
+        first, peer = e.bind(a), e.bind(b)
+        calls = []
+
+        def encode(value):
+            calls.append(value)
+            return [1.0, 0.0]
+
+        encoder = LocalEncoder("synthetic-local", 2, "mean", encode)
+        request = {"action": "recall", "day": FIXTURE_DAY, "mode": "question", "query": "citrus"}
+        self.assertEqual(e.call(first, request)["items"], [])
+        self.assertFalse(e.build_semantic(first, FIXTURE_DAY))
+        self.assertTrue(e.configure_semantic(first, encoder))
+        self.assertTrue(e.build_semantic(first, FIXTURE_DAY))
+        self.assertEqual(e.call(first, request)["items"][0]["match"], "semantic")
+        count = len(calls)
+        self.assertEqual(e.call(peer, request)["items"], [])
+        self.assertEqual(e.call(peer, {**request, "encoder": "synthetic-local"}), {"status": "denied"})
+        self.assertEqual(len(calls), count)
+        self.assertIsNone(e.release(first))
+        self.assertFalse(e.configure_semantic(first, encoder))
+        self.assertFalse(e.build_semantic(first, FIXTURE_DAY))
+        self.assertEqual(e.call(first, request), {"status": "denied"})
+        self.assertEqual(e.call(peer, request)["items"], [])
+        self.assertEqual(len(calls), count)
 
     def test_drained_and_idle_are_separate_from_stopping(self):
         with patch("memorystrata.local_engine.monotonic", return_value=10):

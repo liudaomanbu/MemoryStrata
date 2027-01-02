@@ -12,7 +12,7 @@ from .journal import parse, stable
 from .operator import operate
 from .security import protected, rank, screen
 from .tasks import validate_report
-from .wire import Invalid, require, sha
+from .wire import DEFAULT_EDITION, Invalid, require, sha
 from .workspace import locked
 
 MEDIA = {".pdf": ("application/pdf", b"%PDF-", b"%%EOF"),
@@ -88,7 +88,7 @@ def batch_intake(w, scope, *, manifest, approve=None):
     total = 0
     for entry in files:
         exact(entry, "id path", "edition targets context")
-        uid, edition, location = entry["id"], entry.get("edition", "v1"), entry["path"]
+        uid, edition, location = entry["id"], entry.get("edition", DEFAULT_EDITION), entry["path"]
         targets, context = entry.get("targets"), entry.get("context")
         require(name(uid) and name(edition) and (uid, edition) not in identities and text(location)
                 and (context is None or name(context)) and _valid_targets(targets, level),
@@ -125,7 +125,7 @@ def batch_intake(w, scope, *, manifest, approve=None):
         c.close()
 
 
-def intake(w, scope, *, path, external, edition="v1", level=None, inspection=None, context=None,
+def intake(w, scope, *, path, external, edition=DEFAULT_EDITION, level=None, inspection=None, context=None,
            targets=None, approve=None):
     require(w.active() and scope in w.config["scopes"] and name(external) and name(edition)
             and (context is None or name(context)), "check scope and source identity")
