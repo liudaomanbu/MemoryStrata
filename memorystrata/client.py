@@ -123,6 +123,7 @@ class Client:
         self.gate = workspace.broker
         require(name(scope) and self.gate._live(self.session, scope), "scope not admitted")
         self.nav = Navigator(self.gate)
+        self._semantic = None  # trusted host opt-in; never a wire argument
         self._demand_worker = None
         self._intake_positions = {}
         # Optional trusted host callback; not a tool argument, sender, or model callback.
@@ -157,10 +158,73 @@ class Client:
         return True
 
     def close(self):
+        self._semantic = None
         try:
             self.w.release_thread(self.session)
         finally:
             self.gate.revoke(self.session)
+
+    def _semantic_allowed(self):
+        s, g = self.session, self.gate
+        return (self.w.config["levels"] == ["private"] and set(g.stores) == {"private"}
+                and g.defaults.get(self.scope) == "private" and not self._mount_scopes
+                and s.profile.limit == "private" and s.profile.automatic == "private"
+                and not s.profile.raw_access and s.profile.loopback_port is None
+                and rank(s.taint) <= rank("private") and g._live(s, self.scope)
+                and not g._access(s, self.scope, "private"))
+
+    def _semantic_authority(self):
+        s = self.session
+        # The opt-in is not a grant. A changed authorization context needs a
+        # fresh explicit opt-in; ordinary delivery may raise taint within the
+        # currently allowed private ceiling without changing authorization.
+        return (s.profile, self.w.owner_authority(self.scope), frozenset(s.granted),
+                frozenset(s.refused), frozenset(s.retired_scopes))
+
+    def configure_semantic(self, encoder=None):
+        """Trusted in-process host opt-in for this original session only.
+
+        No caller-supplied backend/path, endpoint or serialized model config.
+        Invalid/disabled configuration drops the old opt-in. Never opens a
+        cache or issues another Session here.
+        """
+        try:
+            with locked(self.w.lockfile), self.gate.lock:
+                self._semantic = None
+                if encoder is None:
+                    return True
+                from .semantic_sqlite import LocalEncoder
+                if type(encoder) is not LocalEncoder or not self._semantic_allowed():
+                    return False
+                self._semantic = (self.session, self._semantic_authority(), encoder)
+                return True
+        except (Invalid, OSError, TypeError, ValueError, AttributeError, KeyError, ImportError):
+            self._semantic = None
+            return False
+
+    def _semantic_backend(self, day):
+        # Caller holds the workspace lock. The optional backend is bound to
+        # the live session and date afresh (never retain a backend or view).
+        opt = self._semantic
+        if opt is None:
+            return None
+        with self.gate.lock:
+            if (opt[0] is not self.session or opt[1] != self._semantic_authority()
+                    or not self._semantic_allowed()):
+                self._semantic = None
+                return None
+            from .semantic_sqlite import SemanticSqliteBackend
+            return SemanticSqliteBackend(self.w, self.session, day, opt[2])
+
+    def build_semantic(self, day):
+        """Explicit trusted maintenance only; recall never rebuilds a cache."""
+        try:
+            with locked(self.w.lockfile):
+                backend = self._semantic_backend(day)
+                return backend is not None and backend.build((self.scope, "private"))
+        except Exception:
+            # An optional derived cache never makes an authoritative read fail.
+            return False
 
     def call(self, obj):
         try:
@@ -215,7 +279,19 @@ class Client:
                 return refresh(self, **a)
         if op == "recall":
             idx = Lexicon(self.w.root / "cache" / (sha(stable([self.w.policy, self.profile, scope]))+".sqlite"))
-            return self.nav.recall(s, scope, a.pop("day"), index=idx,
+            day = a.pop("day")
+            nav = self.nav
+            if a.get("mode") == "question" and self._semantic is not None:
+                try:
+                    backend = self._semantic_backend(day)
+                    if backend is not None:
+                        nav = backend.navigator()
+                except Exception:
+                    # Only setup of the optional view may fall back here. Do
+                    # not retry an actual authority/read failure through a
+                    # new session or a weaker path.
+                    pass
+            return nav.recall(s, scope, day, index=idx,
                                    **self.w.config.get("navigation", {}).get(scope, {}), **a)
         if op == "read":
             return self._read(a)
