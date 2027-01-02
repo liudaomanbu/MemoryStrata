@@ -93,8 +93,11 @@ class Console:
     def owner(self, action, **params):
         workspace = _PinnedIntakeReview(self.w, self.scope) if action == "owner-intake-review" else self.w
         result = operate(workspace, self.scope, {"action": action, **params})
-        if self.w.security_enabled and result.get("status") == "unavailable":
-            raise Invalid("受控资料暂不可用。")
+        if result.get("status") == "unavailable":
+            # A stale or revoked receipt is a closed response, not the
+            # expected review/original shape in either configured mode.
+            message = ("受控资料暂不可用。" if self.w.security_enabled else "受保护操作已中止。")
+            raise Invalid(message+"请重新打开条目核对；没有自动重试。")
         return result
 
     def protected_owner(self, action, *, reading=False, **params):

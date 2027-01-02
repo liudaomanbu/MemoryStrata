@@ -871,6 +871,12 @@ class LocalModel:
         return parse(msg["content"])
 
 
+# Retain the nominal adapter type independently of its construction entry.
+# A trusted in-process processor factory may return another callable; that
+# callable neither becomes a verified LocalModel nor changes its type check.
+_LOCAL_MODEL_TYPE = LocalModel
+
+
 def structured(item):
     """Exact, single-line opt-in notation, never an NLP heuristic."""
     original = item["current"]
@@ -978,7 +984,7 @@ class Worker:
         require(rank(screen(item)) <= rank("private") and len(stable(item)) <= MAX_BODY, "outside scope")
         if not c.gate._current(stamp) or not view.remember({"private": roots}):
             raise _SourceProjectionUnavailable("worker input source projection changed")
-        if isinstance(self.processor, LocalModel):
+        if isinstance(self.processor, _LOCAL_MODEL_TYPE):
             self.processor._bound_source = (stamp, view, frozenset(roots))
         self.client.session.taint = highest(self.client.session.taint, "private")
         return item
@@ -1074,12 +1080,12 @@ class Worker:
         try:
             item = self._input(b, allowed, rid, neighbors=demand is None)
             data = assessed(self.processor(parse(stable(item))), b.raw[rid], rid)
-            validated_model_reply = isinstance(self.processor, LocalModel)
+            validated_model_reply = isinstance(self.processor, _LOCAL_MODEL_TYPE)
             if self.processor is structured and data["outcome"] == "degraded":
                 data = {**data, "reason": "notation_required",
                         "retry": "after owner passage review or explicit structured evidence"}
             if data["outcome"] == "ok" and not covers_targets(b.raw[rid], data["claims"]):
-                if (isinstance(self.processor, LocalModel) and self.processor.review_undated
+                if (isinstance(self.processor, _LOCAL_MODEL_TYPE) and self.processor.review_undated
                         and data["claims"] and b.raw[rid]["targets"]):
                     data["outcome"] = "partial"
                 else:
