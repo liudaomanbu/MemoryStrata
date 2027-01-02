@@ -86,6 +86,17 @@ def _project(book, event, changed, head):
                       "scan_to": head.version+1, "records": records, "decisions": decisions}, "mutation")
 
 
+def _validate_native_owner_new_source(book, event, previous_version):
+    """A new native receipt cannot upgrade a source accepted before this batch."""
+    data = event.get("data", {})
+    if event.get("op") != "security-owner-turn" or type(data) is not dict or data.get("ingress") != "native-hook":
+        return
+    source = book.security_history.admissions.get(data.get("source_receipt"))
+    require(source is not None and source["op"] == "capture"
+            and source["position"] > previous_version,
+            "native owner source was not newly accepted in this publication")
+
+
 def same_submission(event, recorded):
     """Allow the original request to retry a server-enriched review."""
     fields = {"review": "attestation", "task": "acceptance_clock"}
@@ -357,6 +368,7 @@ class Journal:
             if expected is not None and (type(expected) is not int or expected != old):
                 raise Stale("refresh the project base before committing")
             event = parse(stable(event))
+            _validate_native_owner_new_source(book, event, old)
             validate_lineage(book, event)
             if event.get("op") == "review" and isinstance(event.get("data"), dict):
                 if "attestation" not in event["data"]:

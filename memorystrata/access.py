@@ -25,6 +25,14 @@ MAX_DIRECT_ENTRIES = 32
 MAX_DIRECT_BYTES = 8192
 
 
+def _trusted_current(check):
+    """A trusted read-only currentness callback may fail; failure is refusal."""
+    try:
+        return callable(check) and check() is True
+    except Exception:
+        return False
+
+
 @dataclass(frozen=True)
 class Profile:
     actor: str
@@ -767,7 +775,7 @@ class Broker:
                                                             binding.native_host, binding.native_session,
                                                             offer.turn]))[:52]
                 and type(offer.epoch) is int and offer.epoch == int(binding.native_generation, 16)
-                and callable(current) and current() is True,
+                and _trusted_current(current),
                 "native capture binding unavailable")
         level, uid, data = self._capture_record(session, scope, offer.capture_id, offer.original,
                                                 edition=session.profile.edition, context=context)
@@ -797,7 +805,7 @@ class Broker:
                                   protection_by_partition=self._security_protection),
                     "native capture route denied")
         require(self._current(stamp) and self._security_local_scope(session, scope) == binding
-                and current() is True, "native capture changed")
+                and _trusted_current(current), "native capture changed")
         return binding, book, stamp, uid, data, existing
 
     def _native_capture_level(self, session, scope, offer, *, current, context=None):
@@ -877,7 +885,7 @@ class Broker:
                     require(receipt not in book.events, "native owner receipt identity changed")
                     batch.append({"id":receipt,"op":"security-owner-turn","scope":scope,"at":at,"data":turn})
                 require(self._current(stamp) and self._security_local_scope(session, scope) == binding
-                        and current() is True, "native capture changed before write")
+                        and _trusted_current(current), "native capture changed before write")
                 self.stores["private"]._commit_security(batch, expected=book.version)
                 session._security_seen.add(uid)
                 session.taint = highest(session.taint, "private")

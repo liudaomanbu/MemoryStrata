@@ -13,7 +13,7 @@ from stat import S_ISREG
 from tempfile import NamedTemporaryFile
 from time import time
 
-from .access import Broker, LocalBinding, Profile
+from .access import Broker, LocalBinding, Profile, _trusted_current
 from .book import exact, name, names, text
 from .journal import Journal, parse, stable
 from .ledger import effective_time
@@ -477,8 +477,7 @@ class Workspace:
                         and configured.get("host") == binding.native_host
                         and configured.get("owner_turns", False) == binding.owner_turns
                         and (binding.owner_verifier is None or binding.owner_turns and callable(binding.owner_verifier))
-                        and (binding.native_host is None or (callable(binding.registration_current)
-                             and binding.registration_current() is True))
+                        and (binding.native_host is None or _trusted_current(binding.registration_current))
                         and binding.binding_epoch == self._security_binding_epoch(scope, device, configured["id"],
                             host=binding.native_host, generation=binding.native_generation))
         except Exception:  # verifier failures must be closed, never disclose an exception
@@ -501,7 +500,7 @@ class Workspace:
                 require(name(binding_id) and host in ("agy", "codex", "claude-code")
                         and type(generation) is str and len(generation) == 32
                         and all(c in "0123456789abcdef" for c in generation)
-                        and callable(current) and current() is True and _opaque(native_session),
+                        and _trusted_current(current) and _opaque(native_session),
                         "native registration unavailable")
             else:
                 require(host is generation is current is native_session is owner_verifier is None,

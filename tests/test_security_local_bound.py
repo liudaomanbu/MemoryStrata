@@ -256,7 +256,14 @@ class LocalSecurityHistory(unittest.TestCase):
                            {**receipt,"text":"fictional other","text_sha256":sha(b"fictional other")}),2)
         with self.assertRaises(Invalid):
             validate_owner_turn({**receipt,"action_scope":action()})
-        h.accept(event("native-receipt","security-owner-turn",receipt),2)
+        from memorystrata.journal import _validate_native_owner_new_source
+        from types import SimpleNamespace
+        pending_receipt = event("native-receipt","security-owner-turn",receipt)
+        # A pure structural comparison: it does not publish a receipt.
+        _validate_native_owner_new_source(SimpleNamespace(security_history=h),pending_receipt,0)
+        with self.assertRaises(Invalid):
+            _validate_native_owner_new_source(SimpleNamespace(security_history=h),pending_receipt,1)
+        h.accept(pending_receipt,2)
         self.assertEqual(h.native_owner_sources,{"native-source":"native-receipt"})
         self.assertEqual(h.admissions["native-source"]["admission"],meta)
         self.assertFalse(owner_turn_matches(receipt,proposal=None,action_scope=action(),
@@ -575,6 +582,10 @@ class WorkspaceLocalBinding(unittest.TestCase):
         with self.assertRaises(Invalid):
             c._native_capture_level(replace(offer,capture_id="h-fictional-other"),current=current)
         self.assertEqual(c._native_capture_level(offer,current=current),"private")
+        def unavailable():
+            raise RuntimeError("fictional read-only witness unavailable")
+        with self.assertRaisesRegex(Invalid,"native capture"):
+            c._native_capture_level(offer,current=unavailable)
         store = w.broker.stores["private"]
         self.assertEqual(store.read().version,0)
         first = c._commit_native_capture(offer,current=current)
