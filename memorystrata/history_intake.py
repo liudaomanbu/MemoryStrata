@@ -26,6 +26,7 @@ MAX_SELECTION = 64 * 1024 * 1024
 MAX_FRAMES = 100_000
 PART_CHARS = 8192
 PART_BYTES = 16384
+_WINDOWS_STAT = os.name == "nt"
 ID = re.compile(r"[A-Za-z0-9_.:-]{1,160}\Z")
 HEX = re.compile(r"[a-f0-9]{64}\Z")
 FORBIDDEN = frozenset({
@@ -229,17 +230,35 @@ def _stamp(info):
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
+def _cross_stamp(info):
+    if not _WINDOWS_STAT:
+        return _stamp(info)
+    # CPython on Windows may expose BirthTime as path lstat ctime and
+    # ChangeTime as fstat ctime (CPython issue #157671). Compare only shared
+    # semantics across APIs, including birthtime when exposed. An available
+    # birthtime cannot silently match a missing one.
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+            getattr(info, "st_birthtime_ns", None))
+
+
 def _read(path, limit):
     try:
         before = _checked_path(path, False)
         _need(0 < before.st_size <= limit, "source_size_limit")
+        shared = _cross_stamp(before)
         flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
         with os.fdopen(os.open(path, flags), "rb") as f:
-            _need(_stamp(os.fstat(f.fileno())) == _stamp(before), "source_changed")
+            opened = os.fstat(f.fileno())
+            _need(_cross_stamp(opened) == shared, "source_changed")
             data = f.read(limit + 1)
-            _need(len(data) == before.st_size and _stamp(os.fstat(f.fileno())) == _stamp(before),
-                  "source_changed")
-        _need(_stamp(_checked_path(path, False)) == _stamp(before), "source_changed")
+            after_fd = os.fstat(f.fileno())
+            # Within each API, ctime retains its own meaning and must remain
+            # strictly unchanged. Do not replace that check with tolerance.
+            _need(len(data) == before.st_size and _stamp(after_fd) == _stamp(opened)
+                  and _cross_stamp(after_fd) == shared, "source_changed")
+        after_path = _checked_path(path, False)
+        _need(_stamp(after_path) == _stamp(before) and _cross_stamp(after_path) == shared,
+              "source_changed")
         return data
     except (OSError, UnicodeError):
         raise HistoryError("source_unavailable") from None

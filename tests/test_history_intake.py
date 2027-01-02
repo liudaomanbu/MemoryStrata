@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -386,6 +387,60 @@ class HistoryIntake(unittest.TestCase):
             result = self.preview()
         self.assertFalse(candidates(result))
         self.assertIn("source_changed", str(result))
+
+    def _stat_views(self):
+        path = self.source("stat-fixture", [header(), event("user_message", message="普通合成快照")])
+        raw = path.read_bytes()
+        info = path.stat()
+        shared = dict(st_dev=info.st_dev, st_ino=info.st_ino, st_size=len(raw),
+                      st_mtime_ns=101, st_birthtime_ns=50)
+        path_stat = dict(shared, st_ctime_ns=50)
+        fd_stat = dict(shared, st_ctime_ns=99)
+        return path, raw, path_stat, fd_stat
+
+    def _read_with_stat_views(self, path, path_before, path_after, fd_before, fd_after, *, windows):
+        # Only simulated stat results; the actual opened/read file is an
+        # ordinary isolated fixture. No links, concurrent writes or real data.
+        with patch.object(h, "_WINDOWS_STAT", windows), patch.object(
+                h, "_checked_path", side_effect=[SimpleNamespace(**path_before), SimpleNamespace(**path_after)]
+        ), patch.object(h.os, "fstat", side_effect=[SimpleNamespace(**fd_before), SimpleNamespace(**fd_after)]):
+            return h._read(path, h.MAX_FILE)
+
+    def test_windows_cross_api_ctime_semantics_and_old_birthtime_absence(self):
+        path, raw, pstat, fdstat = self._stat_views()
+        self.assertEqual(h._read(path, h.MAX_FILE), raw)  # real ordinary host fixture
+        self.assertNotEqual(pstat["st_ctime_ns"], fdstat["st_ctime_ns"])
+        self.assertEqual(self._read_with_stat_views(path, pstat, pstat, fdstat, fdstat, windows=True), raw)
+        # Python 3.11 may not expose st_birthtime_ns on either view.
+        old_path, old_fd = dict(pstat), dict(fdstat)
+        del old_path["st_birthtime_ns"], old_fd["st_birthtime_ns"]
+        self.assertEqual(self._read_with_stat_views(path, old_path, old_path, old_fd, old_fd, windows=True), raw)
+        with self.assertRaisesRegex(h.HistoryError, "source_changed"):
+            self._read_with_stat_views(path, pstat, pstat, fdstat, fdstat, windows=False)
+
+    def test_windows_cross_api_shared_metadata_mismatch_still_refused(self):
+        path, _, pstat, fdstat = self._stat_views()
+        for field in ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_birthtime_ns"):
+            with self.subTest(field=field):
+                wrong = dict(fdstat, **{field: fdstat[field]+1})
+                with self.assertRaisesRegex(h.HistoryError, "source_changed"):
+                    self._read_with_stat_views(path, pstat, pstat, wrong, wrong, windows=True)
+        missing = dict(fdstat)
+        del missing["st_birthtime_ns"]
+        with self.assertRaisesRegex(h.HistoryError, "source_changed"):
+            self._read_with_stat_views(path, pstat, pstat, missing, missing, windows=True)
+
+    def test_windows_each_api_ctime_and_shared_fields_must_remain_stable(self):
+        path, _, pstat, fdstat = self._stat_views()
+        for field in ("st_ctime_ns", "st_dev", "st_ino", "st_size", "st_mtime_ns", "st_birthtime_ns"):
+            with self.subTest(view="same_fd", field=field):
+                changed = dict(fdstat, **{field: fdstat[field]+1})
+                with self.assertRaisesRegex(h.HistoryError, "source_changed"):
+                    self._read_with_stat_views(path, pstat, pstat, fdstat, changed, windows=True)
+            with self.subTest(view="same_path", field=field):
+                changed = dict(pstat, **{field: pstat[field]+1})
+                with self.assertRaisesRegex(h.HistoryError, "source_changed"):
+                    self._read_with_stat_views(path, pstat, changed, fdstat, fdstat, windows=True)
 
     def test_known_id_with_ambiguous_bad_mirror_quarantines_primary(self):
         self.source("a", [header(),
