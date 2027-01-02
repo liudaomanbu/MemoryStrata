@@ -122,21 +122,37 @@ class _SourceProjection:
         self.books = books
         self.current = books if current is None else current
         self._indices = {}
+        self._scope_ids = {}
+        self._anchor_ids = {}
 
     def sources(self, level):
-        b = self.books[level]
-        return {rid for rid in b.raw if b.events[rid]["scope"] == self.scope}
+        if level not in self._scope_ids:
+            b = self.books[level]
+            self._scope_ids[level] = frozenset(
+                rid for rid in b.raw if b.events[rid]["scope"] == self.scope)
+        return set(self._scope_ids[level])
 
     def anchor_sources(self, level, anchor):
         b = self.books[level]
+        # One index per fixed request/partition, not one full scan per key.
         # The decision is affected by earlier/corrected claims and unresolved
         # originals, including pending originals without declared anchors.
-        # Never select only the surviving value and omit a hidden influence.
-        roots = {c["receipt"] for key, claims in b.by_key.items()
-                 if key[:2] == (self.scope, anchor) for c in claims}
-        roots.update(r for r in b.queue
-                     if b.events[r]["scope"] == self.scope and
-                     (not b.raw[r]["targets"] or anchor in b.raw[r]["targets"]))
+        if level not in self._anchor_ids:
+            by_anchor, general = {}, set()
+            for key, claims in b.by_key.items():
+                if key[0] == self.scope:
+                    by_anchor.setdefault(key[1], set()).update(c["receipt"] for c in claims)
+            for rid in b.queue:
+                if b.events[rid]["scope"] != self.scope:
+                    continue
+                targets = b.raw[rid]["targets"]
+                if not targets:
+                    general.add(rid)
+                for target in targets:
+                    by_anchor.setdefault(target, set()).add(rid)
+            self._anchor_ids[level] = by_anchor, general
+        by_anchor, general = self._anchor_ids[level]
+        roots = set(by_anchor.get(anchor, ())) | general
         # A derived owner-dated source retains its actual original dependency.
         todo = list(roots)
         while todo:
@@ -595,6 +611,11 @@ class Broker:
         """Untrusted collection cannot choose credentials, rank or provenance."""
         with self.lock:
             try:
+                # Until the complete controlled read/write chain is wired,
+                # do not create an ordinary unclassified fallback capture
+                # in a workspace whose new security configuration is active.
+                if self._security_policy is not None:
+                    return DENIED.copy()
                 level, uid, data = self._capture_fields(session, scope, external_id, content,
                                                       targets=targets, edition=edition, context=context)
                 forbidden = self._access(session, scope, level)
@@ -610,6 +631,7 @@ class Broker:
     def collect_selected(self, session, scope, level, selected):
         """Trusted intake only, with its workspace write lock and checked originals."""
         with self.lock:
+            require(self._security_policy is None, "controlled selected intake not integrated")
             require(type(selected) is list and 1 <= len(selected) <= 32 and level in self.stores
                     and not protected(level) and self.defaults.get(scope) == level, "invalid selected intake")
             checked = [self._capture_fields(session, scope, **row) for row in selected]
@@ -656,6 +678,9 @@ class Broker:
         require(not any(uid in other.events for k, other in books.items() if k != level),
                 "cannot replay between partitions")
         if op == "assess":
+            projection = self._source_projection(session, books, scope)
+            require(projection.permits(level, {data.get("receipt")}),
+                    "assessment source projection unavailable")
             raw = b.raw.get(data.get("receipt"))
             require(raw and not raw.get("authority") and not b.owner_only_source(data["receipt"]) and
                     (session.profile.raw_access or session.profile.actor == raw["origin"]),
@@ -792,6 +817,7 @@ class Broker:
                 require(self._current(stamp) and self._security_local_scope(session, scope, assigning=False) == binding,
                         "controlled read frontier changed")
                 session._security_seen.add(receipt)
+                session.taint = highest(session.taint, "private")
                 return {"status": "ready", "text": payload, "untrusted": True}
             except (Invalid, KeyError, TypeError, OSError):
                 return DENIED.copy()

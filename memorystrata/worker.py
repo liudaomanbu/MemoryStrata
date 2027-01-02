@@ -892,6 +892,11 @@ def assessed(reply, raw, rid):
     return {"outcome": "ok", "claims": claims}
 
 
+class _SourceProjectionUnavailable(Invalid):
+    """No authorized input was issued; do not fabricate an assessment."""
+
+
+
 class Worker:
     """Rescan the actual source, never treating a wake-up as the queue."""
 
@@ -934,14 +939,14 @@ class Worker:
 
     def _input(self, book, allowed, rid, *, sample=False, neighbors=True):
         c = self.client
-        require(rid in allowed and self._source_view is not None and self._source_view[0] is book,
-                "worker input lacks an authoritative projection")
+        if rid not in allowed or self._source_view is None or self._source_view[0] is not book:
+            raise _SourceProjectionUnavailable("worker input lacks an authoritative projection")
         _, stamp, view = self._source_view
         # The controlled private route presently certifies the local logical
         # adapter, not a distinct model endpoint. Do not reuse it to open a
         # transport. The existing structured local processor is pure data.
-        require(c.gate._security_policy is None or self.processor is structured,
-                "controlled processor endpoint not bound")
+        if c.gate._security_policy is not None and self.processor is not structured:
+            raise _SourceProjectionUnavailable("controlled processor endpoint not bound")
         roots = {rid}
         raw = book.raw[rid]
         item = {"operation": "sample" if sample else "extract", "current": raw["text"],
@@ -959,8 +964,8 @@ class Worker:
             item["before"] = [book.raw[i]["text"][-512:] for i in before]
             item["after"] = [book.raw[i]["text"][:512] for i in after]
         require(rank(screen(item)) <= rank("private") and len(stable(item)) <= MAX_BODY, "outside scope")
-        require(c.gate._current(stamp) and view.remember({"private": roots}),
-                "worker input source projection changed")
+        if not c.gate._current(stamp) or not view.remember({"private": roots}):
+            raise _SourceProjectionUnavailable("worker input source projection changed")
         self.client.session.taint = highest(self.client.session.taint, "private")
         return item
 
@@ -1066,6 +1071,8 @@ class Worker:
                 else:
                     data = {"outcome": "degraded", "claims": [], "reason": "incomplete_target_coverage",
                             "retry": "review all declared targets or obtain owner assessment"}
+        except _SourceProjectionUnavailable:
+            return "context_changed"
         except _NoSupportedCandidate:
             data = {"outcome": "degraded", "claims": [], "reason": "no_supported_candidate",
                     "retry": "have the owner review the original before settling it"}

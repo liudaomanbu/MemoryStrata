@@ -127,7 +127,7 @@ class Console:
         self.say("已记录原生提交；此凭条不授权任何动作。")
         return result
 
-    def _confirm_security_proposal(self, proposal, action_scope):
+    def _confirm_security_proposal(self, proposal, action_scope, *, expected_context):
         """Render the actual trusted snapshot, then bind the exact selection.
 
         The caller supplies a pending proposal from the trusted control plane,
@@ -151,10 +151,15 @@ class Console:
         # rendering preserves content while neutralizing terminal controls.
         shown = deepcopy(proposal)
         scope_snapshot = deepcopy(action_scope)
-        require(screen([shown["title"], *shown["options"]]) == "public",
+        require(type(expected_context) is dict and expected_context.keys() ==
+                {"device_id", "binding_epoch", "policy_epoch", "governance_frontier"}
+                and all(type(v) is str and v.strip() for v in expected_context.values()),
+                "invalid displayed governance frontier")
+        presented_context = deepcopy(expected_context)
+        require(screen([shown["title"], *shown["options"], *presented_context.values()]) == "public",
                 "controlled proposal requires prior redaction")
         self.say(show({"title": shown["title"], "target": shown["target"], "head": shown["head"],
-                       "action_scope": scope_snapshot}))
+                       "action_scope": scope_snapshot, "authority_context": presented_context}))
         for i, option in enumerate(shown["options"], 1):
             self.say(f"{i}. "+show(option))
         raw = self.ask("输入实际确认的编号，留空取消：")
@@ -169,7 +174,30 @@ class Console:
                 "selection does not authorize the displayed action scope")
         shown["chosen"] = index
         return self.w._record_console_turn(self.scope, native_id=uid(), text=raw,
-                                           proposal=shown, action_scope=scope_snapshot)
+                                           proposal=shown, action_scope=scope_snapshot,
+                                           expected_context=presented_context)
+
+    def _govern_security_observation(self):
+        """Native confirmation only for the new isolated observation type."""
+        self._require_native_console()
+        target = self.ask("输入新本机观察的准确凭条 ID（留空取消）：").strip()
+        if not target:
+            return
+        choice = self.ask("1 逻辑失效，2 隔离观察保护墓碑（原件保留，非永久清除），留空取消：").strip()
+        if not choice:
+            return
+        require(choice in ("1", "2"), "invalid governance choice")
+        reason = self.ask("输入此次治理理由，留空取消：")
+        if not reason.strip():
+            return
+        proposal, action_scope, current = self.w._prepare_security_governance(
+            self.scope, target, {"1": "invalidate", "2": "tombstone"}[choice], reason)
+        receipt = self._confirm_security_proposal(proposal, action_scope, expected_context=current)
+        if receipt is not None:
+            self._require_native_console()
+            result = self.w._consume_console_governance(self.scope, receipt["receipt"])
+            self.say("逻辑隔离"+("已记录。" if result["status"] == "recorded" else "已有记录。")
+                     +"原件保留；未执行永久清除。")
 
     def version(self):
         return self.owner("status")["version"]
@@ -815,7 +843,7 @@ class Console:
                 self.say(f"{self.scope}：版本 {state['version']}，待处理原件 {state['progress']['pending']} 条。")
                 self.say("1 待审  2 新增或纠错  3 查日期与撤回  4 待处理原件  5 检索  6 任务  7 备份  8 暂停  9 本机模型  10 人工保留原文  11 应急净化与墓碑（逻辑副本）")
                 if getattr(self.w, "security_enabled", False):
-                    self.say("12 记录原生普通发言（不是动作授权）")
+                    self.say("12 记录原生普通发言（不是动作授权）  13 治理新本机观察（原件保留）")
             else:
                 self.say("已暂停，不能读写记忆。8 重新启用")
             option = self.ask("输入编号，留空退出：").strip()
@@ -833,6 +861,8 @@ class Console:
                     self.reserved()
                 elif not paused and option == "12" and getattr(self.w, "security_enabled", False):
                     self.owner_turn()
+                elif not paused and option == "13" and getattr(self.w, "security_enabled", False):
+                    self._govern_security_observation()
                 elif not paused and option in "1234567" and len(option) == 1:
                     [self.queue, self.intake, self.inspect, self.pending, self.search,
                      self.task, self.backup][int(option)-1]()

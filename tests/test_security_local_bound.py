@@ -447,7 +447,7 @@ class WorkspaceLocalBinding(unittest.TestCase):
         # binding. Use fictional current material; do not exercise a native
         # owner control plane, model, governance operation or external host.
         raw = c.call({"action": "capture", "id": "fictional", "text": "ordinary sample"})
-        self.assertEqual(raw["status"], "received")
+        self.assertEqual(raw, {"status": "denied"})
         for request in (
             {"action": "pending", "level": "private"},
             {"action": "start", "day": "2031-05-02"},
@@ -465,4 +465,21 @@ class WorkspaceLocalBinding(unittest.TestCase):
         # ordinary structured processor cannot receive unbound material.
         with self.assertRaises(Invalid):
             Worker(c)._snapshot()
-        self.assertEqual(w.broker.stores["private"].read().version, 1)
+        self.assertEqual(w.broker.stores["private"].read().version, 0)
+
+    @unittest.skipUnless(which("git"), "git is required")
+    def test_non_native_console_cannot_supply_governance_selection(self):
+        from memorystrata.console import Console
+        from memorystrata.workspace import Workspace
+        root = Path(self.enterContext(TemporaryDirectory()))
+        w = Workspace.create(root/"fixture", self.config(), device_id="node-fixture")
+        # A test callable is not a human submission. The native check must
+        # reject before any ask, receipt write or governance action.
+        def trap(*args, **kwargs):
+            self.fail("untrusted callback must not reach native input")
+        c = Console(w, "unit", ask=trap, say=trap)
+        with self.assertRaises(Invalid):
+            c._confirm_security_proposal({}, {}, expected_context={})
+        with self.assertRaises(Invalid):
+            c._govern_security_observation()
+        self.assertEqual(w.broker.stores["private"].read().version, 0)
