@@ -132,3 +132,58 @@ class Edit(unittest.TestCase):
         self.assertEqual(b.query("unit", "strategy", NEXT)["value"], "second")
         self.assertEqual(b.query("unit", "strategy", "2020-01-04")["status"], "absent")
         self.assertNotIn("until", b.effective(("unit", "strategy", DAY)))
+
+    def test_projected_tombstone_denies_draft_stage_preview_and_old_receipt(self):
+        from copy import deepcopy
+        from unittest.mock import patch
+        from memorystrata.book import Book
+        from test_security_local_bound import admission, event as control_event, governance_events
+
+        def projection(target):
+            # Replay-only fixture over ordinary disposable originals.  The
+            # synthetic governance rows are NEVER published or treated as a
+            # real owner action.
+            full = Book()
+            # Direct ordinary-capture tombstones are intentionally not
+            # enabled. Use the supported isolated-observation projection
+            # as an actual upstream dependency in this in-memory replay.
+            observation = "fictional-upstream"
+            existing_events = list(self.store.read().events.values())
+            first_time, last_time = existing_events[0]["at"], existing_events[-1]["at"]
+            control = control_event(observation, "security-observe", {"payload": "fictional source"},
+                                    admission=admission(1, observation))
+            full.accept({**control, "at": first_time})
+            for position, existing in enumerate(existing_events, 2):
+                event = deepcopy(existing)
+                if event["id"] == target:
+                    event["admission"] = admission(position, target, C=[observation])
+                full.accept(event)
+            for row in governance_events("testmask", observation, "tombstone", "fictional reason", None):
+                full.accept({**row, "at": last_time})
+            return full
+
+        book = self.store.read()
+        first = next(iter(book.raw))
+        original = deepcopy(book.events[first])
+        latest = projection(first)
+        with patch("memorystrata.draft.read_snapshot", return_value=(None, None, latest)):
+            with self.assertRaises(Invalid):
+                edit(self.w, "unit", self.file, **SLOT)
+            self.assertFalse(self.file.exists())
+        self.prepare()
+        with patch("memorystrata.draft.read_snapshot", return_value=(None, None, latest)):
+            with self.assertRaises(Invalid):
+                self.review()
+        self.assertEqual(self.store.read().events[first], original)
+
+        # Positive existing owner-only ordinary edit, followed by a pure
+        # projection fixture with its acceptance invalidated. No old
+        # original or stored bytes may be returned as an idempotent answer.
+        plan = self.review()
+        result = self.review(plan["approve"])
+        observed = deepcopy(self.store.read().events[result["receipt"]])
+        latest = projection(result["receipt"])
+        with patch("memorystrata.draft.read_snapshot", return_value=(None, None, latest)):
+            with self.assertRaises(Invalid):
+                self.review(plan["approve"])
+        self.assertEqual(self.store.read().events[result["receipt"]], observed)

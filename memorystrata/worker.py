@@ -826,13 +826,21 @@ class LocalModel:
                        "response_format": shape})
         require(len(body) <= MAX_BODY, "input over model budget")
         conn = HTTPConnection("127.0.0.1", self.port, timeout=self.timeout)
+        dispatched = False
         try:
-            # Keep the policy generation fixed from final-byte check through
-            # local dispatch; never hold the writer lock during inference.
-            with self.send_guard(), locked(c.w.lockfile):
+            # Keep the actual source selection and policy generation fixed
+            # through final-byte dispatch; drop the locks before inference.
+            with self.send_guard(), locked(c.w.lockfile), c.gate.lock:
+                bound = getattr(self, "_bound_source", None)
+                if (bound is None or c.gate._security_policy is not None
+                        or not c.gate._current(bound[0]) or
+                        not bound[1].permits("private", bound[2], payload=body.decode())):
+                    raise _SourceProjectionUnavailable("inference source or endpoint unavailable")
                 permit = c.gate.release(c.session, c.scope, "inference", self.destination,
                                         "private", body.decode())
-                require(permit.get("sha256") == sha(body), "inference not permitted")
+                if permit.get("sha256") != sha(body):
+                    raise _SourceProjectionUnavailable("inference not permitted")
+                dispatched = True  # a failed transport thereafter is not proof of no send
                 _local_transport(conn.request, "POST", PATH, body,
                                  {"Content-Type": "application/json", "Connection": "close"})
             response = _local_transport(conn.getresponse)
@@ -847,6 +855,10 @@ class LocalModel:
             # is the evidence, even if the truncated bytes happen to parse.
             if response.length not in (None, 0):
                 raise _LocalServiceUnavailable("local transfer incomplete")
+        except Invalid as exc:
+            if not dispatched and not isinstance(exc, _SourceProjectionUnavailable):
+                raise _SourceProjectionUnavailable("inference admission changed") from exc
+            raise
         finally:
             conn.close()
         data = parse(raw)
@@ -966,6 +978,8 @@ class Worker:
         require(rank(screen(item)) <= rank("private") and len(stable(item)) <= MAX_BODY, "outside scope")
         if not c.gate._current(stamp) or not view.remember({"private": roots}):
             raise _SourceProjectionUnavailable("worker input source projection changed")
+        if isinstance(self.processor, LocalModel):
+            self.processor._bound_source = (stamp, view, frozenset(roots))
         self.client.session.taint = highest(self.client.session.taint, "private")
         return item
 
@@ -1226,6 +1240,8 @@ class NativeDigest(Worker):
 
     def prepare(self, rid, original_sha, *, held=False):
         from . import anchor_extract
+        if self.client.gate._security_policy is not None:
+            return None  # the controlled route has no distinct model endpoint yet
         b, allowed = self._snapshot(held=held)
         queued = b.queue.get(rid, {})
         if (rid not in allowed or sha(b.raw[rid]["text"].encode()) != original_sha
@@ -1240,9 +1256,17 @@ class NativeDigest(Worker):
         _, stamp, view = self._source_view
         if not self.client.gate._current(stamp) or not view.whole_scope("private"):
             return None
-        item = self._input(b, allowed, rid)
-        if not view.remember({"private": view.sources("private")}):
+        try:
+            item = self._input(b, allowed, rid)
+        except _SourceProjectionUnavailable:
             return None
+        roots = frozenset(view.sources("private"))
+        if not view.remember({"private": roots}):
+            return None
+        # Both catalogue and existence predicates derive from the exact same
+        # whole-scope view. Do not fabricate a truncated Book or let a new
+        # unreadable anchor turn into a "new anchor" in the old pure helper.
+        self.processor._bound_source = (stamp, view, roots)
         catalog = anchor_extract.anchor_catalog(b, self.client.scope, level="private")
         # A single immutable book snapshot feeds conversion. Commit compares
         # the whole raw, neighboring text, authority generation and catalog.
@@ -1258,12 +1282,20 @@ class NativeDigest(Worker):
     def evaluate(self, rid, prepared):
         from . import anchor_extract
         b, item, _ = prepared
-        confirmed_empty = temporary_failure = False
+        bound = getattr(self.processor, "_bound_source", None)
+        if (bound is None or self._source_view is None or self._source_view[0] is not b
+                or self.client.gate._security_policy is not None
+                or not self.client.gate._current(bound[0])):
+            return None
+        confirmed_empty = temporary_failure = source_unavailable = False
 
         def exchange(*args, **kwargs):
-            nonlocal temporary_failure
+            nonlocal temporary_failure, source_unavailable
             try:
                 return self.processor._exchange(*args, **kwargs)
+            except _SourceProjectionUnavailable:
+                source_unavailable = True
+                raise
             except _LocalServiceUnavailable:
                 temporary_failure = True
                 raise
@@ -1287,6 +1319,8 @@ class NativeDigest(Worker):
 
         result = anchor_extract.extract(b, self.client.scope, item["current"], level="private",
                     source_kind="user", targets=tuple(item["targets"]), infer=infer)
+        if source_unavailable:
+            return None  # no complete authorized evaluation; retain original intent
         if temporary_failure:
             return self._TEMPORARY.copy()
         trace = {"routing": result["routing"], "audit": result["audit"],
@@ -1328,6 +1362,8 @@ class NativeDigest(Worker):
         return self._recorded(prepared[0], rid, self._TEMPORARY, epoch)
 
     def commit_native(self, rid, original_sha, fingerprint, data, epoch):
+        if data is None:
+            return "superseded"  # no assessment was authorized; no degraded event
         c = self.client
         with locked(c.w.lockfile):
             again = self.prepare(rid, original_sha, held=True)
