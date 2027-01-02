@@ -743,6 +743,80 @@ class WorkspaceLocalBinding(unittest.TestCase):
         self.assertEqual(store.read().version, 2)
         self.assertEqual(store.read().events[private], original)
 
+    @unittest.skipUnless(which("git"), "git is required")
+    def test_owner_receipt_cannot_disclose_global_position_of_hidden_prefix(self):
+        from types import SimpleNamespace
+        from memorystrata.client import Client
+        from memorystrata.harness_plugins import Binding, CaptureOffer
+        from memorystrata.journal import stable
+        from memorystrata.operator import operate
+        from memorystrata.project_cli import run
+        from memorystrata.workspace import Workspace, _local_route
+
+        cfg = self.config()
+        cfg["local_security"]["bindings"][0]["host"] = "codex"
+        hidden_route = _local_route("host-only").record()
+        cfg["local_security"]["tiers"].append({
+            **deepcopy(cfg["local_security"]["tiers"][2]),
+            "tier_id":"host-only-tier","display":"Host only","routes":[hidden_route]})
+        cfg["local_security"]["bindings"].append({
+            **cfg["local_security"]["bindings"][0],"id":"host-only","host":"agy",
+            "tier_id":"host-only-tier","route":hidden_route})
+        root = Path(self.enterContext(TemporaryDirectory()))
+        def collect(w, host, ident, session, turn_id):
+            generation, current = "c"*32, lambda: True
+            client = Client._from_native_binding(w,"unit",binding_id=ident,host=host,
+                        generation=generation,current=current,native_session=session)
+            self.addCleanup(client.close)
+            pair = Binding(host,"unit",ident,session,True,True)
+            occurrence = "h-"+sha(stable(["native-capture","unit",ident,host,session,turn_id]))[:52]
+            offer = CaptureOffer(occurrence,pair,int(generation,16),turn_id,"fictional original",object())
+            result = client._commit_native_capture(offer,current=current)
+            self.assertEqual(result["status"],"received")
+            return result["receipt"]
+        def visible(w):
+            return collect(w,"codex","fixture","fixture-session","same-visible")
+        def precursor(w):
+            return collect(w,"agy","host-only","other-fictional-session","precursor")
+        def read(w, rid):
+            args = {"action":"receipt","id":rid}
+            direct = operate(w,"unit",args)
+            request = root/"receipt-request.json"
+            request.write_bytes(stable(args))
+            cli = run(SimpleNamespace(verb="admin",home=w.root,scope="unit",input=request))
+            self.assertEqual(cli,direct)
+            return direct
+
+        # Identical visible occurrence, independent disposable ledgers. A
+        # second native-shaped fixture binding contributes no C/K or after
+        # dependency to the visible input. It still shifts global position.
+        ordinary = Workspace.create(root/"only-visible",cfg,device_id="node-fixture")
+        first = visible(ordinary)
+        self.assertEqual(read(ordinary,first)["admission"]["acceptance_position"],1)
+        mixed = Workspace.create(root/"hidden-before",cfg,device_id="node-fixture")
+        hidden = precursor(mixed)
+        last = visible(mixed)
+        self.assertEqual(first,last)
+        book = mixed.broker.stores["private"].read()
+        original = deepcopy(book.events[last])
+        self.assertEqual(original["admission"]["after"],[])
+        self.assertEqual(original["admission"]["acceptance_position"],2)
+        denied = {"status":"unavailable"}
+        self.assertEqual(read(mixed,hidden),denied)
+        self.assertEqual(read(mixed,last),denied)
+        self.assertEqual(read(mixed,"missing"),denied)
+        self.assertEqual(mixed.broker.stores["private"].read().events[last],original)
+
+        # A separately configured, fully permitted route may disclose that
+        # same real sequence two, without renumbering the authoritative row.
+        allowed = deepcopy(cfg)
+        allowed["local_security"]["tiers"][-1]["routes"].append(_local_route("",console=True).record())
+        clear = Workspace.create(root/"both-visible",allowed,device_id="node-fixture")
+        prior = precursor(clear)
+        second = visible(clear)
+        self.assertEqual(read(clear,prior)["admission"]["acceptance_position"],1)
+        self.assertEqual(read(clear,second)["admission"]["acceptance_position"],2)
+
     def test_owner_console_route_uses_each_current_control_and_content_source(self):
         from memorystrata.book import Book
         from memorystrata.workspace import _local_route

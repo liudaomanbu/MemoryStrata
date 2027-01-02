@@ -531,7 +531,22 @@ def _operate(w: Workspace, scope, request):
         if w.security_enabled:
             # The full receipt exposes these reference identities even
             # where they are chronology rather than content dependencies.
-            roots.update(b.events[uid].get("admission", {}).get("after", ()))
+            admission = b.events[uid].get("admission")
+            if admission is not None:
+                roots.update(admission["after"])
+                # The returned original includes a *global* acceptance
+                # position, not a count scoped to this binding, route or
+                # tier. Every earlier row contributes to that observation.
+                # The pinned Book is in authoritative acceptance order;
+                # verify the exact boundary and the current route for the
+                # entire disclosed prefix, without touching the original.
+                position = admission["acceptance_position"]
+                require(type(position) is int and 1 <= position <= b.version,
+                        "invalid acceptance position")
+                prefix = tuple(b.events)[:position]
+                require(len(prefix) == position and prefix[-1] == uid,
+                        "invalid acceptance prefix")
+                roots.update(prefix)
             if b.events[uid]["op"] == "security-governance":
                 previous = b.events[uid]["data"]["previous"]
                 if previous is not None:
