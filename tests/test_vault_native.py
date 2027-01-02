@@ -148,13 +148,51 @@ class VaultNativeTests(TestCase):
             self.publish(vault, operation="second", data=sealed({RAW2: b"fixture two\n"}), after=0)
         self.assertEqual(self.head(self.repo), accepted)
 
-    def test_human_paths_not_permitted_even_in_trial(self):
+    def _assert_trial_human_path_rejected(self, *, expected_disk=None):
         linked = self.linked()
+        human = linked / "human.md"
+        # Checkout may materialize CRLF when Git core.autocrlf is enabled.
+        # The human worktree bytes and the committed/staged blob are distinct.
+        disk_before = human.read_bytes()
+        self.assertIn(disk_before, (b"human old\n", b"human old\r\n"))
+        if expected_disk is not None:
+            self.assertEqual(disk_before, expected_disk)
         vault = self.active(self.binding(linked, "trial/one"))
-        with self.assertRaises(native.VaultError):
-            self.publish(vault, data=sealed({**snapshot(), "human.md": b"must not write"}))
-        self.assertEqual((linked / "human.md").read_bytes(), b"human old\n")
+        self.assertEqual(human.read_bytes(), disk_before)
         self.assertEqual(self.head(linked), self.base)
+        self.assertEqual(self.head(self.repo), self.base)
+        staged_oid = self.git(linked, "rev-parse", ":human.md").strip().decode()
+        staged_before = self.git(linked, "cat-file", "blob", staged_oid)
+        committed_before = self.git(linked, "show", self.base + ":human.md")
+        self.assertEqual(staged_before, b"human old\n")
+        self.assertEqual(committed_before, staged_before)
+        index_before = vault.index.read_bytes()
+        state_before = vault.state_path.read_bytes()
+        objects_before = self.git(linked, "count-objects", "-v")
+        self.assertFalse(vault.index_lock.exists())
+
+        with self.assertRaisesRegex(native.VaultError, "^invalid_managed_snapshot$"):
+            self.publish(vault, data=sealed({**snapshot(), "human.md": b"must not write"}))
+        self.assertEqual(human.read_bytes(), disk_before)
+        self.assertEqual(vault.index.read_bytes(), index_before)
+        self.assertEqual(self.git(linked, "rev-parse", ":human.md").strip().decode(), staged_oid)
+        self.assertEqual(self.git(linked, "cat-file", "blob", staged_oid), staged_before)
+        self.assertEqual(self.git(linked, "show", self.base + ":human.md"), committed_before)
+        self.assertEqual(self.head(linked), self.base)
+        self.assertEqual(self.head(self.repo), self.base)
+        self.assertEqual(vault.state_path.read_bytes(), state_before)
+        self.assertEqual(self.git(linked, "count-objects", "-v"), objects_before)
+        self.assertFalse(vault.index_lock.exists())
+        self.assertFalse((linked / RAW1).exists())
+
+    def test_human_paths_not_permitted_even_in_trial(self):
+        self._assert_trial_human_path_rejected()
+
+    def test_human_paths_not_permitted_even_in_trial_with_local_autocrlf(self):
+        # Explicitly reproduce Git's CRLF checkout in this temporary fixture;
+        # never alter the user's or runner's global Git configuration.
+        self.git(self.repo, "config", "--local", "core.autocrlf", "true")
+        self._assert_trial_human_path_rejected(expected_disk=b"human old\r\n")
 
     def test_wrong_worktree_and_branch_and_generation(self):
         linked = self.linked()
