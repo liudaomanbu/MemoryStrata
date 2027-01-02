@@ -640,6 +640,31 @@ class HistoryIntake(unittest.TestCase):
         self.assertNotIn("已清原话", str(result))
         self.assertNotIn("另一声明", str(result))
 
+    def test_protected_stream_unsealed_tail_holds_clean_replica_only(self):
+        self.source("clean", [header(), event("user_message", id="u1", message="洁净复制正文")])
+        tail = line(event("user_message", id="u1", message="未封口🙂"))
+        raw = line(header(cwd="/home/fiction/restricted/work")) + tail[:tail.index("🙂".encode())+2]
+        self.source("protected-copy", [], raw=raw)
+        self.source("other", [header(), event("user_message", id="u1", message="别源独立正文")],
+                    ns="independent-archive")
+        result = self.preview()
+        self.assertEqual([body(x) for x in candidates(result)], ["别源独立正文"])
+        self.assertNotIn("洁净复制正文", str(result))
+        self.assertIn("unsealed_tail", str(result))
+        self.assertIn("ambiguous_protected_mirror", str(result))
+
+    def test_protected_stream_malformed_known_message_without_id_holds_replica_only(self):
+        self.source("clean", [header(), event("user_message", id="u1", message="洁净复制正文")])
+        self.source("protected-copy", [header(cwd="/home/fiction/restricted/work"),
+                     event("user_message", message=["无法辨识的结构"])])
+        self.source("other", [header(), event("user_message", id="u1", message="别源独立正文")],
+                    ns="independent-archive")
+        result = self.preview()
+        self.assertEqual([body(x) for x in candidates(result)], ["别源独立正文"])
+        self.assertNotIn("洁净复制正文", str(result))
+        self.assertIn("ambiguous_protected_mirror", str(result))
+        self.assertIn("session_metadata_protected", str(result))
+
     def test_actual_source_cli_no_output_after_stale_snapshot(self):
         path = self.source("a", [header(), event("user_message", message="测试")])
         sel = self.root/"selection.json"

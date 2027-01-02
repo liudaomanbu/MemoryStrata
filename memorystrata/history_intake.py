@@ -643,6 +643,23 @@ def _ordered_aliases(group):
     return sorted(group["aliases"], key=lambda key: (group["aliases"][key][3][1], key))
 
 
+def _known_message_envelope(entry, frame):
+    """Recognize a known message shape without guessing a missing identity."""
+    obj = frame.obj
+    if entry["dialect"].startswith("codex-"):
+        payload = obj.get("payload")
+        if type(payload) is not dict:
+            return False
+        if obj.get("type") == "event_msg":
+            if payload.get("type") in ("user_message", "agent_message"):
+                return True
+            item = payload.get("item")
+            return (payload.get("type") == "item_completed" and type(item) is dict
+                    and item.get("type") in ("UserMessage", "AgentMessage"))
+        return obj.get("type") == "response_item" and payload.get("type") == "message"
+    return entry["dialect"] == "claude-code-jsonl-v1" and obj.get("type") in ("user", "assistant")
+
+
 def _declared_occurrence(entry, frame):
     """A malformed known envelope with a clear id can quarantine its mirrors.
 
@@ -846,6 +863,13 @@ def preview(selection):
                     repeats[m["id"]] = repeats.get(m["id"], 0) + 1
         for f in frames:
             if f.problem:
+                if protection:
+                    # The selected stream's header and session were checked,
+                    # but this damaged event supplies no trustworthy identity.
+                    # Keep the ambiguity local to that stream; never parse or
+                    # infer an id from the damaged bytes.
+                    protected_streams.add(_stream_key(e))
+                    protected_fallback_streams.add(_stream_key(e))
                 continue
             obj = f.obj
             problem = _block(protection, _classify(obj))
@@ -857,9 +881,11 @@ def preview(selection):
                 declared = _declared_occurrence(e, f)
                 if declared is not None and cause not in ("unproven_tool_result_mirror", "unproven_mirror"):
                     occurrences.add(declared, blocked=cause, link=False)
-                elif protection and str(exc) in ("unproven_context_mirror", "unproven_mirror"):
+                elif protection and (_known_message_envelope(e, f)
+                                     or str(exc) in ("unproven_context_mirror", "unproven_mirror")):
                     # This recognized message in a protected replica lacks an
-                    # exact id. Its counterpart cannot be proven distinct
+                    # exact id, including known envelopes with malformed
+                    # content. Its counterpart cannot be proven distinct
                     # merely by choosing another copy of the same stream.
                     protected_streams.add(_stream_key(e))
                     protected_fallback_streams.add(_stream_key(e))
