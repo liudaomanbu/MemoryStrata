@@ -390,7 +390,30 @@ class LocalEngineCore:
             self._touch()
             # Original Client performs all authorization, currentness,
             # taint, physical data integrity and pin semantics.
-            return b.client.call(clean)
+            result = b.client.call(clean)
+            # A semantic query can run an explicitly admitted local encoder.
+            # Never deliver recall after the original runtime binding expires
+            # or is otherwise lost while the query is being evaluated.
+            if op == "recall" and (self._find(token) is not b or self._paused or self._stopping):
+                return DENIED.copy()
+            return result
+
+    def configure_semantic(self, token, encoder=None):
+        """Trusted host opt-in for the original live binding; no wire action."""
+        with self._lock:
+            bound = self._find(token)
+            if bound is None or self._paused or self._stopping:
+                return False
+            return bound.client.configure_semantic(encoder)
+
+    def build_semantic(self, token, day):
+        """Explicit trusted maintenance, never part of ordinary reads/ticks."""
+        with self._lock:
+            bound = self._find(token)
+            if bound is None or self._paused or self._stopping:
+                return False
+            built = bound.client.build_semantic(day)
+            return bool(built and self._find(token) is bound and not self._paused and not self._stopping)
 
     def session_active(self, token):
         """Check the original binding, without returning a session credential."""

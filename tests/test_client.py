@@ -635,3 +635,169 @@ class ClientTests(unittest.TestCase):
                                input=packet, capture_output=True, check=True, timeout=60)
         self.assertEqual([json.loads(line)["status"] for line in reply.stdout.splitlines()], ["denied", "absent"])
         self.assertEqual(self.admin("status")["version"], 0)
+
+
+@unittest.skipUnless(which("git"), "ordinary Git-backed fixture required")
+class SemanticClientTests(unittest.TestCase):
+    """Only a deterministic in-process encoder; the Git and SQLite are real."""
+
+    def setUp(self):
+        from memorystrata.semantic_sqlite import LocalEncoder
+        from test_recall import key
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.w = Workspace.create(self.root / "vault", default_config("unit"))
+        self.c = Client(self.w, "unit")
+        self.addCleanup(self.c.close)
+        self.store = self.w.broker.stores["private"]
+        self.store.commit(key("fruit", "orange trees") + key("orchard", "apples") + key("wall", "brick wall"))
+        self.calls = []
+        self.failed = False
+
+        def encode(value):
+            self.calls.append(value)
+            if self.failed:
+                raise ValueError("synthetic encoder failure")
+            return [1.0, 0.0] if any(w in value for w in ("orange", "citrus", "apples")) else [0.0, 1.0]
+
+        self.encoder = LocalEncoder("synthetic-local", 2, "mean", encode)
+
+    def recall(self, query, **kwargs):
+        return self.c.call({"action": "recall", "day": DAY, "mode": "question", "query": query, **kwargs})
+
+    def test_explicit_semantic_rrf_is_optional_and_requires_a_fresh_read(self):
+        from unittest.mock import patch
+        from memorystrata.git_bridge import pinned_snapshot
+        before, _ = pinned_snapshot(self.store.path)
+        # Default and missing cache must not open SQLite or invoke encoding.
+        with (patch("memorystrata.semantic_sqlite._connection") as opened,
+              patch("sqlite3.connect") as connected):
+            lexical = self.recall("orange")
+            self.assertEqual([(x["anchor"], x["match"]) for x in lexical["items"]], [("fruit", "literal")])
+            self.assertFalse(self.c.build_semantic(DAY))
+            self.assertTrue(self.c.configure_semantic(self.encoder))
+            self.assertEqual(self.recall("orange"), lexical)
+            opened.assert_not_called()
+            connected.assert_not_called()
+        self.assertFalse(self.calls)
+        self.assertFalse(list((self.w.root / "cache").glob("*.sqlite")))
+        self.assertTrue(self.c.build_semantic(DAY))
+        self.assertCountEqual(self.calls, ["fruit\norange trees", "orchard\napples", "wall\nbrick wall"])
+        self.assertEqual(len(list((self.w.root / "cache").glob("semantic-*.sqlite"))), 1)
+        result = self.recall("orange")
+        self.assertEqual([(r["anchor"], r["match"]) for r in result["items"]],
+                         [("fruit", "hybrid"), ("orchard", "semantic")])
+        self.assertEqual(self.calls[-1], "orange")
+        self.assertTrue(all("pin" not in row and "score" not in row for row in result["items"]))
+        synonym = self.recall("citrus")
+        self.assertEqual({r["anchor"] for r in synonym["items"]}, {"fruit", "orchard"})
+        read = self.c.call({"action": "read", "anchor": "fruit", "day": DAY})
+        self.assertEqual((read["status"], read["value"]), ("ready", "orange trees"))
+        self.assertEqual(self.c.call({"action": "check", "pin": read["pin"], "day": DAY}), {"status": "ready"})
+        count = len(self.calls)
+        self.assertEqual(self.c.call({"action": "recall", "day": DAY, "query": "orange"})["items"][0]["anchor"], "fruit")
+        self.assertEqual(len(self.calls), count)  # literal is unchanged
+        self.assertEqual(pinned_snapshot(self.store.path)[0], before)
+
+    def test_semantic_faults_and_new_git_publication_keep_current_lexical_only(self):
+        from memorystrata.semantic_sqlite import LocalEncoder
+        from test_journal import receipt, review
+        before = self.recall("orange")
+        self.assertTrue(self.c.configure_semantic(self.encoder))
+        self.assertTrue(self.c.build_semantic(DAY))
+        cache, = (self.w.root / "cache").glob("semantic-*.sqlite")
+        pin = self.c.call({"action": "read", "anchor": "fruit", "day": DAY})["pin"]
+        self.failed = True
+        self.assertEqual(self.recall("orange"), before)
+        self.failed = False
+        self.calls.clear()
+        # A changed local model identity cannot borrow a previously valid
+        # cache, even when its encoder function/dimensions happen to match.
+        other = LocalEncoder("synthetic-other-model", 2, "mean", self.encoder.encode)
+        self.assertTrue(self.c.configure_semantic(other))
+        self.assertEqual(self.recall("orange"), before)
+        self.assertFalse(self.calls)
+        self.assertFalse(self.c.configure_semantic({"model": "synthetic-local"}))
+        self.assertEqual(self.recall("orange"), before)
+        self.assertFalse(self.calls)
+        self.assertTrue(self.c.configure_semantic(self.encoder))
+        original = cache.read_bytes()
+        cache.write_bytes(b"synthetic broken SQLite cache")
+        self.calls.clear()
+        self.assertEqual(self.recall("orange"), before)
+        self.assertFalse(self.calls)
+        cache.write_bytes(original)
+        self.store.commit(receipt("new-fruit", "yellow plums", anchor="fruit", day=2) + [
+            review("new-fruit", ["fruit", "new-fruit"], uid="review-new-fruit", anchor="fruit", day=2)])
+        self.assertEqual(self.recall("orange")["items"], [])
+        self.assertEqual([(x["anchor"], x["value"], x["match"]) for x in self.recall("plums")["items"]],
+                         [("fruit", "yellow plums", "literal")])
+        self.assertFalse(self.calls)  # source mismatch did not read/query old vectors
+        self.assertNotEqual(self.c.call({"action": "check", "pin": pin, "day": DAY})["status"], "ready")
+        self.assertTrue(self.c.build_semantic(DAY))
+        self.assertEqual([r["anchor"] for r in self.recall("citrus")["items"]], ["orchard"])
+        cache.unlink()
+        self.calls.clear()
+        self.assertEqual(self.recall("plums")["items"][0]["value"], "yellow plums")
+        self.assertFalse(self.calls)
+        self.assertFalse(cache.exists())  # no read-triggered rebuild
+
+    def test_semantic_config_is_neither_a_wire_field_nor_a_session_grant(self):
+        from unittest.mock import patch
+        self.assertTrue(self.c.configure_semantic(self.encoder))
+        self.assertTrue(self.c.build_semantic(DAY))
+        peer = Client(self.w, "unit")
+        self.addCleanup(peer.close)
+        self.calls.clear()
+        with patch("memorystrata.semantic_sqlite._connection") as opened:
+            self.assertEqual(peer.call({"action": "recall", "day": DAY, "mode": "question", "query": "citrus"})["items"], [])
+            self.assertEqual(self.recall("orange", semantic=True), {"status": "denied"})
+            self.assertFalse(peer.configure_semantic({"encoder": "synthetic-local"}))
+            # A normal explicit session retirement clears its opt-in;
+            # the already-built derivative never reissues authority.
+            self.c.close()
+            self.assertFalse(self.c.configure_semantic(self.encoder))
+            self.assertFalse(self.c.build_semantic(DAY))
+            self.assertEqual(self.recall("orange"), {"status": "denied"})
+            opened.assert_not_called()
+        self.assertFalse(self.calls)
+
+    def test_missing_optional_sqlite_clears_previous_opt_in(self):
+        from importlib import import_module
+        from unittest.mock import patch
+
+        lexical = self.recall("orange")
+        self.assertTrue(self.c.configure_semantic(self.encoder))
+        self.assertTrue(self.c.build_semantic(DAY))
+        self.assertEqual(self.recall("orange")["items"][0]["match"], "hybrid")
+        self.calls.clear()
+        # Force the real optional module import to encounter an unavailable
+        # sqlite3 dependency, while preserving the previous in-process opt-in.
+        with patch.dict(sys.modules, {"sqlite3": None}):
+            sys.modules.pop("memorystrata.semantic_sqlite", None)
+            with self.assertRaises(ModuleNotFoundError) as missing:
+                import_module("memorystrata.semantic_sqlite")
+            self.assertEqual(missing.exception.name, "sqlite3")
+            self.assertFalse(self.c.configure_semantic({"model": "invalid"}))
+            self.assertEqual(self.recall("orange"), lexical)
+            self.assertFalse(self.c.build_semantic(DAY))
+            self.assertTrue(self.c.configure_semantic(None))
+        # Restoring the optional module cannot revive the old opt-in.
+        self.assertEqual(self.recall("orange"), lexical)
+        self.assertFalse(self.c.build_semantic(DAY))
+        self.assertFalse(self.calls)
+
+    def test_current_ordinary_refusal_prevents_optional_cache_and_lexical_disclosure(self):
+        from unittest.mock import patch
+        self.assertTrue(self.c.configure_semantic(self.encoder))
+        self.assertTrue(self.c.build_semantic(DAY))
+        self.calls.clear()
+        # New #433 ordinary same-session fixture. No stored or stale grant,
+        # cross-scope/protected access, OS privilege or regrant experiment.
+        self.c.gate.authorize(self.c.session, "unit", "private", allow=False)
+        with patch("memorystrata.semantic_sqlite._connection") as opened:
+            self.assertEqual(self.recall("orange", required=["fruit"]), {"status": "denied"})
+            self.assertEqual(self.recall("orange")["items"], [])
+            self.assertFalse(self.c.configure_semantic(self.encoder))
+            self.assertFalse(self.c.build_semantic(DAY))
+            opened.assert_not_called()
+        self.assertFalse(self.calls)
