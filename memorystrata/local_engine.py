@@ -14,6 +14,7 @@ from time import monotonic
 from .book import exact, name, text
 from .client import Client, SCHEMA, _IntakeScheduleUnavailable
 from .git_bridge import GitProcessError
+from .harness_plugins import CaptureOffer
 from .journal import parse, stable
 from .security import DENIED, PENDING, rank, screen
 from .wire import Invalid, require, sha
@@ -93,6 +94,9 @@ class _Queued:
     fingerprint: str
     level: str
     automatic: bool = False
+    native_offer: CaptureOffer | None = field(default=None, repr=False)
+    native_validate: object = field(default=None, repr=False)
+    native_current: object = field(default=None, repr=False)
 
 
 class LocalEngineCore:
@@ -203,6 +207,11 @@ class LocalEngineCore:
             if bound.check is not None and bound.check() is not True:
                 return None
             with locked(c.w.lockfile), c.gate.lock:
+                # A controlled context carries per-source C/Kc/Ki history.
+                # The old scalar natural-retirement proof cannot certify an
+                # independently clean replacement; only ordinary TTL remains.
+                if c.w.security_enabled:
+                    return None
                 s = c.session
                 if (not c.w.scope_active(c.scope)
                         or parse((c.w.root/"identity").read_bytes()) != {"vault": c.w.identity}
@@ -492,8 +501,32 @@ class LocalEngineCore:
                     "stopping": self._stopping,
                     "work_paused": any(b.paused_tasks for b in self._bindings.values())}
 
-    def _capture_level(self, bound, request):
+    def _capture_level(self, bound, request, *, native_offer=None, native_validate=None, native_current=None):
         c = bound.client
+        if c.w.security_enabled:
+            # The exact host-owned offer and verifier are in-process only;
+            # neither is part of Client.SCHEMA, nor serialized in the queue.
+            require(type(native_offer) is CaptureOffer and callable(native_validate)
+                    and callable(native_current)
+                    and request["id"] == native_offer.capture_id
+                    and request["text"] == native_offer.original
+                    and request.get("edition") == c.session.profile.edition,
+                    "controlled native offer required")
+            try:
+                validated = native_validate()
+                current = native_current()
+            except Exception:
+                raise Invalid("native offer unavailable") from None
+            require(validated is True and current is True, "native offer unavailable")
+            # Full adapter validation above runs before Workspace lock. A
+            # owns the final Workspace→Gate checks using only the pure,
+            # lockless current verifier, not the adapter lock or _find.
+            level = c._native_capture_level(native_offer, current=native_current,
+                                             context=request.get("context"))
+            require(level == "private", "intake unavailable")
+            return level
+        require(native_offer is None and native_validate is None and native_current is None,
+                "ordinary capture required")
         # Existing capture validation/routing only. This is an advisory
         # pre-check under the original lock; actual publication goes through
         # Client.call, which repeats all authority checks.
@@ -507,13 +540,16 @@ class LocalEngineCore:
                     and rank(screen(data)) <= rank(level), "intake unavailable")
             return level
 
-    def submit_capture(self, token, external_id, content, *, edition=None, context=None, automatic=False):
+    def submit_capture(self, token, external_id, content, *, edition=None, context=None, automatic=False,
+                       native_offer=None, native_validate=None, native_current=None):
         """Queue an explicitly selected original from the trusted caller.
 
         The ticket is process-local, NOT publication. Reject before buffering
         any bytes when source/shape/screen/capacity fail. No exception text,
         original, fingerprint, secret or task state is returned. Provenance
-        of automatic host-origin input is not established by this module.
+        of ordinary automatic host-origin input is not established by this
+        module. Controlled input carries its exact host-owned offer and
+        verifier in-process only, rechecked again before actual publication.
         """
         request = {"action": "capture", "id": external_id, "text": content}
         try:
@@ -546,7 +582,9 @@ class LocalEngineCore:
                 require(rank(screen(request)) <= rank("private"), "ordinary capture required")
                 raw = stable(request)
                 require(len(raw) <= MAX_REQUEST_BYTES, "capture byte budget")
-                level = self._capture_level(b, request)
+                require(native_offer is None or automatic, "native input must be automatic")
+                level = self._capture_level(b, request, native_offer=native_offer,
+                                            native_validate=native_validate, native_current=native_current)
             except (Invalid, OSError, TypeError, ValueError):
                 return None, DENIED.copy()
             fingerprint = sha(raw)
@@ -554,13 +592,23 @@ class LocalEngineCore:
                 if (item.binding is token and item.request["id"] == external_id
                         and item.request.get("edition", b.client.session.profile.edition)
                         == request.get("edition", b.client.session.profile.edition)):
-                    if item.fingerprint == fingerprint and item.automatic is automatic:
+                    if (item.fingerprint == fingerprint and item.automatic is automatic
+                            and (item.native_offer is None) == (native_offer is None)):
+                        if item.native_offer is not None:
+                            try:
+                                require(self._capture_level(b, item.request, native_offer=item.native_offer,
+                                                            native_validate=item.native_validate,
+                                                            native_current=item.native_current) == item.level,
+                                        "intake generation changed")
+                            except (Invalid, OSError, TypeError, ValueError):
+                                return None, DENIED.copy()
                         return item.ticket, {"status": "queued"}
                     return None, DENIED.copy()
             if len(self._queue) >= self._capacity:
                 return None, {"status": "pending", "reason": "queue_full"}
             ticket = Ticket()
-            self._queue.append(_Queued(token, ticket, parse(raw), fingerprint, level, automatic))
+            self._queue.append(_Queued(token, ticket, parse(raw), fingerprint, level, automatic,
+                                       native_offer, native_validate, native_current))
             self._touch()
             return ticket, {"status": "queued"}
 
@@ -628,16 +676,31 @@ class LocalEngineCore:
                     # Refuse if the initial classification is already
                     # changed; the subsequent existing Client authority
                     # call does its own final checks under its own lock.
-                    require(self._capture_level(b, job.request) == job.level,
+                    require(self._capture_level(b, job.request, native_offer=job.native_offer,
+                                                native_validate=job.native_validate,
+                                                native_current=job.native_current) == job.level,
                             "intake generation changed")
-                    result = b.client.call(job.request)
+                    if job.native_offer is None:
+                        result = b.client.call(job.request)
+                    else:
+                        # Only the original owner FIFO writes. A rechecks
+                        # the same live offer under its actual authority lock
+                        # and records the real admission frontier and bytes.
+                        # No independently proved native human input is
+                        # available here: local_bound is not an owner receipt.
+                        result = b.client._commit_native_capture(
+                            job.native_offer, current=job.native_current,
+                            context=job.request.get("context"), owner_evidence=None)
                     # Retain only a real authority capture receipt. Treat
                     # all non-receipts conservatively without raw metadata.
-                    if (result.get("status") == "received"
+                    if ((result.get("status") == "received"
+                         or (job.native_offer is not None and result.get("status") == "already_recorded"))
                             and name(result.get("receipt"))
                             and result["receipt"].startswith("r-")):
-                        safe = {"status": "received", "receipt": result["receipt"]}
-                        if b.worker is not None:
+                        safe = {"status": result["status"], "receipt": result["receipt"]}
+                        # A protected admission never adds an old processor
+                        # intent, including on authoritative idempotent reply.
+                        if job.native_offer is None and b.worker is not None:
                             b.digest_pending = True
                     elif result.get("status") == "unavailable":
                         safe = {"status": "unavailable"}
@@ -649,6 +712,11 @@ class LocalEngineCore:
                     safe = {"status": "unavailable"}
                 except (Invalid, OSError, TypeError, ValueError, AttributeError):
                     safe = PENDING.copy()
+                if job.native_offer is not None and self._retirement_unconfirmed:
+                    # An outside-lock verifier may have discovered failure
+                    # to retire another expired binding. Preserve the pump
+                    # stop signal rather than report a normal dispatch.
+                    return self._cleanup_status()
                 self._remember_result(job, safe)
                 self._touch()
                 return {"status": "capture_dispatched", "outcome": safe["status"]}

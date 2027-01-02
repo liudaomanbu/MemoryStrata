@@ -835,5 +835,21 @@ finally:
                          {"status":"verified","module":"layer1_cache","navigation_only":True})
 
 
+
+@unittest.skipUnless(which("git"), "requires Git")
+class ControlledNavigationProjectionTests(unittest.TestCase):
+    def test_unbound_navigation_and_unapproved_cache_route_never_deliver(self):
+        from test_security_local_bound import WorkspaceLocalBinding
+        root = Path(self.enterContext(TemporaryDirectory()))
+        w = Workspace.create(root/"fixture", WorkspaceLocalBinding().config(), device_id="node-fixture")
+        c = Client(w, "unit")
+        self.addCleanup(c.close)
+        self.assertEqual(render_layer1(c, DAY), {"status": "pending"})
+        self.assertEqual(materialize_layer1(c, DAY)["status"], "stale")
+        self.assertEqual(read_layer1_cache(c, DAY)["status"], "stale")
+        self.assertEqual(list((w.root/"cache").iterdir()), [])
+        self.assertEqual(w.broker.stores["private"].read().version, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

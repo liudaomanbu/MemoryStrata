@@ -3,18 +3,25 @@ from copy import deepcopy
 
 from .book import exact, name
 from .calibration import Calibration
-from .journal import stable, validate_lineage
+from .journal import read_snapshot, stable, validate_lineage
+from .git_bridge import pinned_snapshot, still_published
 from .operator import _stamp
 from .security import rank, screen
 from .wire import require, sha
-from .workspace import default_config
+from .workspace import default_config, locked
 
 
 def _ordinary(workspace, scope):
-    require(workspace.active() and workspace.config["levels"] == ["private"]
+    require(workspace.scope_active(scope) and not workspace.security_enabled
+            and workspace.config["levels"] == ["private"]
             and workspace.config["scopes"] == {scope: "private"},
-            "use the trusted partition operator for complex scopes")
-    return workspace.broker.stores["private"].read()
+            "controlled calibration route unavailable or complex scope")
+    store = workspace.broker.stores["private"]
+    oid, snapshot = pinned_snapshot(store.path)
+    book = read_snapshot(snapshot)[2]
+    require(book.owner_sources_visible(book.owner_scope_sources(scope)),
+            "calibration source is no longer available")
+    return book, oid
 
 
 def _ticket(workspace, scope, version, plan, report):
@@ -95,19 +102,28 @@ def _binding(w, scope, b, plan):
 
 
 def calibrate(workspace, scope, plan, *, approve=None):
-    b = _ordinary(workspace, scope)
-    require(type(plan) is dict and plan.get("action") in ("publish", "bind")
-            and rank(screen(plan)) <= rank("private"), "invalid measurement action")
-    if plan["action"] == "publish":
-        report, payload = _assess(b, scope, plan)
-    else:
-        report, payload = _binding(workspace, scope, b, plan)
-    if not payload:
-        return report
-    ticket = _ticket(workspace, scope, b.version, plan, report)
-    if approve is None:
-        return {"status": "preview", **report, "version": b.version, "approve": ticket}
-    require(ticket == approve, "recheck the plan, ledger and policy before confirming")
+    # One currently published ordinary source snapshot. The controlled
+    # calibration/owner-route is not implemented; a legacy ticket is not a
+    # native owner receipt and cannot enable it.
+    with locked(workspace.lockfile):
+        b, oid = _ordinary(workspace, scope)
+        require(type(plan) is dict and plan.get("action") in ("publish", "bind")
+                and rank(screen(plan)) <= rank("private"), "invalid measurement action")
+        if plan["action"] == "publish":
+            report, payload = _assess(b, scope, plan)
+        else:
+            report, payload = _binding(workspace, scope, b, plan)
+        require(workspace.scope_active(scope)
+                and still_published(workspace.broker.stores["private"].path, oid),
+                "calibration source publication changed")
+        if not payload:
+            return report
+        ticket = _ticket(workspace, scope, b.version, plan, report)
+        if approve is None:
+            return {"status": "preview", **report, "version": b.version, "approve": ticket}
+        require(ticket == approve, "recheck the plan, ledger and policy before confirming")
+    # Existing version/current-policy fences apply inside the only owner
+    # write/configuration lock; no nested lock or alternate writer.
     if plan["action"] == "publish":
         workspace.owner("private", payload, expected=b.version)
         return {"status": "published", "batch": plan["batch"], "measurements_added": len(payload)-1}

@@ -517,5 +517,20 @@ class MultithreadDeviceAndBoardTests(unittest.TestCase):
         self.assertNotIn("value", lap_verify)
 
 
+
+@unittest.skipUnless(which("git"), "requires Git")
+class ControlledBoardProjectionTests(unittest.TestCase):
+    def test_unbound_runtime_metadata_does_not_deliver_or_change_focus(self):
+        from test_security_local_bound import WorkspaceLocalBinding
+        root = Path(self.enterContext(TemporaryDirectory()))
+        w = Workspace.create(root/"fixture", WorkspaceLocalBinding().config(), device_id="node-fixture")
+        c = Client(w, "unit")
+        self.addCleanup(c.close)
+        self.assertEqual(c.call({"action": "board", "day": DAY}), {"status": "denied"})
+        self.assertIsNone(c.session.active_task)
+        self.assertEqual(list((w.root/"runtime").iterdir()), [])
+        self.assertEqual(w.broker.stores["private"].read().version, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

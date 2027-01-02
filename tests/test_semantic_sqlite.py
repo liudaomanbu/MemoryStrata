@@ -842,5 +842,23 @@ class EndpointTests(unittest.TestCase):
         self.assertEqual(len(self.server.requests),2)
 
 
+
+@unittest.skipUnless(which("git"), "requires Git")
+class ControlledSemanticProjectionTests(unittest.TestCase):
+    def test_logical_local_binding_is_not_encoder_or_cache_route(self):
+        from test_security_local_bound import WorkspaceLocalBinding
+        root = Path(self.enterContext(TemporaryDirectory()))
+        w = Workspace.create(root/"fixture", WorkspaceLocalBinding().config(), device_id="node-fixture")
+        s = w._issue_local_bound("local", "unit")
+        def no_encode(value):
+            self.fail("unknown controlled encoder route must not be invoked")
+        backend = SemanticSqliteBackend(w, s, DAY, LocalEncoder("fixture-local", 2, "mean", no_encode))
+        self.assertFalse(backend.build(PART))
+        with self.assertRaises(Invalid):
+            backend.open(PART)
+        self.assertEqual(list((w.root/"cache").iterdir()), [])
+        self.assertEqual(w.broker.stores["private"].read().version, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

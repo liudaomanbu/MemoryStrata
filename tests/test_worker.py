@@ -34,17 +34,45 @@ class NativeDigestConversionTests(unittest.TestCase):
         from memorystrata.book import Book
         from memorystrata.worker import NativeDigest
         w = object.__new__(NativeDigest)
-        w.client = SimpleNamespace(scope="unit")
+        # Pure conversion fixture, not an actual model endpoint or a
+        # workspace grant: explicit prepared-source identity for this test.
+        w.client = SimpleNamespace(scope="unit", gate=SimpleNamespace(
+            _security_policy=None, _current=lambda _stamp: True))
         original = "演示包离线时使用青色，生效日期待定。"
+        book = Book()
+        w._source_view = (book, "fictional-head", None)
         w.processor = Mock()
+        w.processor._bound_source = ("fictional-head", None, frozenset())
         w.processor._exchange.return_value = {"outcome":"ok", "claims":[{
             "anchor":"demo.label", "kind":"state", "when":"unknown", "effective_basis":"unknown",
             "fragment":original, "value":original, "qualifiers":["离线时"]}]}
-        actual = w.evaluate("synthetic", (Book(), {"current":original, "targets":[]}, None))
+        actual = w.evaluate("synthetic", (book, {"current":original, "targets":[]}, None))
         self.assertEqual((actual["outcome"], actual["claims"]), ("degraded", []))
         self.assertIn('"valid_from":null', actual["reason"])
         self.assertIn("离线时", actual["reason"])
         self.assertEqual(w.processor._exchange.call_count, 1)
+
+    def test_unavailable_source_does_not_become_native_assessment(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from memorystrata.book import Book
+        from memorystrata.worker import NativeDigest
+        # Pure internal return-state contract. A fictional stale stamp is
+        # never supplied to a model, and no external request is created.
+        w = object.__new__(NativeDigest)
+        book = Book()
+        w.client = SimpleNamespace(scope="unit", gate=SimpleNamespace(
+            _security_policy=None, _current=lambda _stamp: False))
+        w._source_view = (book, "retired-fictional-head", None)
+        w.processor = Mock()
+        w.processor._bound_source = ("retired-fictional-head", None, frozenset())
+        prepared = (book, {"current":"fictional original", "targets":[]}, "fictional")
+        self.assertIsNone(w.evaluate("sample", prepared))
+        self.assertEqual(w.commit_native("sample", "dummy", "dummy", None, "epoch"), "superseded")
+        w.processor._exchange.assert_not_called()
+        w.client.gate._security_policy = object()  # unknown endpoint, no real binding
+        self.assertIsNone(w.prepare("sample", "dummy"))
+        w.processor._exchange.assert_not_called()
 
 
 class Digestion(unittest.TestCase):

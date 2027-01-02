@@ -11,7 +11,7 @@ from . import authority
 from .book import exact, names
 from .git_bridge import REF, _git, _verified_archive, archive_bytes
 from .journal import parse, read_snapshot, recovery_packet, stable, verified_journal
-from .security import ORDER, protected, utc
+from .security import ORDER, has_security_originals, protected, utc
 from .wire import Invalid, require, sha
 from .workspace import Workspace, atomic, locked, validate_config
 
@@ -94,6 +94,11 @@ class Kit:
         return key, catalog
 
     def backup(self, workspace, destination):
+        # The V0 controlled configuration resolves its local admission
+        # and Console routes, not a separate destination/reader/retention
+        # contract for a whole authority copy and its outer metadata.
+        # Never infer that C permission from a directory or a kit.
+        require(not workspace.security_enabled, "controlled backup destination route not bound")
         dest = Path(destination)
         _separate(self.path, workspace.root, dest)
         with locked(workspace.lockfile), locked(self.path/"lock"):
@@ -189,7 +194,12 @@ class Kit:
         _separate(src, self.path)
         with locked(self.path/"lock"):
             _, _, _, parts = self._verified_inputs(src, ordinary_only=True)
-            return {"status": "preflight_ok", "counts": {"private": len(parts["private"]["journal"]["events"])}}
+            events = parts["private"]["journal"]["events"]
+            # Authentic old backup bytes do not establish the current
+            # governance/consumption/clearance frontier. Report that limit
+            # without exposing or enabling a restored copy.
+            return {"status": ("preflight_security_frontier_unverified" if has_security_originals(events)
+                               else "preflight_ok"), "counts": {"private": len(events)}}
 
     def restore(self, archive, target, *, admitted=False):
         start = perf_counter()
@@ -198,6 +208,12 @@ class Kit:
         with locked(self.path/"lock"):
             key, plan, policy, parts = self._verified_inputs(src, admitted=admitted)
             cfg = policy["state"]["config"]
+            # Until the same authority can confirm the latest frontier,
+            # do not create a usable target from a backup containing these
+            # new security originals. The original archive stays untouched.
+            require(not any(has_security_originals(packet["journal"]["events"])
+                            for packet in parts.values()),
+                    "security frontier unverified; preserve backup in isolation")
             # The new path is unavailable until every partition verifies.
             workspace = Workspace.create(dest, cfg, restoring=True)
             for history in policy["history"]:
@@ -228,6 +244,10 @@ class Kit:
         _separate(workspace.root, self.path, target)
         require(not Path(target).exists(), "target must be fresh")
         books, stamp = workspace.broker._snapshot()
+        # Filtering changes acceptance positions and may omit governance or
+        # source dependencies. Do not re-sign or rebuild them by guessing.
+        require(not any(has_security_originals(b.events.values()) for b in books.values()),
+                "security originals require a verified recovery frontier")
         plan = {"action": "exclude-entire-scopes", "scopes": sorted(scopes),
                 "heads": stamp, "policy": workspace.policy, "kit_generation": catalog["generation"],
                 "target_sha256": sha(str(Path(target).resolve()).encode()),

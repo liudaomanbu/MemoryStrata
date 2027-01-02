@@ -13,6 +13,7 @@ from .calibration import Calibration, name
 from .ledger import (EFFECTIVE_UTC_ZONES, ZONE, cites_effective, day, effective_tick,
                      effective_time, exact_effective, instant, synthesis_inputs)
 from .wire import DEFAULT_EDITION, PROJECT_POLICY as POLICY, REJECTION_FORMAT, Invalid, encode, require
+from .security import PHYSICAL_MINIMUM, SECURITY_OPS, SecurityHistory, route_allowed
 
 BASE_GRADES = ("direct", "reported", "inferred")
 
@@ -154,6 +155,7 @@ class Book:
 
     def __init__(self):
         self.events = {}
+        self.security_history = SecurityHistory()
         self._review_prefixes = _ReviewPrefixes()
         self.raw = {}
         # Only new, explicit events use these views. Never feed them to state slots.
@@ -195,7 +197,7 @@ class Book:
 
     def accept(self, event, *, publish=False):
         """Mutates a private candidate only. On exception discard the book."""
-        exact(event, "id at op scope data")
+        exact(event, "id at op scope data", "admission")
         uid, scope, at, arg = (event[k] for k in ("id", "scope", "at", "data"))
         require(name(uid) and uid not in self.events and name(scope), "event identity or scope")
         require(type(at) is str and (self.last is None or instant(at) >= self.last), "publication order")
@@ -208,8 +210,12 @@ class Book:
                     "owner-intake-review": self._owner_intake_review,
                     "owner-intake-date": self._owner_intake_date}
         op = event["op"]
-        require(name(op) and op in handlers, "unsupported project event")
-        touched = (self._task(uid, scope, arg, publish=publish) if op == "task"
+        require(name(op) and (op in handlers or op in SECURITY_OPS), "unsupported project event")
+        self.security_history.accept(event, self.version)
+        # Security originals are journaled but do not become a factual claim,
+        # a normal raw-receipt queue item or an executable instruction.
+        touched = (set() if op in SECURITY_OPS else
+                   self._task(uid, scope, arg, publish=publish) if op == "task"
                    else handlers[op](uid, scope, arg))
         if op != "signal":
             prefix = self._review_prefixes.get(scope)
@@ -233,6 +239,128 @@ class Book:
                     self.transitions.append({"key": list(key), "at": at, "version": self.version,
                                              "status": current["status"], "causes": current["causes"]})
         return changed
+
+    def owner_sources_visible(self, receipts, *, current=None, governance=None):
+        """Pure latest-frontier predicate, not an owner authorization grant.
+
+        Trusted review can read the ordinary full slot, but neither a prior
+        receipt/cutoff nor a derivation may resurrect a cleared original.
+        The authoritative Book is never filtered or rewritten here.
+        """
+        full = self if current is None else current
+        cutoff = full.version if governance is None else governance
+        require(type(cutoff) is int and 0 <= cutoff <= full.version,
+                "invalid governance view")
+        history = full.security_history
+        view = history.view(accepted=self.version, governance=cutoff)
+        pending, seen = list(receipts), set()
+        while pending:
+            rid = pending.pop()
+            if rid in seen:
+                continue
+            seen.add(rid)
+            event = self.events.get(rid)
+            if not event or full.events.get(rid) != event:
+                return False
+            if rid in history.admissions and view.get(rid, {}).get("status") != "admitted":
+                return False
+            if event["op"] in ("security-proof", "security-quarantine") or history._invalidated(rid, cutoff):
+                return False
+            parent = self.raw.get(rid, {}).get("owner_source")
+            if parent:
+                pending.append(parent)
+            if event["op"] == "security-owner-turn":
+                if type(event["data"]["action_scope"]) is dict:
+                    pending.append(event["data"]["action_scope"]["target"])
+                elif event["data"].get("source_receipt"):
+                    pending.append(event["data"]["source_receipt"])
+            elif event["op"] == "security-consume":
+                pending.append(event["data"]["receipt"])
+            elif event["op"] == "security-governance":
+                pending.extend((event["data"]["receipt"], event["data"]["target"]))
+        return True
+
+    def owner_console_visible(self, policy, route, scope, receipts, *, current=None, payload=""):
+        """Actual owner display route, independently of the owner role.
+
+        Read one pinned Book and its full current authority. A legacy
+        event without its own admitted tier or an explicit protected
+        security linkage cannot manufacture classification from its scope.
+        """
+        full = self if current is None else current
+        try:
+            roots = set(receipts)
+            if not self.owner_sources_visible(roots, current=full, governance=full.version):
+                return False
+            index = full.security_history.view(accepted=self.version, governance=full.version)
+            def allowed(tier, content, closure):
+                return route_allowed(policy, route, own_tier=tier, payload=content, sources=index,
+                                     source_closure=closure, live=True, evidence_ok=True,
+                                     authority_ok=True, sink="sink-0",
+                                     protection_by_partition={"private": PHYSICAL_MINIMUM["private"]},
+                                     assigning=False)
+            empty = {"C": [], "K_c": [], "K_i": []}
+            if not allowed("private", payload, empty):
+                return False
+            pending, seen = list(roots), set()
+            while pending:
+                rid = pending.pop()
+                if rid in seen:
+                    continue
+                seen.add(rid)
+                row = self.events.get(rid)
+                if not row or row["scope"] != scope or row != full.events.get(rid):
+                    return False
+                data, op = row["data"], row["op"]
+                if rid in index:
+                    meta = index[rid].get("admission")
+                    if not meta:
+                        return False
+                    closure = {kind: meta[kind] for kind in empty}
+                    if not allowed(meta["tier_id"], data, closure):
+                        return False
+                    pending.extend(source for ids in closure.values() for source in ids)
+                elif op == "security-owner-turn":
+                    # Native ordinary turns inherit the exact source tier;
+                    # actual Console turns were accepted on its private
+                    # control plane. Neither provides a fresh action grant.
+                    action = data["action_scope"]
+                    if data["ingress"] == "native-hook":
+                        source = data["source_receipt"]
+                        meta = index.get(source, {}).get("admission")
+                        if not meta or not allowed(meta["tier_id"], data,
+                                                  {kind: [source] for kind in empty}):
+                            return False
+                        pending.append(source)
+                    elif data["ingress"] == "console" and allowed("private", data, empty):
+                        if action != "none":
+                            pending.append(action["target"])
+                    else:
+                        return False
+                elif op in ("security-consume", "security-governance"):
+                    if not allowed("private", data, empty):
+                        return False
+                    pending.append(data["receipt"])
+                    if op == "security-governance":
+                        pending.append(data["target"])
+                else:
+                    return False
+                parent = self.raw.get(rid, {}).get("owner_source")
+                if parent:
+                    pending.append(parent)
+            return True
+        except (Invalid, KeyError, TypeError, ValueError, AttributeError):
+            return False
+
+    def owner_anchor_sources(self, scope, anchor):
+        roots = {c["receipt"] for key, claims in self.by_key.items()
+                 if key[:2] == (scope, anchor) for c in claims}
+        roots.update(rid for rid in self.queue if self.events[rid]["scope"] == scope
+                     and (not self.raw[rid]["targets"] or anchor in self.raw[rid]["targets"]))
+        return roots
+
+    def owner_scope_sources(self, scope):
+        return {rid for rid in self.raw if self.events[rid]["scope"] == scope}
 
     def _original(self, scope, receipt):
         # A project control event (including a synthesis) is not an original,

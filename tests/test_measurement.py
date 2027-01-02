@@ -100,6 +100,19 @@ class Measurement(unittest.TestCase):
         p["config"]["threshold"] = None
         self.assertIsNone(self.plan(p)["threshold"])
 
+    def test_controlled_calibration_rejects_before_any_source_preview(self):
+        from unittest.mock import patch
+        from test_security_local_bound import WorkspaceLocalBinding
+        root = Path(self.enterContext(TemporaryDirectory()))
+        w = Workspace.create(root/"controlled-calibration",WorkspaceLocalBinding.config(None),
+                             device_id="node-fixture")
+        store = w.broker.stores["private"]
+        before = store.read().version
+        with patch("memorystrata.measurement.pinned_snapshot",side_effect=AssertionError("unexpected source read")):
+            with self.assertRaises(Invalid):
+                calibrate(w,"unit",measured())
+        self.assertEqual(store.read().version,before)
+
     def test_distinct_sources_and_reader(self):
         cfg, rows = fixture()
         rows.append({"event": "evaluation", "role": "test", "basis": "verified", "source": "source",

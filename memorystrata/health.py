@@ -136,15 +136,25 @@ def inspect_health(broker, session, *, scope, level, reference_day, candidate_ag
             history = view.get("history", [])
             if view["level"] != level or len(history) < broker.floors.get(level, 0):
                 return {"status": "unverified"}
+            projection = None
             if not history or history[0]["request"]["policy"] == POLICY:
                 _, ledger, book = read_snapshot(view)
+                projection = broker._source_projection(session, {level: book}, scope)
+                # A scope aggregate must not silently count (or imply zero
+                # for) unavailable source material.
+                if not projection.whole_scope(level):
+                    return {"status": "unverified"}
             else:
+                if broker._security_policy is not None:
+                    return {"status": "unverified"}
                 ledger, book = replay(view), None
             result = _scan(ledger, book, scope, date.fromisoformat(reference_day), candidate_age_days)
             if not still_published(store.path, oid):
                 return {"status": "unverified"}
             if not allowed():
                 return DENIED.copy()
+            if projection is not None and not projection.remember({level: projection.sources(level)}):
+                return {"status": "unverified"}
             # Required broker bookkeeping upon delivery, never persistent storage.
             session.taint = highest(session.taint, level)
             return result

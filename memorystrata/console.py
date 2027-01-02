@@ -13,10 +13,12 @@ import unicodedata
 from . import git_bridge, redact
 from .book import name, text
 from .ledger import effective_time
+from .journal import read_snapshot
 from .client import Client
 from .operator import operate
 from .wire import DEFAULT_EDITION, Invalid, require
-from .workspace import Workspace, locked
+from .security import screen, validate_action_scope
+from .workspace import Workspace, _local_route, locked
 
 
 def show(value):
@@ -35,6 +37,13 @@ _PENDING_REASONS = {
     "no_supported_candidate": "这次没提取到候选，不是没有需要记忆的内容。看完原文后选 P 补提，或选 N 人工确认。",
     "processor_failed": "本轮处理未完成。可人工核对；若多条都这样，再检查已授权的本机处理器。",
 }
+
+
+def _security_proposal_display(proposal, action_scope):
+    # Internal authorization context is not a display field. In particular
+    # a whole-partition governance frontier may belong to another scope.
+    return {"title": proposal["title"], "target": proposal["target"], "head": proposal["head"],
+            "action_scope": action_scope}
 
 
 def pending_reason(row):
@@ -84,12 +93,19 @@ class Console:
         self.w, self.scope = workspace, scope
         self.ask, self.say, self.secret = ask, say, secret
         self._redaction = None  # one verified logical copy per console invocation
+        self._native_console = False  # only run_console opens the trusted interactive ingress
         require(scope in workspace.config["scopes"] and workspace.config["levels"] == ["private"],
                 "interactive console is for a single private partition; use protected operator controls")
 
     def owner(self, action, **params):
         workspace = _PinnedIntakeReview(self.w, self.scope) if action == "owner-intake-review" else self.w
-        return operate(workspace, self.scope, {"action": action, **params})
+        result = operate(workspace, self.scope, {"action": action, **params})
+        if result.get("status") == "unavailable":
+            # A stale or revoked receipt is a closed response, not the
+            # expected review/original shape in either configured mode.
+            message = ("受控资料暂不可用。" if self.w.security_enabled else "受保护操作已中止。")
+            raise Invalid(message+"请重新打开条目核对；没有自动重试。")
+        return result
 
     def protected_owner(self, action, *, reading=False, **params):
         """One exact attempt; never fetch a replacement preview or retry here."""
@@ -104,6 +120,97 @@ class Console:
 
     def agree(self, question):
         return self.ask(question+" 输入 YES 确认，其他输入取消：").strip() == "YES"
+
+    def _require_native_console(self):
+        # A callable injected into a unit test, a CLI argument or a model role
+        # string is not a native human submission. This is the same-account
+        # trusted app boundary, not hardware presence or portable identity.
+        require(self._native_console and self.ask is input and self.say is print
+                and sys.stdin.isatty() and sys.stdout.isatty()
+                and getattr(self.w, "security_enabled", False),
+                "native owner control plane not available")
+
+    def owner_turn(self):
+        """Direct native ordinary statement; it never grants any action."""
+        self._require_native_console()
+        raw = self.ask("输入本轮原话，留空取消：")
+        if not raw.strip():
+            return None
+        result = self.w._record_console_turn(
+            self.scope, native_id=uid(), text=raw, proposal=None, action_scope="none")
+        self.say("已记录原生提交；此凭条不授权任何动作。")
+        return result
+
+    def _confirm_security_proposal(self, proposal, action_scope, *, expected_context):
+        """Render the actual trusted snapshot, then bind the exact selection.
+
+        The caller supplies a pending proposal from the trusted control plane,
+        never a model-facing arbitrary text approval RPC. It still has no
+        authority until the committed turn is looked up and consumed against
+        the actual current target and policy by that same control plane.
+        """
+        self._require_native_console()
+        validate_action_scope(action_scope)
+        require(type(action_scope) is dict and type(proposal) is dict
+                and proposal.keys() == {"title", "target", "head", "options"}
+                and proposal["target"] == action_scope["target"]
+                and proposal["head"] == action_scope["head"]
+                and type(proposal["title"]) is str and bool(proposal["title"].strip())
+                and type(proposal["options"]) is list and 2 <= len(proposal["options"]) <= 32
+                and all(type(opt) is str and opt.strip() and len(opt) <= 8192
+                        for opt in proposal["options"]),
+                "invalid presented security proposal")
+        # Freeze and render the exact actual order/target/head, including actual
+        # effects/route/expiry, before the native response arrives. JSON quoted
+        # rendering preserves content while neutralizing terminal controls.
+        shown = deepcopy(proposal)
+        scope_snapshot = deepcopy(action_scope)
+        require(type(expected_context) is dict and expected_context.keys() ==
+                {"device_id", "binding_epoch", "policy_epoch", "governance_frontier"}
+                and all(type(v) is str and v.strip() for v in expected_context.values()),
+                "invalid displayed governance frontier")
+        presented_context = deepcopy(expected_context)
+        require(screen([shown["title"], *shown["options"], *presented_context.values()]) == "public",
+                "controlled proposal requires prior redaction")
+        self.say(show(_security_proposal_display(shown, scope_snapshot)))
+        for i, option in enumerate(shown["options"], 1):
+            self.say(f"{i}. "+show(option))
+        raw = self.ask("输入实际确认的编号，留空取消：")
+        chosen = raw.strip()
+        if not chosen:
+            return None
+        require(chosen.isascii() and chosen.isdigit() and len(chosen) <= 2
+                and 1 <= int(chosen) <= len(shown["options"]),
+                "invalid native selection")
+        index = int(chosen)-1
+        require(shown["options"][index] == scope_snapshot["effect"],
+                "selection does not authorize the displayed action scope")
+        shown["chosen"] = index
+        return self.w._record_console_turn(self.scope, native_id=uid(), text=raw,
+                                           proposal=shown, action_scope=scope_snapshot,
+                                           expected_context=presented_context)
+
+    def _govern_security_observation(self):
+        """Native confirmation only for the new isolated observation type."""
+        self._require_native_console()
+        target = self.ask("输入新本机观察的准确凭条 ID（留空取消）：").strip()
+        if not target:
+            return
+        choice = self.ask("1 逻辑失效，2 隔离观察保护墓碑（原件保留，非永久清除），留空取消：").strip()
+        if not choice:
+            return
+        require(choice in ("1", "2"), "invalid governance choice")
+        reason = self.ask("输入此次治理理由，留空取消：")
+        if not reason.strip():
+            return
+        proposal, action_scope, current = self.w._prepare_security_governance(
+            self.scope, target, {"1": "invalidate", "2": "tombstone"}[choice], reason)
+        receipt = self._confirm_security_proposal(proposal, action_scope, expected_context=current)
+        if receipt is not None:
+            self._require_native_console()
+            result = self.w._consume_console_governance(self.scope, receipt["receipt"])
+            self.say("逻辑隔离"+("已记录。" if result["status"] == "recorded" else "已有记录。")
+                     +"原件保留；未执行永久清除。")
 
     def version(self):
         return self.owner("status")["version"]
@@ -123,21 +230,44 @@ class Console:
 
     def known_fields(self, prefix, version):
         require(name(prefix) and len(prefix) >= 3, "请至少输入 3 位有效的字段前缀")
-        require(self.w.active(), "此工作区的授权已变更，请重新打开")
-        b = self.w.broker.stores["private"].read(version=version)
-        keys = sorted({key[1] for key, uid in b.reviews.items()
-                       if key[0] == self.scope and key[1].startswith(prefix)
-                       and b.events[uid]["data"]["choose"] is not None})
-        require(self.w.active(), "此工作区的授权已变更，请重新打开")
-        if not keys:
-            self.say("没有匹配的已审字段。可以换个前缀或直接输入字段名。")
-            return None
-        self.say("这些只是本作用域曾人工采信的字段，不代表本原件与它们相关。")
-        for i, key in enumerate(keys[:12], 1):
-            self.say(f"{i}. {key}")
-        if len(keys) > 12:
-            self.say("只列前 12 个匹配，可以换更具体的前缀。")
-        return self.choose(keys[:12], "明确选用已有字段的编号，留空返回手输：")
+        path = self.w.broker.stores["private"].path
+        with locked(self.w.lockfile):
+            require(self.w.scope_active(self.scope), "此工作区的授权已变更，请重新打开")
+            oid, snapshot = git_bridge.pinned_snapshot(path)
+            full = read_snapshot(snapshot)[2]
+            cut = read_snapshot(snapshot, version=version)[2]
+            if self.w.security_enabled:
+                self._require_native_console()
+
+            def visible(key, review_id):
+                roots = cut.owner_anchor_sources(self.scope, key)
+                if not cut.owner_sources_visible(roots, current=full, governance=cut.version):
+                    return False
+                if not self.w.security_enabled:
+                    return True
+                return cut.owner_console_visible(self.w.security_policy, _local_route("", console=True),
+                                                 self.scope, roots | {review_id}, current=full, payload=key)
+
+            keys = sorted({key[1] for key, uid in cut.reviews.items()
+                           if key[0] == self.scope and key[1].startswith(prefix)
+                           and cut.events[uid]["data"]["choose"] is not None and visible(key[1], uid)})
+            require(self.w.scope_active(self.scope) and git_bridge.still_published(path, oid),
+                    "此工作区的授权已变更，请重新打开")
+            if not keys:
+                self.say("没有匹配的已审字段。可以换个前缀或直接输入字段名。")
+                return None
+            self.say("这些只是本作用域曾人工采信的字段，不代表本原件与它们相关。")
+            for i, key in enumerate(keys[:12], 1):
+                self.say(f"{i}. {key}")
+            if len(keys) > 12:
+                self.say("只列前 12 个匹配，可以换更具体的前缀。")
+        selected = self.choose(keys[:12], "明确选用已有字段的编号，留空返回手输：")
+        # Do not hold the writer lock while a person considers a choice.
+        if selected is not None:
+            with locked(self.w.lockfile):
+                require(self.w.scope_active(self.scope) and git_bridge.still_published(path, oid),
+                        "此工作区的授权已变更，请重新打开")
+        return selected
 
     def choose(self, items, prompt="输入编号，留空返回："):
         value = self.ask(prompt).strip()
@@ -547,16 +677,29 @@ class Console:
         version = self.version()
         tid = self.ask("任务键：").strip()
         require(name(tid), "任务键无效")
-        book = self.w.broker.stores["private"].read(version=version)
-        task = book.tasks.get((self.scope, tid))
+        path = self.w.broker.stores["private"].path
         extra = {}
-        if task:
-            state = self.owner("task", task=tid, day=date.today().isoformat())
-            self.say("目标："+show(task["goal"])+"；当前："+state["effective_phase"])
-            self.say("仍缺："+show(state["missing"]))
-            if task["phase"] in ("completed", "dropped"):
-                extra["reopen"] = True
-        else:
+        with locked(self.w.lockfile):
+            # Existing task metadata has no independently classified tier
+            # or complete source route in the new security mode.
+            require(self.w.scope_active(self.scope) and not self.w.security_enabled,
+                    "任务的受控来源尚不可用")
+            oid, snapshot = git_bridge.pinned_snapshot(path)
+            book = read_snapshot(snapshot)[2]
+            require(book.version == version, "任务状态已变更，请重新打开")
+            task = book.tasks.get((self.scope, tid))
+            if task:
+                require(all(book.owner_sources_visible(book.owner_anchor_sources(self.scope, key))
+                            for key in task["requirements"]), "任务来源尚不可用")
+                from .tasks import status
+                state = status(book, self.scope, tid, date.today().isoformat())
+                require(self.w.scope_active(self.scope) and git_bridge.still_published(path, oid),
+                        "任务状态已变更，请重新打开")
+                self.say("目标："+show(task["goal"])+"；当前："+state["effective_phase"])
+                self.say("仍缺："+show(state["missing"]))
+                if task["phase"] in ("completed", "dropped"):
+                    extra["reopen"] = True
+        if not task:
             goal = self.ask("新任务的完整目标：")
             require(text(goal), "目标不能为空")
             extra = {"goal": goal, "requirements": {}}
@@ -664,6 +807,9 @@ class Console:
         self.say("逻辑副本已净化，已核验本次清单；可在 11 → 2 查看。本次未写入账本、磁盘或备份。")
 
     def backup(self):
+        if self.w.security_enabled:
+            self.say("受控整包备份的目标存储与复制路线尚未登记核验；本次不生成备份或恢复凭证。")
+            return
         kit = self.ask("独立保管的恢复凭证目录（绝对路径）：").strip()
         require(Path(kit).is_absolute(), "请使用绝对路径")
         if not (self.w.root/"kit-binding").exists():
@@ -745,9 +891,15 @@ class Console:
             self.w = Workspace(self.w.root)
             paused = self.w.state["paused"]
             if not paused:
-                state = self.owner("status")
-                self.say(f"{self.scope}：版本 {state['version']}，待处理原件 {state['progress']['pending']} 条。")
+                state = (operate(self.w, self.scope, {"action": "status"}) if self.w.security_enabled
+                         else self.owner("status"))
+                if state.get("status") == "unavailable" and self.w.security_enabled:
+                    self.say("受控账本汇总暂不可用。")
+                else:
+                    self.say(f"{self.scope}：版本 {state['version']}，待处理原件 {state['progress']['pending']} 条。")
                 self.say("1 待审  2 新增或纠错  3 查日期与撤回  4 待处理原件  5 检索  6 任务  7 备份  8 暂停  9 本机模型  10 人工保留原文  11 应急净化与墓碑（逻辑副本）")
+                if getattr(self.w, "security_enabled", False):
+                    self.say("12 记录原生普通发言（不是动作授权）  13 治理新本机观察（原件保留）")
             else:
                 self.say("已暂停，不能读写记忆。8 重新启用")
             option = self.ask("输入编号，留空退出：").strip()
@@ -763,6 +915,10 @@ class Console:
                     self.redaction()
                 elif not paused and option == "10":
                     self.reserved()
+                elif not paused and option == "12" and getattr(self.w, "security_enabled", False):
+                    self.owner_turn()
+                elif not paused and option == "13" and getattr(self.w, "security_enabled", False):
+                    self._govern_security_observation()
                 elif not paused and option in "1234567" and len(option) == 1:
                     [self.queue, self.intake, self.inspect, self.pending, self.search,
                      self.task, self.backup][int(option)-1]()
@@ -773,6 +929,8 @@ class Console:
 def run_console(w, scope):
     require(sys.stdin.isatty() and sys.stdout.isatty(), "interactive terminal required")
     try:
-        Console(w, scope).loop()
+        console = Console(w, scope)
+        console._native_console = True
+        console.loop()
     except (EOFError, KeyboardInterrupt):
         print("\n已退出。先前确认写入的内容保留。")
