@@ -12,7 +12,7 @@ import sys
 from .book import name
 from .journal import parse
 from .security import DENIED
-from .wire import Invalid, require
+from .wire import Invalid, Stale, require
 from .workspace import Workspace
 
 EXACT_TREE = "exact_tree"
@@ -526,10 +526,61 @@ def navigation(workspace, binding, cwd, *, local_environment=False, prior=None):
 
 def guarded_handoff(workspace, binding, cwd, session, *, expectation, content=None,
                     local_environment=False, prior=None):
-    """Wave 1 fail-closed gate, not a legacy handoff adapter.
+    """Locate, then use the existing authorized generation/version transaction.
 
-    The authoritative same-lock transaction does not yet take a generation.
-    Until the separately approved core change is wired, neither guarded reads
-    nor writes may call the older operation or expose task state.
+    A location is never a grant. The caller must supply its observed round
+    and version, including an explicit None when no checkpoint exists.
+    Do not infer a newer round, retry a write or hold the workspace lock
+    while locating a Git worktree.
     """
-    return DENIED.copy()
+    try:
+        require(type(workspace) is Workspace and type(binding) is WorktreeBinding
+                and type(expectation) is HandoffExpectation
+                and name(expectation.vault_identity)
+                and type(binding.vault_identity) is str
+                and expectation.vault_identity == binding.vault_identity == workspace.identity
+                and name(expectation.scope) and type(binding.scope) is str
+                and expectation.scope == binding.scope
+                and name(expectation.level) and expectation.level in workspace.paths
+                and name(expectation.task_id) and name(expectation.expected_generation)
+                and (expectation.previous_version is None or name(expectation.previous_version)),
+                "invalid handoff expectation")
+        location = locate(workspace, binding, cwd, local_environment=local_environment, prior=prior)
+        if location is None:
+            return DENIED.copy()
+    except _FAILURE:
+        return DENIED.copy()
+
+    try:
+        result = workspace.handoff(
+            session, expectation.level, expectation.scope, expectation.task_id,
+            content=content, previous=expectation.previous_version,
+            expected_generation=expectation.expected_generation)
+    except Stale:
+        # The original transaction reports this conflict before replacement.
+        result = {"status": "stale"}
+    except Exception:
+        # An exception may follow a successful atomic checkpoint replacement.
+        # Never instruct the caller to replay that potentially completed write.
+        return DENIED.copy() if content is None else {"status": "unconfirmed"}
+
+    if result == DENIED:
+        return DENIED.copy()
+    # A completed write with a lost location or permission must not disclose
+    # its checkpoint (or be mistaken for a write that definitely did not run).
+    hidden = ({"status": "unconfirmed"}
+              if content is not None and result.get("status") != "stale" else DENIED.copy())
+    try:
+        if locate(workspace, binding, cwd, local_environment=local_environment,
+                  prior=location) != location:
+            return hidden
+        # Location revalidation can take time. Use the original Broker gate
+        # again before releasing any response body or task metadata. Neither
+        # the Git calls nor the handoff above were made under this extra lock.
+        gate = workspace.broker
+        with gate.lock:
+            if gate._access(session, expectation.scope, expectation.level):
+                return hidden
+            return result
+    except Exception:
+        return hidden

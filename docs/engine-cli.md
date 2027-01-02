@@ -21,6 +21,9 @@
 | `skill list --home ABS_VAULT [--scope NAME]` | 只列指定范围的技能描述，结果键 `skills`。 |
 | `skill remove --home ABS_VAULT --name NAME [--scope NAME]` | 显式删除一个准确的受管技能，交由原组件核对完整清单和删除已登记文件；不会递归删除其他文件。 |
 | `skill map --home ABS_VAULT [--scope NAME] --mode plan` | 只输出候选入口 `entry`；不登记目标或修改宿主。此处的模型身份未知，不能用自报模型排除技能。 |
+| `skill map --home ABS_VAULT [--scope NAME] --mode directory --target ABS_TARGET [--kind skills\|rules] --preview` | 只读核对选定作用域的完整静态候选闭包，不复制源件、不创建链接、不自动查找宿主目录。 |
+| `skill map --home ABS_VAULT [--scope NAME] --mode antigravity --target ABS_TARGET/skills.json --preview` | 仅接受 `skills`，只读核对完整静态候选闭包，不修改 JSON。 |
+| `skill unlink --home ABS_VAULT --target ABS_TARGET` | 只撤回本库对该目标登记且重验一致的链接或配置项，不删除权威指导树。 |
 | `rule read --home ABS_VAULT [--scope NAME]` | 返回所选范围规则文本 `text`。 |
 | `rule set --home ABS_VAULT [--scope NAME]` | 从 stdin 显式设定公共规则（同内容保持 unchanged）。 |
 | `rule ref --home ABS_VAULT [--scope NAME] --host antigravity\|claude` | 返回 `reference` 字符串，只支持原有未歧义绝对 ASCII include 路径，不写真实宿主文件；其他合法目录名不因此被改名、截断或假装转义。 |
@@ -38,7 +41,11 @@ python3 -m memorystrata skill map --home /ABS_VAULT --mode plan
 
 `skill add --input-format json` 使用仅含两个字段的对象：`{"text":"完整 SKILL.md","resources":{"references/note.md":"合成说明"}}`。资源键不是文件读取路径；它是原技能清单内的逻辑相对名称，所有内容由 stdin 提供，再由既有安全校验接收。不能读取任意脚本/外部文档，也不执行任何脚本。
 
-`skill map --mode directory\|antigravity --target ABS_TARGET` 仍未接线，返回 `native_mapping_not_wired`。本单 `skill unlink --home ABS_VAULT --target ABS_TARGET` 只调用原 `guidance_sync.unlink_target`，由原登记及身份检查处理精确映射退役，不删技能源、无递归删除/一般路径操作；原物理链接与权限保护、已存在真实配置均不放宽。实际原生/物理专项须按合法边界另取证。
+目标父目录须已存在且由操作者控制；目标位于总库之外且必须是显式绝对路径。静态候选只接受经过完整清单重验的 `procedure` 技能与规则，拒绝 `capability`、非受管条目及尚未接入完整执行授权的附属脚本；规则父目录也不能连带暴露这些内容。原通用 `--mode plan` 保持只读展示，未知模型不排除能力技能，这种展示不是静态启用。Antigravity 固定使用 `verified_model=None`，不接收模型自报。
+
+例如，在已经初始化的合成总库与独立普通临时目录中，`skill map --home ABS_VAULT --mode antigravity --target ABS_FIXTURE/skills.json --preview` 返回本次候选的 `expected_closure` 及清单摘要，覆盖 vault、目标、模式、作用域、规则、全部 procedure 正文、元数据与受管资源。在同一作用域锁内重新核对该摘要；缺失、改变或越界内容均拒绝。**摘要是内容身份，不是授权**。在 #385/#381 真正的受控 `Sink-4 OwnerTurnReceipt` 签验及路线核实接入之前，两种静态映射实写入口都不会激活；即使带正确 `--expected-closure`，仍返回 `{"status":"unavailable","reason":"owner_receipt_not_wired","owner_receipt_verified":false,"host_load_verified":false}`，退出码 1。不存在合成路径名字或调用者参数绕过。
+
+已经登记的静态映射保持精确 `unlink` 撤回；不删除权威源件，已有普通 JSON 的无关字段及用户项保留。任何作用域存在登记时，`add_skill / remove_skill / set_rule` 会改变其闭包的操作均拒绝；幂等无改动仍可成功。先准确撤回本作用域全部登记才能继续修改。该锁只管受管接口并发，不是防同帐号程序直接改磁盘的 OS 隔离；不从旧目录属主或映射记录推断新授权。未引入 #319 B 或完整 Q3 动态投影；真正激活与完整运行时防漂移待 #385/#381 对接及 #88 真机验收。便携包实际普通合成证据仅涵盖只读候选、拒绝实写及已有登记精确撤回；未验证物理链接、真实品牌加载或真实业务闭环。
 
 ## 3. 插件隔离预览
 

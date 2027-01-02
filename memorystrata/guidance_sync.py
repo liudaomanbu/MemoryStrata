@@ -38,6 +38,10 @@ class Conflict(Invalid):
     """A pre-existing or changed object must be resolved by the owner."""
 
 
+class OwnerReceiptNotWired(Invalid):
+    """Actual static activation awaits the genuine owner-control receipt."""
+
+
 def _absolute(value):
     require(isinstance(value, (str, Path)), "absolute local path required")
     raw = str(value)
@@ -453,9 +457,10 @@ def read_rule(vault, scope=None):
 def set_rule(vault, text, *, scope=None):
     data = _public(text)
     require(bool(text.strip()), "empty guidance rule")
-    with _scope_folder(vault, scope) as (_, _, folder, _):
+    with _scope_folder(vault, scope) as (root, _, folder, _):
         old = _read(folder, RULE_FILE)
         if old != data:
+            _require_unmapped(root, scope)
             _replace_file(folder, RULE_FILE, data, old)
         return {"status": "unchanged" if old == data else "updated"}
 
@@ -518,7 +523,7 @@ def _skill_inventory(path, owner, name):
 def add_skill(vault, name, text, *, scope=None, kind="procedure", satisfied_by=None, resources=None):
     satisfied_by = [] if satisfied_by is None else satisfied_by
     resources = {} if resources is None else resources
-    with _scope_folder(vault, scope) as (_, path, _, owner):
+    with _scope_folder(vault, scope) as (root, path, _, owner):
         data, meta = _skill_payload(name, text, kind, satisfied_by, resources, owner)
         with _folder(path/"skills") as skills:
             if skills.stat(name) is not None:
@@ -526,6 +531,7 @@ def add_skill(vault, name, text, *, scope=None, kind="procedure", satisfied_by=N
                 if old == meta and files == data:
                     return {"status": "unchanged"}
                 raise Conflict("existing skill differs")
+            _require_unmapped(root, scope)
             require(len(skills.keys()) < MAX_ENTRIES, "too many skills")
             skills.mkdir(name)
             with _folder(path/"skills"/name) as folder:
@@ -560,11 +566,12 @@ def list_skills(vault, *, scope=None):
 
 def remove_skill(vault, name, *, scope=None):
     require(_skill(name), "invalid skill name")
-    with _scope_folder(vault, scope) as (_, path, _, owner), _folder(path/"skills") as skills:
+    with _scope_folder(vault, scope) as (root, path, _, owner), _folder(path/"skills") as skills:
         if skills.stat(name) is None:
             return {"status": "absent"}
         skill = path/"skills"/name
         _, meta, files, _ = _skill_inventory(skill, owner, name)
+        _require_unmapped(root, scope)
         with _folder(skill) as folder:
             # No recursive removal. After checking the entire exact managed
             # inventory, remove the host entry first, then known resources.
@@ -794,6 +801,73 @@ def _save_records(folder, entries, prior):
         _replace_file(folder, MAPPINGS_FILE, data, prior)
 
 
+def _require_unmapped(root, scope):
+    # Caller holds the guidance lock throughout the check and mutation.
+    with _folder(root) as registry:
+        records, _ = _records(registry)
+    for record in records:
+        scopes = ([item["scope"] for item in record["managed"]]
+                  if record["kind"] == "antigravity" else [record["scope"]])
+        if scope in scopes:
+            raise Conflict("retire the static mapping before changing its scope")
+
+
+def _static_closure(root, path, folder, owner, target, scope, mode, kind):
+    # Content identity only: neither an authorization, a receipt nor a
+    # guarantee against writes by software outside this managed interface.
+    # Include the rule and scope metadata even for skills-only mappings.
+    require(set(folder.keys()) == {ROOT_FILE, RULE_FILE, "skills"},
+            "unmanaged scoped guidance contents")
+    files = {ROOT_FILE: sha(_read(folder, ROOT_FILE)),
+             RULE_FILE: sha(_read(folder, RULE_FILE))}
+    with _folder(path/"skills") as skills:
+        inventory = skills.keys()
+        require(len(inventory) <= MAX_ENTRIES, "too many skills")
+        for name in inventory:
+            require(_skill(name), "unmanaged skill entry")
+            meta, raw, data, _ = _skill_inventory(path/"skills"/name, owner, name)
+            require(meta["kind"] == "procedure", "non-procedure in static guidance")
+            require(not any(key.startswith("scripts/") for key in data),
+                    "script activation closure not wired")
+            prefix = "skills/" + name + "/"
+            files[prefix + ROOT_FILE] = sha(raw)
+            files.update({prefix + key: sha(value) for key, value in data.items()})
+    return {"vault": str(root.parent), "target": str(target), "scope": scope,
+            "mode": mode, "kind": kind, "files": files}
+
+
+def _static_target(vault, target, mode, kind):
+    require(mode in ("directory", "antigravity") and kind in ("skills", "rules"),
+            "unsupported guidance mapping")
+    target = _target(vault, target)
+    if mode == "antigravity":
+        require(kind == "skills" and target.name == "skills.json", "expected a skills.json target")
+    return target
+
+
+def _closure_digest(closure):
+    # Canonical JSON, but not a bounded on-disk guidance file: a complete
+    # in-memory inventory can exceed the per-file size limit.
+    return sha(json.dumps(closure, ensure_ascii=False, sort_keys=True,
+                          separators=(",", ":")).encode("utf-8"))
+
+
+def plan_static_mapping(vault, target, *, scope=None, mode="directory", kind="skills"):
+    """Read-only pin of an explicit candidate; not an authorization."""
+    target = _static_target(vault, target, mode, kind)
+    with _scope_folder(vault, scope) as (root, path, folder, owner), _folder(target.parent):
+        closure = _static_closure(root, path, folder, owner, target, scope, mode, kind)
+        return {"status": "preview", "closure": closure,
+                "expected_closure": _closure_digest(closure),
+                "owner_receipt_verified": False, "host_load_verified": False}
+
+
+def _require_static_closure(root, path, folder, owner, target, scope, mode, kind, expected):
+    closure = _static_closure(root, path, folder, owner, target, scope, mode, kind)
+    require(type(expected) is str and expected == _closure_digest(closure),
+            "missing or changed static closure")
+
+
 def _junction(target, source):
     """Windows ordinary directory junction; no shell or path interpolation."""
     from ctypes import WinDLL, byref, create_string_buffer
@@ -869,51 +943,22 @@ def _remove_link(folder, target, record, source):
         folder.unlink(target.name)
 
 
-def map_directory(vault, target, *, scope=None, kind="skills"):
-    """Trusted owner explicit mapping of one real scope's skills or rules directory."""
-    target = _target(vault, target)
-    require(kind in ("skills", "rules"), "unsupported guidance mapping")
-    with _scope_folder(vault, scope) as (root, path, scope_folder, owner), _folder(root) as registry, _folder(target.parent) as out:
-        # No unvalidated source entries may become visible through a new link.
-        _catalog(path, owner)
-        require(set(scope_folder.keys()) == {ROOT_FILE, RULE_FILE, "skills"}, "unmanaged scoped guidance contents")
-        _read(scope_folder, RULE_FILE)
-        source = path/"skills" if kind == "skills" else path
-        entries, prior = _records(registry)
+def map_directory(vault, target, *, scope=None, kind="skills", expected_closure=None):
+    """Check an explicit static candidate; never activate without owner authority."""
+    target = _static_target(vault, target, "directory", kind)
+    with _scope_folder(vault, scope) as (root, path, folder, owner), _folder(root) as registry, _folder(target.parent) as out:
+        entries, _ = _records(registry)
         record = _recorded(entries, target)
+        source = path/"skills" if kind == "skills" else path
         if record is not None:
             require(record["kind"] == kind+"-link" and record["scope"] == scope, "different managed mapping")
             _check_link(out, target, record, source)
-            return {"status": "unchanged"}
-        if out.stat(target.name) is not None:
+        elif out.stat(target.name) is not None:
             raise Conflict("target already exists; not a managed link")
-        with _folder(source):
-            if os.name == "nt":
-                out.mkdir(target.name)
-                initial = out.stat(target.name)
-                try:
-                    _junction(target, source)
-                except (OSError, Invalid):
-                    after = out.stat(target.name)
-                    # Only a verified, unchanged empty ordinary directory that
-                    # this call created may be removed before symlink fallback.
-                    require(after is not None and os.path.samestat(initial, after)
-                            and not getattr(after, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT,
-                            "junction creation failed; inspect target")
-                    out.rmdir(target.name)
-                    os.symlink(str(source), str(target), target_is_directory=True)
-            else:
-                os.symlink(str(source), target.name, dir_fd=out.fd, target_is_directory=True)
-        actual, identity, _ = _link_source(out, target)
-        require(_same_path(actual, source), "directory link verification failed")
-        record = {"kind": kind+"-link", "target": str(target), "source": str(source), "scope": scope,
-                  "parent": _parent_identity(out), "identity": identity}
-        try:
-            _save_records(registry, [*entries, record], prior)
-        except Exception:
-            _remove_link(out, target, record, source)
-            raise
-        return {"status": "mapped"}
+        _require_static_closure(root, path, folder, owner, target, scope, "directory", kind, expected_closure)
+        # The exact closure is only content identity. No verified Sink-4
+        # owner receipt/control-plane connection is available in this version.
+        raise OwnerReceiptNotWired("owner_receipt_not_wired")
 
 
 def _config(raw):
@@ -954,64 +999,22 @@ def _managed_config(folder, target, record, root):
     return raw, config, items
 
 
-def map_antigravity(vault, target, *, scope=None, verified_model=None):
-    """Explicitly synchronize one canonical skills entry in an owned skills.json.
-
-    verified_model is a fact already established by a trusted local operator,
-    not by this module or by a model. Unknown/None disables exclusion.
-    """
-    target = _target(vault, target)
-    require(target.name == "skills.json", "expected a skills.json target")
+def map_antigravity(vault, target, *, scope=None, verified_model=None, expected_closure=None):
+    """Check an explicit skills.json candidate without activating it."""
+    target = _static_target(vault, target, "antigravity", "skills")
     _model(verified_model)
-    with _scope_folder(vault, scope) as (root, path, _, owner), _folder(root) as registry, _folder(target.parent) as out:
-        entry = _entry(path, owner, verified_model)
-        records, prior = _records(registry)
+    with _scope_folder(vault, scope) as (root, path, folder, owner), _folder(root) as registry, _folder(target.parent) as out:
+        records, _ = _records(registry)
         previous = _recorded(records, target)
         if previous is not None:
             require(previous["kind"] == "antigravity", "different managed mapping")
-            old, config, items = _managed_config(out, target, previous, root)
-            managed = list(previous["managed"])
+            _managed_config(out, target, previous, root)
         elif out.stat(target.name) is not None:
-            old = _read(out, target.name)
-            config, items = _config(old)
-            managed = []
-        else:
-            old, config, items, managed = None, {}, [], []
-        items = list(items)
-        indexes = _matching(items, entry["path"])
-        previous_entry = next((m for m in managed if m["scope"] == scope), None)
-        if previous_entry is not None:
-            require(len(indexes) == 1 and items[indexes[0]] == previous_entry["entry"],
-                    "managed host entry changed")
-            if previous_entry["entry"] == entry:
-                return {"status": "unchanged"}
-            items[indexes[0]] = entry
-            managed = [m for m in managed if m is not previous_entry]
-        else:
-            if indexes:
+            _, items = _config(_read(out, target.name))
+            if _matching(items, path/"skills"):
                 raise Conflict("existing user skills entry; not a managed mapping")
-            require(len(items) < MAX_ENTRIES, "too many skills configuration entries")
-            items.append(entry)
-        managed.append({"scope": scope, "entry": entry})
-        published = _json_bytes({**config, "entries": items})
-        if old is None:
-            _publish_new(out, target.name, published)
-        else:
-            _replace_file(out, target.name, published, old)
-        record = {"kind": "antigravity", "target": str(target), "parent": _parent_identity(out),
-                  "identity": _identity(out.stat(target.name)), "digest": sha(published), "managed": managed}
-        try:
-            _save_records(registry, [r for r in records if r is not previous]+[record], prior)
-        except Exception:
-            # Restore only our exact just-published bytes; never overwrite a
-            # subsequent human edit, even if registration failed.
-            if _read(out, target.name) == published and _identity(out.stat(target.name)) == record["identity"]:
-                if old is None:
-                    out.unlink(target.name)
-                else:
-                    _replace_file(out, target.name, old, published)
-            raise
-        return {"status": "mapped" if previous_entry is None else "updated"}
+        _require_static_closure(root, path, folder, owner, target, scope, "antigravity", "skills", expected_closure)
+        raise OwnerReceiptNotWired("owner_receipt_not_wired")
 
 
 def unlink_target(vault, target):
