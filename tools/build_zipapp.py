@@ -30,6 +30,7 @@ local_engine
 engine_cli
 engine_service
 history_intake
+vault_native
 """.split()
 DOCS = """
 access authority calibration intake journal manual-markdown persona project-api
