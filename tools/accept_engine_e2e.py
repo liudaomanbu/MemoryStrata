@@ -461,8 +461,29 @@ def _ordinary_mapping(t):
     target = folder / "skills.json"
     original = {"entries": [{"path": "fixture-personal-skills", "exclude": ["example"]}], "enabled": True}
     target.write_text(json.dumps(original), encoding="utf-8")
-    check(guidance_sync.map_antigravity(t.home, target, scope=SCOPE)["status"] == "mapped",
-          "managed_mapping_unlink")
+    stage = "managed_mapping_unlink"
+    args = ("skill", "map", "--home", t.home, "--scope", SCOPE,
+            "--mode", "antigravity", "--target", target)
+    before = target.read_bytes()
+    preview = t.cli(stage, *args, "--preview")
+    check(preview["status"] == "preview" and preview["owner_receipt_verified"] is False
+          and preview["host_load_verified"] is False, stage)
+    code, refusal = t.reply(stage, *args, "--expected-closure", preview["expected_closure"])
+    check(code == 1 and refusal == {"status": "unavailable", "reason": "owner_receipt_not_wired",
+                                     "owner_receipt_verified": False, "host_load_verified": False}
+          and target.read_bytes() == before, stage)
+    # An ordinary fixture representing an already recorded mapping, not a
+    # synthesized owner approval or execution of the unwired activation.
+    entry = guidance_sync.plan_skill_entry(t.home, scope=SCOPE)
+    published = guidance_sync._json_bytes({**original, "entries": [*original["entries"], entry]})
+    target.write_bytes(published)
+    record = {"kind": "antigravity", "target": str(target),
+              "parent": guidance_sync._identity(target.parent.stat(), parent=True),
+              "identity": guidance_sync._identity(target.stat()), "digest": sha256(published).hexdigest(),
+              "managed": [{"scope": SCOPE, "entry": entry}]}
+    with guidance_sync._lock(t.home/"guidance") as registry:
+        records, prior = guidance_sync._records(registry)
+        guidance_sync._save_records(registry, [*records, record], prior)
     check(t.cli("managed_mapping_unlink", "skill", "unlink", "--home", t.home, "--target", target)
           == {"status": "unmapped"}, "managed_mapping_unlink")
     check(json.loads(target.read_text("utf-8")) == original and
@@ -682,7 +703,7 @@ print(json.dumps(r, sort_keys=True))
 # verify a real host, physical endpoint, hostile input or old authorization.
 def matrix():
     observed = {
-        "managed_mapping_unlink": ("verified", "ordinary_registered_json_mapping"),
+        "managed_mapping_unlink": ("partial", "static_activation_unwired_exact_prior_ordinary_json_unlink"),
         "confirmed_plugin_install": ("verified", "three_default_off_and_three_explicit_on_cli_installs_registered"),
         "cross_process_A_boundary": ("verified", "actual_same_process_retirement_and_two_cli_unavailable"),
         "unique_engine_online_navigation": ("partial", "one_real_dispatcher_three_dialects_no_kernel_singleton"),
