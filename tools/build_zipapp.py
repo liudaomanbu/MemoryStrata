@@ -29,6 +29,7 @@ anchor_extract
 local_engine
 engine_cli
 engine_service
+history_intake
 """.split()
 DOCS = """
 access authority calibration intake journal manual-markdown persona project-api
