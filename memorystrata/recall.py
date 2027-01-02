@@ -327,7 +327,7 @@ class Navigator:
                 projection = gate._source_projection(session, books, scope)
                 if gate._security_policy is not None and not projection.permits(gate.defaults[scope], set()):
                     return DENIED.copy()
-                consulted = {}
+                consulted, required_consulted = {}, {}
                 # Do not enumerate keys from inaccessible partitions. For
                 # required keys use exactly the same dependency check as read.
                 keys = {k[1] for b in allowed.values() for k in b.by_key if k[0] == scope}
@@ -338,16 +338,19 @@ class Navigator:
                     answer, level = gate._resolve(session, books, scope, key, valid_at, projection=projection)
                     status = answer["status"]
                     roots = projection.for_anchor(gate._route(books, scope, key), key)
-                    if level is not None and status in ("ready", "disputed", "absent"):
+                    if level is not None and status in ("ready", "disputed", "absent", "pending"):
                         for part, ids in roots.items():
                             consulted.setdefault(part, set()).update(ids)
+                            if key in required:
+                                required_consulted.setdefault(part, set()).update(ids)
                     if include_hints and status in ("ready", "absent") and level is not None:
                         hint_routes[key] = (level, answer.get("from", ""))
                     if status == "ready" and answer.get("action_status"):
                         if key in required:
                             if rank(screen(answer)) > rank(level):
                                 return PENDING.copy()
-                            if not gate._current(stamp) or not projection.remember(consulted):
+                            relevant = required_consulted if gate._security_policy is not None else consulted
+                            if not gate._current(stamp) or not gate._live(session, scope) or not projection.remember(relevant):
                                 return PENDING.copy()
                             session.taint = highest(session.taint, level)
                             reason = answer["action_status"]
@@ -356,6 +359,14 @@ class Navigator:
                         continue
                     if status not in ("ready", "disputed"):
                         if key in required:
+                            # Required early outcomes expose which actual
+                            # prerequisite was absent or pending. Do not
+                            # mark unrelated keys scanned before this one.
+                            if gate._security_policy is not None and level is not None and status in ("absent", "pending"):
+                                if not gate._current(stamp) or not gate._live(session, scope):
+                                    return PENDING.copy()
+                                if not projection.remember(required_consulted):
+                                    return DENIED.copy()
                             return answer
                         continue
                     row = {"anchor": key, **answer}
@@ -463,9 +474,16 @@ class Navigator:
                 rows, levels, warnings, guarded = [], {}, [], []
                 for key in anchors:
                     answer, level = g._resolve(session, books, scope, key, valid_at, projection=projection)
-                    for part, ids in projection.for_anchor(g._route(books, scope, key), key).items():
-                        consulted.setdefault(part, set()).update(ids)
-                    if answer["status"] not in ("ready", "disputed"):
+                    status = answer["status"]
+                    if level is not None and status in ("ready", "disputed", "absent", "pending"):
+                        for part, ids in projection.for_anchor(g._route(books, scope, key), key).items():
+                            consulted.setdefault(part, set()).update(ids)
+                    if status not in ("ready", "disputed"):
+                        if g._security_policy is not None and level is not None and status in ("absent", "pending"):
+                            if not g._current(stamp) or not g._live(session, scope):
+                                return PENDING.copy()
+                            if not projection.remember(consulted):
+                                return DENIED.copy()
                         return answer
                     row = {"anchor": key, **answer}
                     if rank(screen(row)) > rank(level):

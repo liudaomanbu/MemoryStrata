@@ -39,6 +39,13 @@ _PENDING_REASONS = {
 }
 
 
+def _security_proposal_display(proposal, action_scope):
+    # Internal authorization context is not a display field. In particular
+    # a whole-partition governance frontier may belong to another scope.
+    return {"title": proposal["title"], "target": proposal["target"], "head": proposal["head"],
+            "action_scope": action_scope}
+
+
 def pending_reason(row):
     if row["status"] == "owner_review_pending":
         return "人工保留原文，需单独提名或驳回。"
@@ -165,8 +172,7 @@ class Console:
         presented_context = deepcopy(expected_context)
         require(screen([shown["title"], *shown["options"], *presented_context.values()]) == "public",
                 "controlled proposal requires prior redaction")
-        self.say(show({"title": shown["title"], "target": shown["target"], "head": shown["head"],
-                       "action_scope": scope_snapshot, "authority_context": presented_context}))
+        self.say(show(_security_proposal_display(shown, scope_snapshot)))
         for i, option in enumerate(shown["options"], 1):
             self.say(f"{i}. "+show(option))
         raw = self.ask("输入实际确认的编号，留空取消：")
@@ -801,6 +807,9 @@ class Console:
         self.say("逻辑副本已净化，已核验本次清单；可在 11 → 2 查看。本次未写入账本、磁盘或备份。")
 
     def backup(self):
+        if self.w.security_enabled:
+            self.say("受控整包备份的目标存储与复制路线尚未登记核验；本次不生成备份或恢复凭证。")
+            return
         kit = self.ask("独立保管的恢复凭证目录（绝对路径）：").strip()
         require(Path(kit).is_absolute(), "请使用绝对路径")
         if not (self.w.root/"kit-binding").exists():

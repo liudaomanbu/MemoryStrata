@@ -321,6 +321,32 @@ def validate_admission(row):
     return row
 
 
+def _route_physical_ok(tier, protection_by_partition):
+    actual = protection_by_partition.get(tier.physical_partition_id)
+    return type(actual) is frozenset and tier.required_protection <= actual <= PROTECTION_FIELDS
+
+
+def _route_own_ok(policy, route, own_tier, payload, protection_by_partition, *, assigning):
+    own = policy.resolve(own_tier, new=assigning)
+    return (_route_physical_ok(own, protection_by_partition)
+            and (screen(payload) != "sensitive" or
+                 PII_PROTECTION <= protection_by_partition[own.physical_partition_id])
+            and route in own.routes)
+
+
+def _route_source_metadata(policy, route, sources, key, protection_by_partition):
+    item = sources.get(key)
+    if not item or item["status"] != "admitted":
+        return None
+    meta = validate_admission(item["admission"])
+    tier = policy.resolve(meta["tier_id"])
+    if route not in tier.routes or not _route_physical_ok(tier, protection_by_partition):
+        return None
+    if meta["W_lock"] is not None and route not in {CompleteRoute.parse(r) for r in meta["W_lock"]}:
+        return None
+    return meta
+
+
 def route_allowed(policy, route, *, own_tier, payload, sources, source_closure, live,
                   evidence_ok, authority_ok, sink, protection_by_partition, assigning=True):
     """Five-way gate over an exact actual route and verified source catalogue.
@@ -342,15 +368,8 @@ def route_allowed(policy, route, *, own_tier, payload, sources, source_closure, 
     try:
         if not (live and evidence_ok and authority_ok):
             return False
-        own = policy.resolve(own_tier, new=assigning)
-        def physical_ok(tier):
-            actual = protection_by_partition.get(tier.physical_partition_id)
-            return type(actual) is frozenset and tier.required_protection <= actual <= PROTECTION_FIELDS
-        if not physical_ok(own):
-            return False
-        if screen(payload) == "sensitive" and not PII_PROTECTION <= protection_by_partition[own.physical_partition_id]:
-            return False
-        if route not in own.routes:
+        if not _route_own_ok(policy, route, own_tier, payload, protection_by_partition,
+                             assigning=assigning):
             return False
         pending = [(key, kind == "K_i") for kind, ids in source_closure.items() for key in ids]
         visited = set()
@@ -359,14 +378,8 @@ def route_allowed(policy, route, *, own_tier, payload, sources, source_closure, 
             if (key, control) in visited:
                 continue
             visited.add((key, control))
-            item = sources.get(key)
-            if not item or item["status"] != "admitted":
-                return False
-            meta = validate_admission(item["admission"])
-            tier = policy.resolve(meta["tier_id"])
-            if route not in tier.routes or not physical_ok(tier):
-                return False
-            if meta["W_lock"] is not None and route not in {CompleteRoute.parse(r) for r in meta["W_lock"]}:
+            meta = _route_source_metadata(policy, route, sources, key, protection_by_partition)
+            if meta is None:
                 return False
             # Data supplied by an unverified producer is legal read material
             # in an approved route, never authority for high-impact control.
@@ -377,6 +390,57 @@ def route_allowed(policy, route, *, own_tier, payload, sources, source_closure, 
                            for kind in ("C", "K_c", "K_i") for source in meta[kind])
         return True
     except (KeyError, TypeError, ValueError):
+        return False
+
+
+def _fixed_console_observation_material_allowed(policy, book, scope, action_scope, *,
+                                                protection_by_partition):
+    """Data-route predicate solely for the existing native Console owner slot.
+
+    The native Console fixes the actual observation/choice/reason outside
+    model selection. Its subsequent exact, independently checked owner turn
+    authorizes the action; this predicate supplies no grant or effect. Every
+    historical C/K_c/K_i node is material on this specific route, not the
+    controller of this new independent owner action. Retain the original
+    graph and use the very same per-node secrecy/physical/route checks.
+    General route_allowed retains all its recursive control requirements.
+    """
+    from .journal import stable
+    from .wire import sha
+    try:
+        validate_action_scope(action_scope)
+        route = CompleteRoute.parse(action_scope["route"])
+        target_id = action_scope["target"]
+        target = book.events.get(target_id)
+        record = book.security_history.admissions.get(target_id)
+        local_console = CompleteRoute.parse({
+            "A": ["native-console"], "B": ["owner-local"], "C": ["private-local"],
+            "purpose": "memory-governance", "shape": "raw", "retention": "authority-local",
+        })
+        if (type(policy) is not TierPolicy or route != local_console
+                or action_scope["action"] not in GOVERNANCE_ACTIONS
+                or action_scope["revocation"] != "policy-bound"
+                or not target or target["op"] != "security-observe" or target["scope"] != scope
+                or not record or action_scope["head"] != sha(stable(target))
+                or action_scope["tier_id"] != record["admission"]["tier_id"]
+                or not _route_own_ok(policy, route, action_scope["tier_id"], action_scope["effect"],
+                                     protection_by_partition, assigning=False)):
+            return False
+        index = book.security_history.view(accepted=book.version, governance=book.version)
+        pending, seen = [target_id], set()
+        while pending:
+            key = pending.pop()
+            if key in seen:
+                continue
+            seen.add(key)
+            event = book.events.get(key)
+            meta = _route_source_metadata(policy, route, index, key, protection_by_partition)
+            if (meta is None or not event or event["scope"] != scope
+                    or event.get("admission") != meta):
+                return False
+            pending.extend(source for kind in ("C", "K_c", "K_i") for source in meta[kind])
+        return True
+    except (KeyError, TypeError, ValueError, AttributeError):
         return False
 
 

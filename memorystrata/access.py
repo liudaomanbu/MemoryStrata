@@ -465,9 +465,14 @@ class Broker:
             b = books[item]
             result = b.query(scope, anchor, valid_at)
             if result["status"] == "pending":
+                # This pending is a real authorized Book result, not a
+                # stale/denied fallback. Keep its internal delivery level
+                # in the controlled mode to record actual control sources,
+                # without returning a value or a ready pin.
+                delivery_level = level if self._security_policy is not None else None
                 if result.get("reason") == "time_precision_required":
-                    return {"status": "pending", "reason": "time_precision_required"}, None
-                return PENDING.copy(), None
+                    return {"status": "pending", "reason": "time_precision_required"}, delivery_level
+                return PENDING.copy(), delivery_level
             if result["status"] == "disputed" and "from" not in result:
                 return {"status": "disputed"}, level
             # Explicit stops/expired intervals still cut off older partitions.
@@ -542,7 +547,7 @@ class Broker:
                 result, level, stamp, delivery = self._direct_view(session, scope, anchor, valid_at, known_at)
                 if not self._current(stamp) or not self._live(session, scope):
                     return PENDING.copy()
-                if level and result["status"] in ("ready", "disputed", "absent"):
+                if level and result["status"] in ("ready", "disputed", "absent", "pending"):
                     require(rank(screen(result)) <= rank(level), "classification mismatch")
                     if delivery is not None and not delivery[0].remember(delivery[1]):
                         return DENIED.copy()
@@ -792,18 +797,21 @@ class Broker:
             require(existing["op"] == "capture" and existing["scope"] == scope
                     and existing["data"] == data
                     and existing.get("admission", {}).get("occurrence_id") == offer.capture_id
-                    and existing["admission"]["principal_id"] == binding.principal_id
-                    and existing["admission"]["binding_id"] == binding.binding_id,
+                    and all(existing["admission"][key] == getattr(binding, key) for key in
+                            ("principal_id", "binding_id", "binding_epoch", "policy_epoch",
+                             "governance_frontier", "device_id", "tier_id", "venue")),
                     "native capture identity changed")
-        else:
-            index = book.security_history.view(accepted=book.version, governance=book.version)
-            seen = sorted(session._security_seen)
-            require(route_allowed(self._security_policy, binding.route, own_tier=binding.tier_id,
-                                  payload=data, sources=index,
-                                  source_closure={"C":seen,"K_c":seen,"K_i":seen},
-                                  live=True, evidence_ok=True, authority_ok=True, sink="sink-1",
-                                  protection_by_partition=self._security_protection),
-                    "native capture route denied")
+        index = book.security_history.view(accepted=book.version, governance=book.version)
+        # A matching accepted original can itself be a current source, but
+        # only after rechecking its full closure, current window and exact
+        # route. The chronological after chain is not a grant.
+        seen = sorted(session._security_seen | ({uid} if existing is not None else set()))
+        require(route_allowed(self._security_policy, binding.route, own_tier=binding.tier_id,
+                              payload=data, sources=index,
+                              source_closure={"C":seen,"K_c":seen,"K_i":seen},
+                              live=True, evidence_ok=True, authority_ok=True, sink="sink-1",
+                              protection_by_partition=self._security_protection, assigning=existing is None),
+                "native capture route denied")
         require(self._current(stamp) and self._security_local_scope(session, scope) == binding
                 and _trusted_current(current), "native capture changed")
         return binding, book, stamp, uid, data, existing
@@ -827,8 +835,12 @@ class Broker:
                 binding, book, stamp, uid, data, existing = self._native_capture_details(
                     session, scope, offer, current=current, context=context)
                 if existing is not None:
-                    # A true old acceptance is not a new write, authority or
-                    # additional assertion of human identity.
+                    # The current exact same offer may have committed just
+                    # before an unknown reply and before this seen update.
+                    # This already-verified source is not a second write or
+                    # evidence of a new human submission/authorization.
+                    session._security_seen.add(uid)
+                    session.taint = highest(session.taint, "private")
                     return {"status": "already_recorded", "receipt": uid}
                 seen = sorted(session._security_seen)
                 previous = next((key for key, row in reversed(book.security_history.admissions.items())

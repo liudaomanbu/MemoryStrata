@@ -18,8 +18,8 @@ from .book import exact, name, names, text
 from .journal import Journal, parse, stable
 from .ledger import effective_time
 from .security import (DENIED, ORDER, PENDING, CompleteRoute, GOVERNANCE_ACTIONS, PHYSICAL_MINIMUM,
-                       TierPolicy, highest, protected, rank, route_allowed, screen, utc,
-                       validate_action_scope, validate_owner_turn)
+                       TierPolicy, highest, protected, rank, screen, utc,
+                       _fixed_console_observation_material_allowed, validate_action_scope, validate_owner_turn)
 from .skills_open import OpenGuidance, validate as validate_open_guidance, visible
 from .tasks import PHASES, TERMINAL, status
 from .wire import Invalid, Stale, require, sha
@@ -158,6 +158,14 @@ def _security_effective(cfg):
     return {**{k: v for k, v in cfg.items() if k != "local_security"},
             "local_security": {"tiers": policy.effective_digest(),
                                "bindings": sorted(bindings, key=lambda row: row["id"])}}
+
+
+def _same_security_authority(current, prior):
+    """Only a verified pure display revision may leave authority live."""
+    epoch = current.get("security_epoch")
+    return (epoch is not None and epoch == prior.get("security_epoch")
+            and current["paused"] == prior["paused"] and current["floors"] == prior["floors"]
+            and _security_effective(current["config"]) == _security_effective(prior["config"]))
 
 
 def validate_config(cfg):
@@ -353,12 +361,18 @@ class Workspace:
     def _publish(root, cfg, paused, floors, *, previous=None):
         state = {"config": cfg, "policy": token_hex(16), "paused": paused, "floors": floors}
         effective = _security_effective(cfg)
+        epochs = {}
         if effective is not None:
             same = (previous is not None and previous["paused"] == paused
+                    and previous["floors"] == floors
                     and _security_effective(previous["config"]) == effective)
             state["security_epoch"] = previous["security_epoch"] if same else token_hex(16)
+            if same:
+                # The actual current context generation came from the
+                # lock-held fresh state, not an earlier caller's snapshot.
+                _, epochs = _context_state(previous)
         atomic(root/"policies"/state["policy"], state)
-        atomic(root/"current.json", state)
+        atomic(root/"current.json", {**state, "context_epochs": epochs} if epochs else state)
 
     def _active_state(self):
         if (self.state["paused"] or (self.root/"incomplete").exists()
@@ -366,7 +380,16 @@ class Workspace:
             return None
         try:
             state, epochs = _context_state(parse((self.root/"current.json").read_bytes()))
-            return epochs if state == self.policy_state else None
+            if state == self.policy_state:
+                return epochs
+            # A controlled display-only revision has a new administrative
+            # CAS identity but the same effective authorization. Verify the
+            # actual revision record before treating it as such.
+            if (self.security_enabled and _same_security_authority(state, self.policy_state)
+                    and name(state["policy"])
+                    and state == parse((self.root/"policies"/state["policy"]).read_bytes())):
+                return epochs
+            return None
         except (Invalid, OSError, TypeError, KeyError):
             return None
 
@@ -383,7 +406,9 @@ class Workspace:
         require(name(scope) and scope in self.config["scopes"], "unknown context scope")
         with locked(self.lockfile):
             fresh = Workspace(self.root)
-            if (fresh.identity != self.identity or fresh.policy_state != self.policy_state
+            if (fresh.identity != self.identity
+                    or (fresh.policy_state != self.policy_state and
+                        not _same_security_authority(fresh.policy_state, self.policy_state))
                     or not self.scope_active(scope)):
                 return False
             # Compare with the authorization instance valid when this transition
@@ -560,12 +585,8 @@ class Workspace:
                 "controlled governance target unavailable")
         # Independent native selection supplies the control intent. The
         # observed target is an input/source, not authority for the action.
-        index = book.security_history.view(accepted=book.version, governance=book.version)
-        require(route_allowed(self.security_policy, _local_route("", console=True),
-                              own_tier=action_scope["tier_id"], payload=action_scope["effect"],
-                              sources=index, source_closure={"C": [target["id"]], "K_c": [], "K_i": []},
-                              live=True, evidence_ok=True, authority_ok=True, sink="sink-4",
-                              protection_by_partition={"private": PHYSICAL_MINIMUM["private"]}, assigning=False),
+        require(_fixed_console_observation_material_allowed(self.security_policy, book, scope, action_scope,
+                              protection_by_partition={"private": PHYSICAL_MINIMUM["private"]}),
                 "controlled governance route unavailable")
         return target
 

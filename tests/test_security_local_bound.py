@@ -1120,3 +1120,268 @@ class WorkspaceLocalBinding(unittest.TestCase):
         with self.assertRaises(Invalid):
             c._govern_security_observation()
         self.assertEqual(w.broker.stores["private"].read().version, 0)
+
+    @unittest.skipUnless(which("git"), "git is required")
+    def test_controlled_backup_route_absent_before_any_destination_or_prompt(self):
+        from unittest.mock import patch
+        from memorystrata.console import Console
+        from memorystrata.recovery import Kit
+        from memorystrata.workspace import Workspace
+        root = Path(self.enterContext(TemporaryDirectory()))
+        w = Workspace.create(root/"fixture", self.config(), device_id="node-fixture")
+        kit = Kit(root/"fictional-not-created")
+        destination = root/"fictional-not-written"
+        with patch.object(kit, "_read", side_effect=AssertionError("no kit access")) as read:
+            with self.assertRaisesRegex(Invalid, "controlled backup destination route not bound"):
+                kit.backup(w, destination)
+            read.assert_not_called()
+        messages = []
+        def forbidden(*args, **kwargs):
+            self.fail("controlled copy must stop before asking for paths or creating kit")
+        Console(w,"unit",ask=forbidden,say=messages.append).backup()
+        self.assertIn("尚未登记核验", messages[0])
+        self.assertFalse(destination.exists())
+        self.assertFalse(kit.path.exists())
+        self.assertFalse((w.root/"kit-binding").exists())
+        self.assertEqual(w.broker.stores["private"].read().version, 0)
+
+    @unittest.skipUnless(which("git"), "git is required")
+    def test_display_revision_retains_current_binding_and_never_revives_rotated_generation(self):
+        from memorystrata.workspace import Workspace
+        root = Path(self.enterContext(TemporaryDirectory()))
+        w = Workspace.create(root/"fixture", self.config(), device_id="node-fixture")
+        old = w._issue_local_bound("local", "unit")
+        old_binding = old._security_binding
+        def rename(workspace, value):
+            cfg = deepcopy(workspace.config)
+            cfg["local_security"]["tiers"][2]["display"] = value
+            return workspace.change(cfg=cfg)
+        renamed = rename(w,"私域显示一")
+        self.assertNotEqual(renamed.policy,w.policy)
+        self.assertEqual(renamed.security_epoch,w.security_epoch)
+        self.assertTrue(w.scope_active("unit"))
+        self.assertEqual(w.broker._security_local_scope(old,"unit"),old_binding)
+        self.assertEqual(renamed._issue_local_bound("local","unit")._security_binding.binding_epoch,
+                         old_binding.binding_epoch)
+        # New controlled in-process, fictional context lifecycle; no old
+        # handoff, host or operating-system permission operation is invoked.
+        self.assertTrue(renamed.rotate_context("unit"))
+        self.assertFalse(w.scope_active("unit"))
+        self.assertFalse(renamed.scope_active("unit"))
+        self.assertFalse(renamed.rotate_context("unit"))
+        rotated = Workspace(w.root)
+        live = rotated._issue_local_bound("local","unit")
+        self.assertNotEqual(live._security_binding.binding_epoch,old_binding.binding_epoch)
+        again = rename(rotated,"私域显示二")
+        self.assertEqual(again.context_epochs,rotated.context_epochs)
+        self.assertEqual(again.security_epoch,w.security_epoch)
+        self.assertTrue(rotated.scope_active("unit"))
+        self.assertEqual(rotated.broker._security_local_scope(live,"unit"),live._security_binding)
+        self.assertEqual(again._issue_local_bound("local","unit")._security_binding.binding_epoch,
+                         live._security_binding.binding_epoch)
+        self.assertFalse(w.scope_active("unit"))
+        self.assertFalse(renamed.scope_active("unit"))
+        self.assertFalse(w.rotate_context("unit"))
+        self.assertEqual(Workspace(w.root).context_epochs,again.context_epochs)
+        paused = again.change(paused=True)
+        self.assertNotEqual(paused.security_epoch,again.security_epoch)
+        self.assertFalse(rotated.scope_active("unit"))
+        self.assertFalse(again.scope_active("unit"))
+        resumed = paused.change(paused=False)
+        self.assertNotEqual(resumed.security_epoch,again.security_epoch)
+        self.assertFalse(rotated.scope_active("unit"))
+        self.assertFalse(again.scope_active("unit"))
+        self.assertTrue(resumed.scope_active("unit"))
+
+    def test_proposal_display_is_only_exact_human_fields_not_authority_context(self):
+        from memorystrata.console import _security_proposal_display, show
+        scope = action()
+        proposal = {"title":"Fictional reason", "target":scope["target"],"head":scope["head"],
+                    "options":[scope["effect"],"second option"],
+                    "authority_context":{"governance_frontier":"foreign-fictional-reference"}}
+        view = _security_proposal_display(proposal,scope)
+        self.assertEqual(view,{"title":proposal["title"],"target":proposal["target"],
+                              "head":proposal["head"],"action_scope":scope})
+        self.assertNotIn("foreign-fictional-reference",show(view))
+        self.assertNotIn("governance_frontier",show(view))
+        self.assertEqual(proposal["options"],[scope["effect"],"second option"])
+        # Never attempt a native confirmation or create an owner receipt.
+
+    def test_fixed_native_console_material_is_not_current_decision_control(self):
+        from memorystrata.book import Book
+        from memorystrata.journal import stable
+        from memorystrata.security import _fixed_console_observation_material_allowed
+        from memorystrata.workspace import _local_route
+        console = _local_route("",console=True)
+        policy = TierPolicy(self.config()["local_security"]["tiers"])
+        def source_book(*, lock=None, other_scope=False, wrong_op=False):
+            b = Book()
+            origin = event("material","security-observe",{"payload":"fictional original"},
+                           admission=admission(1,"material",lock=lock))
+            if other_scope:
+                origin["scope"] = "other"
+            b.accept(origin)
+            child = event("target","security-observe",{"payload":"fictional observation"},
+                          admission=admission(2,"target",C=["material"],K_c=["material"],K_i=["material"]))
+            if wrong_op:
+                child.update(op="capture",data={"origin":"fixture","edition":"default",
+                                              "text":"fictional capture","targets":[]})
+            b.accept(child)
+            return b
+        def candidate(b, **kw):
+            return action(route_value=console,head=sha(stable(b.events["target"])),target="target",
+                          kind="invalidate",effect="fictional reason",**kw)
+        def material_ok(b, proposal=None, protection=PRIVATE):
+            return _fixed_console_observation_material_allowed(policy,b,"unit",proposal or candidate(b),
+                                                               protection_by_partition={"private":protection})
+        b = source_book()
+        original = deepcopy(b.events)
+        self.assertTrue(material_ok(b))
+        view = b.security_history.view(accepted=b.version,governance=b.version)
+        for closure in ({"C":["target"],"K_c":[],"K_i":[]},
+                        {"C":[],"K_c":[],"K_i":["material"]}):
+            self.assertFalse(route_allowed(policy,console,own_tier="private",payload="fictional reason",
+                             sources=view,source_closure=closure,live=True,evidence_ok=True,authority_ok=True,
+                             sink="sink-4",protection_by_partition={"private":PRIVATE},assigning=False))
+        for bad in (source_book(lock=[_local_route("fixture").record()]),source_book(other_scope=True),
+                    source_book(wrong_op=True)):
+            self.assertFalse(material_ok(bad))
+        self.assertFalse(material_ok(b,protection=PUBLIC))
+        self.assertFalse(material_ok(b,{**candidate(b),"head":"e"*64}))
+        self.assertFalse(material_ok(b,{**candidate(b),"route":_local_route("fixture").record()}))
+        later = deepcopy(b)
+        for row in governance_events("latest","material","tombstone","fictional reason",None,
+                                     target_event=original["material"]):
+            later.accept(row)
+        self.assertFalse(material_ok(later))
+        self.assertEqual({uid:later.events[uid] for uid in original},original)
+        self.assertEqual(b.events,original)
+
+    @unittest.skipUnless(which("git"), "git is required")
+    def test_legitimate_pending_and_required_absence_record_only_actual_sources(self):
+        from unittest.mock import patch
+        from memorystrata.book import Book
+        from memorystrata.client import Client
+        from memorystrata.workspace import Workspace
+        cfg = self.config()
+        cfg["local_security"]["bindings"][0]["host"] = "codex"
+        root = Path(self.enterContext(TemporaryDirectory()))
+        w = Workspace.create(root/"fixture",cfg,device_id="node-fixture")
+        def client(session):
+            c = Client._from_native_binding(w,"unit",binding_id="fixture",host="codex",
+                      generation="d"*32,current=lambda:True,native_session=session)
+            self.addCleanup(c.close)
+            return c
+        book = Book()
+        raw_text = "fictional interval stopped"
+        for uid, target, tier in (("stopped-source","stopped","private"),
+                                  ("pending-source","waiting","private"),
+                                  ("unrelated-source","aaa-other","private"),
+                                  ("hidden-source","hidden","mentionable")):
+            meta = admission(book.version+1,uid)
+            meta["tier_id"] = tier
+            book.accept(event(uid,"capture",{"origin":"fixture","edition":"default",
+                        "text":raw_text,"targets":[target]},admission=meta))
+        book.accept(event("assessed","assess",{"receipt":"stopped-source","outcome":"ok","claims":[{
+            "id":"stopped-claim","anchor":"stopped","when":"2031-05-01","fragment":raw_text,
+            "grade":"reported","kind":"stop"}]}))
+        book.accept(event("reviewed","review",{"anchor":"stopped","when":"2031-05-01",
+                    "reviewed":["stopped-claim"],"choose":"stopped-claim","actor":"fixture",
+                    "reason":"fictional historical replay, not new authorization"}))
+        self.assertEqual(book.query("unit","stopped","2031-05-02")["status"],"absent")
+        for idx,(request,expected,roots) in enumerate((
+                ({"action":"read","anchor":"waiting"},"pending",{"pending-source"}),
+                ({"action":"recall","required":["waiting"]},"pending",{"pending-source"}),
+                ({"action":"recall","required":["stopped"]},"absent",{"stopped-source"}),
+                ({"action":"reflect","anchors":["waiting"]},"pending",{"pending-source"}),
+                ({"action":"reflect","anchors":["stopped"]},"absent",{"stopped-source"}),
+                ({"action":"read","anchor":"hidden"},"denied",set()),
+                ({"action":"read","anchor":"missing"},"absent",set()))):
+            c = client("fixture-"+str(idx))
+            with self.subTest(action=request), patch.object(c.gate,"_snapshot",return_value=({"private":book},{})):
+                actual = c.call({**request,"day":"2031-05-02"})
+                self.assertEqual(actual["status"],expected)
+                self.assertNotIn("value",actual)
+                self.assertFalse(c.session.pins)
+                self.assertEqual(c.session._security_seen,roots)
+        c = client("stale-fixture")
+        with patch.object(c.gate,"_snapshot",return_value=({"private":book},{})), \
+             patch.object(c.gate,"_current",return_value=False):
+            actual = c.call({"action":"read","anchor":"waiting","day":"2031-05-02"})
+            self.assertEqual(actual["status"],"pending")
+            self.assertFalse(c.session._security_seen)
+        self.assertEqual(w.broker.stores["private"].read().version,0)
+        # Real fictional native intake (ordinary, non-authorizing) now
+        # observes the pending influence through the same user entry point.
+        from memorystrata.harness_plugins import Binding,CaptureOffer
+        from memorystrata.journal import stable
+        def intake(c, native_session):
+            pair = Binding("codex","unit","fixture",native_session,True,True)
+            oid = "h-"+sha(stable(["native-capture","unit","fixture","codex",native_session,"one"]))[:52]
+            return c._commit_native_capture(CaptureOffer(oid,pair,int("d"*32,16),"one",
+                        "fictional pending original",object()),current=lambda:True)
+        first = intake(client("source-window"),"source-window")
+        c = client("reader-window")
+        self.assertEqual(c.call({"action":"read","anchor":"waiting","day":"2031-05-02"}),
+                         {"status":"pending"})
+        self.assertEqual(c.session._security_seen,{first["receipt"]})
+        second = intake(c,"reader-window")
+        replay = w.broker.stores["private"].read()
+        self.assertEqual(replay.version,2)
+        meta = replay.events[second["receipt"]]["admission"]
+        self.assertEqual((meta["C"],meta["K_c"],meta["K_i"]),([first["receipt"]],)*3)
+
+    @unittest.skipUnless(which("git"), "git is required")
+    def test_native_exact_confirmed_retry_after_unavailable_adds_seen_without_second_write(self):
+        from dataclasses import replace
+        from unittest.mock import patch
+        from memorystrata.client import Client
+        from memorystrata.harness_plugins import Binding,CaptureOffer
+        from memorystrata.journal import stable,_CommitOutcomeUnknown
+        from memorystrata.workspace import Workspace
+        cfg = self.config()
+        cfg["local_security"]["bindings"][0]["host"] = "codex"
+        root = Path(self.enterContext(TemporaryDirectory()))
+        w = Workspace.create(root/"fixture",cfg,device_id="node-fixture")
+        current = lambda:True
+        generation,session = "d"*32,"fictional-session"
+        c = Client._from_native_binding(w,"unit",binding_id="fixture",host="codex",
+                  generation=generation,current=current,native_session=session)
+        self.addCleanup(c.close)
+        pair = Binding("codex","unit","fixture",session,True,True)
+        def occurrence(turn_id):
+            return "h-"+sha(stable(["native-capture","unit","fixture","codex",session,turn_id]))[:52]
+        offer = CaptureOffer(occurrence("one"),pair,int(generation,16),"one","fictional raw",object())
+        store = w.broker.stores["private"]
+        original = store._commit_security
+        def committed_but_reply_unknown(*args,**kw):
+            original(*args,**kw)
+            raise _CommitOutcomeUnknown("fictional response unavailable before seen")
+        # Only a return outcome of an ordinary synthetic native capture;
+        # no process, actual permission, host or governance failure involved.
+        with patch.object(store,"_commit_security",side_effect=committed_but_reply_unknown) as commit:
+            self.assertEqual(c._commit_native_capture(offer,current=current,context="context-one"),
+                             {"status":"unavailable"})
+            self.assertEqual(commit.call_count,1)
+        b = store.read()
+        self.assertEqual(b.version,1)
+        uid = next(iter(b.raw))
+        first = deepcopy(b.events[uid])
+        self.assertFalse(c.session._security_seen)
+        with patch.object(store,"_commit_security",side_effect=AssertionError("second write")) as write:
+            self.assertEqual(c._commit_native_capture(offer,current=current,context="context-other"),
+                             {"status":"denied"})
+            self.assertFalse(c.session._security_seen)
+            self.assertEqual(c._commit_native_capture(offer,current=current,context="context-one"),
+                             {"status":"already_recorded","receipt":uid})
+            write.assert_not_called()
+        self.assertEqual(c.session._security_seen,{uid})
+        second = c._commit_native_capture(replace(offer,capture_id=occurrence("two"),turn="two"),
+                                           current=current,context="context-one")
+        self.assertEqual(second["status"],"received")
+        b = store.read()
+        self.assertEqual(b.version,2)
+        self.assertEqual(b.events[uid],first)
+        meta = b.events[second["receipt"]]["admission"]
+        self.assertEqual((meta["C"],meta["K_c"],meta["K_i"]),([uid],)*3)
+        self.assertEqual(b.security_history.turns,{})

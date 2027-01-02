@@ -94,6 +94,11 @@ class Kit:
         return key, catalog
 
     def backup(self, workspace, destination):
+        # The V0 controlled configuration resolves its local admission
+        # and Console routes, not a separate destination/reader/retention
+        # contract for a whole authority copy and its outer metadata.
+        # Never infer that C permission from a directory or a kit.
+        require(not workspace.security_enabled, "controlled backup destination route not bound")
         dest = Path(destination)
         _separate(self.path, workspace.root, dest)
         with locked(workspace.lockfile), locked(self.path/"lock"):
