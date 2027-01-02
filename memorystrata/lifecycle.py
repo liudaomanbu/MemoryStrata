@@ -6,7 +6,8 @@ be used as that stream, even when their fields look like host events.
 """
 from dataclasses import dataclass
 from enum import Enum
-from threading import RLock
+from threading import Lock, RLock
+from weakref import WeakSet
 
 from .wire import Invalid, require
 from .security import DENIED, highest, protected, rank
@@ -36,6 +37,20 @@ class LifecycleEvent:
 
 def valid_id(value):
     return type(value) is str and 0 < len(value) <= 512
+
+
+def _lock_owned(lock):
+    if lock is None:
+        return False
+    owned = getattr(lock, "_is_owned", None)
+    if not callable(owned):
+        # Conservative boundary: if current-thread ownership of a reentrant
+        # lock cannot be proven false, never assume it is unheld.
+        return True
+    try:
+        return bool(owned())
+    except Exception:
+        return True
 
 
 class TrustedLifecycle:
@@ -229,10 +244,33 @@ class _SessionCompactionRegistry:
         require(type(workspace) is Workspace and workspace.active(), "live workspace required")
         self._root, self._identity = workspace.root, workspace.identity
         self._lock = RLock()
+        self._brokers_lock = Lock()
+        self._brokers = WeakSet()
+        self._remember_broker(workspace.broker)
         self._contexts = {}
         self._ids = set()
         self._sources = set()
         self._sessions = set()
+
+    def _remember_broker(self, broker):
+        if broker is not None:
+            with self._brokers_lock:
+                self._brokers.add(broker)
+
+    def _probe_client_broker(self, client):
+        from .client import Client
+        if type(client) is not Client:
+            return None
+        gate, w = client.gate, client.w
+        if (type(w) is Workspace and w.root == self._root
+                and w.identity == self._identity and gate is w.broker):
+            self._remember_broker(gate)
+        return gate.lock if gate is not None else None
+
+    def _any_broker_lock_owned(self):
+        with self._brokers_lock:
+            brokers = list(self._brokers)
+        return any(_lock_owned(b.lock) for b in brokers)
 
     def _check_client(self, client):
         from .client import Client
@@ -241,6 +279,7 @@ class _SessionCompactionRegistry:
                 and client.w.root == self._root and client.w.identity == self._identity
                 and client.gate is client.w.broker and type(client.session) is Session,
                 "independently authorized local client required")
+        self._remember_broker(client.gate)
 
     def _claim(self, client):
         # Hold the registry and the Client's own Broker locks. The trusted
@@ -288,6 +327,9 @@ class _SessionAuthorityGuard:
         self._origin = client.w
         self._authority = client.w.owner_authority(self.scope)
         self._lock = RLock()
+        self._cleanup_lock = Lock()
+        self._retired_sessions = set()
+        self._pending_releases = []
         self._epoch = _SessionEpoch()
         self._sequence = 0
         self._taint_floor = highest("public", client.session.taint)
@@ -303,19 +345,73 @@ class _SessionAuthorityGuard:
         s.taint = self._taint_floor
         return self._taint_floor
 
-    def _retire(self):
-        # Core revocation is authoritative, including pins, snapshots, mounts,
-        # direct reads and approvals. Do not create substitute credentials.
-        g, s = self._client.gate, self._client.session
+    def _enqueue_thread_release(self, origin, gate, session):
+        nonce = session.nonce
+        with self._cleanup_lock:
+            if nonce not in self._retired_sessions:
+                self._retired_sessions.add(nonce)
+                self._pending_releases.append((origin, gate, session))
+
+    def _flush_retired_threads(self, *, extra_lock=None):
+        if not self._pending_releases:
+            return
+        if (_lock_owned(extra_lock) or _lock_owned(self._lock)
+                or _lock_owned(self._registry._lock)
+                or _lock_owned(self._origin.broker.lock)
+                or _lock_owned(self._client.gate.lock)
+                or self._registry._any_broker_lock_owned()):
+            return
+        with self._cleanup_lock:
+            if not self._pending_releases or any(_lock_owned(item[1].lock)
+                                                 for item in self._pending_releases):
+                return
+            ready = list(self._pending_releases)
+            self._pending_releases.clear()
+        for origin, _gate, session in ready:
+            try:
+                origin.release_thread(session)
+            except Exception:
+                # Thread leases are navigation hints only; cleanup failure must
+                # never undo authoritative revocation or leak internal paths.
+                pass
+
+    def _retire_locked(self):
+        # Always attempt Broker revocation under g.lock and fuse this guard on
+        # any unexpected exception. Only enqueue best-effort navigation-lease
+        # cleanup once g.sessions confirms removal; lease presence or absence
+        # never proves Broker authorization or completed revocation.
+        c = self._client
+        origin, g, s = c.w, c.gate, c.session
         with g.lock:
             try:
                 self._remember_taint()
+            except Exception:
+                self._epoch.failed = True
+                raise
             finally:
-                g.revoke(s)
+                try:
+                    g.revoke(s)
+                except Exception:
+                    self._epoch.failed = True
+                    raise
+                finally:
+                    if g.sessions.get(s.nonce) is not s:
+                        self._enqueue_thread_release(origin, g, s)
+
+    def _retire(self):
+        try:
+            with self._lock:
+                self._retire_locked()
+        finally:
+            self._flush_retired_threads()
 
     def _fail(self):
-        self._epoch.failed = True
-        self._retire()
+        try:
+            with self._lock:
+                self._epoch.failed = True
+                self._retire_locked()
+        finally:
+            self._flush_retired_threads()
 
     @property
     def session_epoch(self):
@@ -333,49 +429,61 @@ class _SessionAuthorityGuard:
             return self._epoch.failed
 
     def safe_to_dispatch(self):
-        with self._lock, self._client.gate.lock:
-            if self._epoch.failed:
-                return False
-            if not self._live_scope():
-                self._fail()
-                return False
-            if self._epoch.awaiting_rebind:
-                return False
-            if not self._client.gate._live(self._client.session, self.scope):
-                self._fail()
-                return False
-            self._remember_taint()
-            return True
+        try:
+            with self._lock, self._client.gate.lock:
+                if self._epoch.failed:
+                    return False
+                if not self._live_scope():
+                    self._fail()
+                    return False
+                if self._epoch.awaiting_rebind:
+                    return False
+                if not self._client.gate._live(self._client.session, self.scope):
+                    self._fail()
+                    return False
+                self._remember_taint()
+                return True
+        finally:
+            self._flush_retired_threads()
 
     def record_taint(self, *, source):
         """Checkpoint only the actual bound Session's monotonic watermark."""
         require(source is self._source, "owned receiver required")
-        with self._lock, self._client.gate.lock:
-            require(self.safe_to_dispatch(), "live context required")
-            return self._remember_taint()
+        try:
+            with self._lock, self._client.gate.lock:
+                require(self.safe_to_dispatch(), "live context required")
+                return self._remember_taint()
+        finally:
+            self._flush_retired_threads()
 
     def call(self, request, *, source):
         """Dispatch ordinary Client operations; never expose a Client reference."""
         require(source is self._source, "owned receiver required")
-        with self._lock:
-            if not self.safe_to_dispatch():
-                return DENIED.copy()
-            # Client.call uses the existing workspace and Broker locks. Do
-            # not hold a Broker lock across it (opposite lock order). The
-            # private context lock serializes this receiver's own delivery.
-            try:
-                result = self._client.call(request)
-            finally:
-                with self._client.gate.lock:
-                    self._remember_taint()
-            return result if self.safe_to_dispatch() else DENIED.copy()
+        try:
+            with self._lock:
+                if not self.safe_to_dispatch():
+                    return DENIED.copy()
+                # Client.call uses the existing workspace and Broker locks. Do
+                # not hold a Broker lock across it (opposite lock order). The
+                # private context lock serializes this receiver's own delivery.
+                try:
+                    result = self._client.call(request)
+                finally:
+                    with self._client.gate.lock:
+                        self._remember_taint()
+                return result if self.safe_to_dispatch() else DENIED.copy()
+        finally:
+            self._flush_retired_threads()
 
     def stop(self, *, source):
         """The receiver reports a verified source loss/continuity gap."""
         require(source is self._source, "owned receiver required")
-        with self._lock:
-            if not self._epoch.failed:
-                self._fail()
+        try:
+            with self._lock:
+                if not self._epoch.failed:
+                    self._fail()
+        finally:
+            self._flush_retired_threads()
 
     def observe(self, record, *, source, sequence, settled=False):
         """Consume one event on the receiver-owned, verified ordered stream.
@@ -386,70 +494,84 @@ class _SessionAuthorityGuard:
         """
         if source is not self._source:
             return False
-        with self._lock, self._client.gate.lock:
-            if self._epoch.failed:
-                return False
-            if not self._live_scope() or (not self._epoch.awaiting_rebind
-                    and not self._client.gate._live(self._client.session, self.scope)):
-                self._fail()
-                return False
-            try:
-                require(type(sequence) is int and sequence == self._sequence + 1
-                        and sequence <= (1 << 63) - 1 and type(settled) is bool,
-                        "owned delivery continuity required")
-                self._sequence = sequence
-                event = self._decode(record, self.context_id)
-                if event is None:
-                    require(not settled, "stable terminal event required")
+        try:
+            with self._lock, self._client.gate.lock:
+                if self._epoch.failed:
                     return False
-                require(type(event) is LifecycleEvent and type(event.kind) is Kind
-                        and event.context_id == self.context_id, "exclusive context required")
-                require(not settled or event.kind is Kind.TURN_END,
-                        "stable terminal event required")
-                if event.kind is Kind.TURN_END and event.terminal == "completed":
-                    require(settled, "independently verified stable terminal required")
-                retired = self._epoch.observe(event)
-                if retired or self._epoch.failed:
-                    self._retire()
-                return retired
-            except Exception:
-                # Decoder exceptions may contain the native record. Never
-                # echo its text or continue on a discontinuous binding.
-                self._fail()
-                raise Invalid("unreadable owned lifecycle event; stop this binding") from None
+                if not self._live_scope() or (not self._epoch.awaiting_rebind
+                        and not self._client.gate._live(self._client.session, self.scope)):
+                    self._fail()
+                    return False
+                try:
+                    require(type(sequence) is int and sequence == self._sequence + 1
+                            and sequence <= (1 << 63) - 1 and type(settled) is bool,
+                            "owned delivery continuity required")
+                    self._sequence = sequence
+                    event = self._decode(record, self.context_id)
+                    if event is None:
+                        require(not settled, "stable terminal event required")
+                        return False
+                    require(type(event) is LifecycleEvent and type(event.kind) is Kind
+                            and event.context_id == self.context_id, "exclusive context required")
+                    require(not settled or event.kind is Kind.TURN_END,
+                            "stable terminal event required")
+                    if event.kind is Kind.TURN_END and event.terminal == "completed":
+                        require(settled, "independently verified stable terminal required")
+                    retired = self._epoch.observe(event)
+                    if retired or self._epoch.failed:
+                        self._retire()
+                    return retired
+                except Exception:
+                    # Decoder exceptions may contain the native record. Never
+                    # echo its text or continue on a discontinuous binding.
+                    try:
+                        self._fail()
+                    except Exception:
+                        pass
+                    raise Invalid("unreadable owned lifecycle event; stop this binding") from None
+        finally:
+            self._flush_retired_threads()
 
     def rebind_context(self, client, *, source):
         """Rebind a new independently authorized Client before any dispatch."""
         require(source is self._source, "owned receiver required")
         r = self._registry
-        with self._lock:
-            if not self._live_scope():
-                self._fail()
-                require(False, "workspace authority changed")
-            require(self._epoch.ready_to_rebind, "completed owned compaction required")
-            # A failed rebind never transfers authority to the proposed
-            # Client. Its own trusted owner remains responsible for closing
-            # that connection; do not retire a different context's Session.
-            try:
-                r._check_client(client)
-                with r._lock, client.gate.lock:
-                    require(client.scope == self.scope
-                            and client.w.owner_authority(self.scope) == self._authority
-                            and self._live_scope(), "unchanged workspace authority required")
-                    r._claim(client)
-                    s = client.session
-                    effective = highest(self._taint_floor, s.taint)
-                    require(rank(effective) <= rank(s.profile.limit)
-                            and (not protected(effective) or client.gate.admitted),
-                            "new connection cannot carry inherited context")
-                    # Only a trusted receiver can give us a Client; never
-                    # copy old grants, refusals, approvals or other handles.
-                    s.taint = effective
-                    self._taint_floor = effective
-                    self._client = client
-                    r._sessions.add(s.nonce)
-                    self._epoch.rebound()
-                    return effective
-            except Exception:
-                self._fail()
-                raise
+        extra_lock = r._probe_client_broker(client)
+        try:
+            with self._lock:
+                if not self._live_scope():
+                    self._fail()
+                    require(False, "workspace authority changed")
+                require(self._epoch.ready_to_rebind, "completed owned compaction required")
+                # A failed rebind never transfers authority to the proposed
+                # Client. Its own trusted owner remains responsible for closing
+                # that connection; do not retire a different context's Session.
+                try:
+                    self._retire_locked()
+                    r._check_client(client)
+                    with r._lock, client.gate.lock:
+                        require(client.scope == self.scope
+                                and client.w.owner_authority(self.scope) == self._authority
+                                and self._live_scope(), "unchanged workspace authority required")
+                        r._claim(client)
+                        s = client.session
+                        effective = highest(self._taint_floor, s.taint)
+                        require(rank(effective) <= rank(s.profile.limit)
+                                and (not protected(effective) or client.gate.admitted),
+                                "new connection cannot carry inherited context")
+                        # Only a trusted receiver can give us a Client; never
+                        # copy old grants, refusals, approvals or other handles.
+                        self._epoch.rebound()
+                        s.taint = effective
+                        self._taint_floor = effective
+                        self._client = client
+                        r._sessions.add(s.nonce)
+                        return effective
+                except Exception:
+                    try:
+                        self._fail()
+                    except Exception:
+                        pass
+                    raise
+        finally:
+            self._flush_retired_threads(extra_lock=extra_lock)
