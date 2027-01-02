@@ -20,7 +20,7 @@ import sys
 from threading import Event, Thread
 from time import monotonic, sleep
 
-from . import harness_plugins, local_ipc
+from . import harness_plugins, local_engine, local_ipc
 from .book import exact, name
 from .client import Client, SCHEMA
 from .git_bridge import REF, _git
@@ -444,9 +444,25 @@ class EngineRuntime:
         if renewal is None:
             require(pair not in self._retired and not self._retired_overflow, "new native session unavailable")
         else:
+            require(not self.workspace.security_enabled, "controlled renewal unavailable")
             require(type(renewal) is NaturalRetirement and renewal.kind == "natural_ttl_clean_retired"
                     and self._current_authority(rec["scope"], renewal), "renewal unavailable")
-        client = Client(self.workspace, rec["scope"], "local", harness=rec["host"])
+        registered = dict(rec)
+        if self.workspace.security_enabled:
+            # Exact existing owner registration, not a model-supplied scope
+            # or claimed identity. A issues the current local_bound Client.
+            # This verifier runs at the authority commit lock and must not
+            # recursively acquire core/workspace/gate or create a session.
+            def registration_current():
+                return (self._state["bindings"].get(key) == registered
+                        and not self._awaiting_revalidation(key, native_id)
+                        and not self._paused and not self.shutdown_requested)
+            client = Client._from_native_binding(
+                self.workspace, rec["scope"], binding_id=key, host=rec["host"],
+                generation=rec["generation"], current=registration_current,
+                native_session=native_id)
+        else:
+            client = Client(self.workspace, rec["scope"], "local", harness=rec["host"])
         token = None
         try:
             profile = client.session.profile
@@ -482,7 +498,7 @@ class EngineRuntime:
         """Only normal current read/navigation/board may consume clean TTL."""
         pair = (key, native_id)
         retired = self._retired.get(pair)
-        if (retired is None or type(retired.natural) is not NaturalRetirement
+        if (self.workspace.security_enabled or retired is None or type(retired.natural) is not NaturalRetirement
                 or retired.record != rec or not rec["read_enabled"]
                 or self._paused or self.shutdown_requested
                 or self._awaiting_revalidation(key, native_id)
@@ -518,11 +534,26 @@ class EngineRuntime:
         epoch = int(rec["generation"], 16)
 
         def current():
-            live = (self._sessions.get((owned.binding_id, owned.native_id)) is owned
-                    and self._state["bindings"].get(owned.binding_id) == rec
-                    and not self._awaiting_revalidation(owned.binding_id, owned.native_id)
-                    and self.core.session_active(owned.token))
-            return harness_plugins.RuntimeState(epoch, capture_muted=self._muted(rec),
+            registered = (self._sessions.get((owned.binding_id, owned.native_id)) is owned
+                          and self._state["bindings"].get(owned.binding_id) == rec
+                          and not self._awaiting_revalidation(owned.binding_id, owned.native_id))
+            muted = self._muted(rec)
+            if self.workspace.security_enabled:
+                # Called from the owner dispatcher under Registry, and from
+                # the FIFO under Registry→Core→Workspace→Gate. This is a
+                # pure observation; _find/session_active would reacquire
+                # the non-reentrant workspace file lock during publication.
+                # Core separately checks liveness and A revalidates the
+                # actual Session, policy and governance under the write lock.
+                bound = self.core._bindings.get(owned.token)
+                live = (registered and bound is not None and bound.client is owned.client
+                        and local_engine.monotonic() < bound.expires and not self.core._paused
+                        and not self.core._stopping and not self.core._retirement_unconfirmed)
+                if bound is not None:
+                    muted = muted or bound.capture_muted
+            else:
+                live = registered and self.core.session_active(owned.token)
+            return harness_plugins.RuntimeState(epoch, capture_muted=muted,
                                                 workspace_paused=self._paused or self.shutdown_requested,
                                                 revoked=not live)
 
@@ -546,7 +577,7 @@ class EngineRuntime:
 
         adapter = harness_plugins.NativeAdapter(binding, source=source, state=current,
                                                 verify=verify, navigation=navigation)
-        return adapter, source, projection
+        return adapter, source, projection, current
 
     def _native(self, body):
         exact(body, "op binding event day", "host scope")
@@ -577,6 +608,15 @@ class EngineRuntime:
                 return DENIED.copy()
             pair = (key, native_id)
             owned = self._sessions.get(pair)
+            if (self.workspace.security_enabled and rec["host"] in ("codex", "claude-code")
+                    and event.get("source") in ("resume", "fork")):
+                # A native continuation is not a new clean context. A fresh
+                # process/retired/other native window has no proof of all old
+                # read and control sources. Only the exact, still-owned live
+                # Client retains its complete observation closure; the native
+                # callback label or ledger's after chain cannot reconstruct it.
+                if owned is None or owned.record != rec or not self.core.session_active(owned.token):
+                    return REFRESH_REQUIRED.copy()
             if owned is None:
                 if pair in self._retired:
                     owned = self._renew_read(key, rec, native_id)
@@ -588,7 +628,7 @@ class EngineRuntime:
                     owned = self._open(key, rec, native_id)
             if not rec["read_enabled"]:
                 return {"status": "ready"}
-            adapter, source, projection = self._native_owner(owned, raw, kind, turn, original, body["day"])
+            adapter, source, projection, _ = self._native_owner(owned, raw, kind, turn, original, body["day"])
             result = adapter.startup(raw, source=source)
             # NativeAdapter already validates the complete provenance, actual
             # projection, bounds and currentness. The CLI formats the returned
@@ -614,16 +654,51 @@ class EngineRuntime:
         owned = self._sessions.get((key, native_id))
         if owned is None:
             return REFRESH_REQUIRED.copy()
-        adapter, source, _ = self._native_owner(owned, raw, kind, turn, original, body["day"])
+        if self.workspace.security_enabled and not self.core.session_active(owned.token):
+            return REFRESH_REQUIRED.copy()
+        adapter, source, _, runtime_current = self._native_owner(owned, raw, kind, turn, original, body["day"])
         offer = adapter.capture(raw, source=source)
         if type(offer) is not harness_plugins.CaptureOffer:
             return offer
         if not adapter.offer_current(offer, source=source):
             return {"status": "manual_required"}
-        self._admit_original(owned, offer)
         context = "native-" + sha(stable([key, rec["generation"], native_id]))[:48]
-        ticket, reply = self.core.submit_capture(owned.token, offer.capture_id, offer.original,
-                                                 context=context, automatic=True)
+        if self.workspace.security_enabled:
+            # A controlled model route is not yet independently bound. Do
+            # not create an old Digest prediction from this new admission.
+            # The authority itself handles occurrence identity, exact replay
+            # and current provenance; the old ordinary raw membership path
+            # is unchanged. Keep the live offer and verifier in-process.
+            def offer_identity():
+                binding = offer.binding
+                return (offer.capture_id, offer.epoch, offer.turn, offer.original,
+                        binding.target, binding.scope, binding.binding_id, binding.session,
+                        binding.auto_capture, binding.read_enabled, binding.levels,
+                        binding.navigation_bytes, binding.navigation_lines)
+
+            identity = offer_identity()
+
+            def offer_validated():
+                # Complete adapter check only outside Workspace→Gate.
+                return (self.core.session_active(owned.token)
+                        and adapter.offer_current(offer, source=source))
+
+            def offer_current():
+                # Passed to A inside its write transaction. A pure check
+                # of the same already-validated immutable offer and live
+                # route, no adapter lock, expiry cleanup or new authorization.
+                state = runtime_current()
+                return (offer_identity() == identity and state.epoch == offer.epoch
+                        and not state.revoked and not state.workspace_paused
+                        and not state.capture_muted and not state.work_paused)
+
+            ticket, reply = self.core.submit_capture(
+                owned.token, offer.capture_id, offer.original, context=context, automatic=True,
+                native_offer=offer, native_validate=offer_validated, native_current=offer_current)
+        else:
+            self._admit_original(owned, offer)
+            ticket, reply = self.core.submit_capture(owned.token, offer.capture_id, offer.original,
+                                                     context=context, automatic=True)
         if ticket is None:
             return reply
         # Bounded serial publication only. The original authority alone may

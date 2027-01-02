@@ -9,13 +9,74 @@ from .recall import Lexicon, Navigator, historical_urgent, review_queue, urgent_
 from .recovery import Kit
 from .security import protected, utc
 from .tasks import status
-from .wire import DEFAULT_EDITION, Reuse, Stale, encode, require, sha
-from .workspace import Workspace
+from .wire import DEFAULT_EDITION, Invalid, Reuse, Stale, encode, require, sha
+from .workspace import Workspace, _local_route
+
+
+_OWNER_READS = frozenset(("status", "receipt", "queue", "partial-review", "review",
+                          "calibration", "history", "task", "review-update", "urgent-list",
+                          "review-history", "owner-intake-prepare", "owner-intake-list",
+                          "owner-intake-view"))
+
+
+def _owner_visible(w, book, level, scope, roots, *, current=None, governance=None):
+    if not w.security_enabled:
+        return book.owner_sources_visible(roots, current=current, governance=governance)
+    return (level == "private" and w.scope_active(scope)
+            and book.owner_console_visible(w.security_policy, _local_route("", console=True),
+                                           scope, roots, current=current))
+
+
+def _owner_version_visible(w, book, level, scope, *, current=None):
+    # Version, queue sequence numbers, rankings/cursors and progress can
+    # disclose other events even when those events' bodies are filtered.
+    # No new scoped-counter protocol: fail closed unless every contributor
+    # to the existing global observation is independently displayable.
+    full = book if current is None else current
+    return (not w.security_enabled or
+            _owner_visible(w, full, level, scope, set(full.events)))
+
+
+def _receipt_governance_roots(book, roots):
+    """Include governance identities exposed by an original receipt.
+
+    Only receipt display uses these chronology references as additional
+    route dependencies. Other Book projections keep their existing
+    historical semantics.
+    """
+    pending, seen = list(roots), set()
+    while pending:
+        rid = pending.pop()
+        if rid in seen:
+            continue
+        seen.add(rid)
+        row = book.events.get(rid)
+        require(row is not None, "unavailable receipt reference")
+        op, data = row["op"], row["data"]
+        if op in ("security-owner-turn", "security-consume"):
+            frontier, epoch = data.get("governance_frontier"), data.get("policy_epoch")
+            require(type(frontier) is str and bool(frontier)
+                    and type(epoch) is str and bool(epoch), "invalid governance frontier")
+            ref = frontier if frontier != epoch else None
+        elif op == "security-governance":
+            ref = data["previous"]
+        else:
+            continue
+        if ref is not None:
+            require(type(ref) is str and bool(ref)
+                    and book.events.get(ref, {}).get("op") == "security-governance",
+                    "unavailable governance reference")
+            roots.add(ref)
+            pending.append(ref)
+    return roots
 
 
 def _draft(w, book, level, scope, anchor, when):
     key = scope, anchor, when
     require(key in book.by_key, "no such review slot")
+    require(_owner_version_visible(w, book, level, scope) and
+            _owner_visible(w, book, level, scope, book.owner_anchor_sources(scope, anchor)),
+            "review source unavailable at the current governance frontier")
     body = {"level": level, "scope": scope, "anchor": anchor, "when": when,
             "version": book.version, "policy": w.policy, "card": book.effective(key),
             "claims": [{k: v for k, v in c.items() if k != "key"}
@@ -76,6 +137,9 @@ def _owner_nomination_check(w, store, current, level, scope, data, when, selecte
     if not replay and version != current.version:
         raise Stale("nomination review publication changed; review again")
     book = current if version == current.version else store.read(version=version)
+    require(_owner_version_visible(w, book, level, scope, current=current) and
+            _owner_visible(w, book, level, scope, book.owner_anchor_sources(scope, data["anchor"]), current=current),
+            "nomination source no longer available")
     draft, authority = _owner_nomination_draft(w, book, level, scope, data["anchor"], when)
     require(data["ticket"] == draft["ticket"] and selected in draft["eligible"],
             "wrong or stale owner nomination review ticket or choice")
@@ -101,6 +165,8 @@ def _date_candidate(w, store, book, level, scope, data):
     require(pending and pending["key"] == (scope, anchor, "unknown")
             and pending["kind"] in ("state", "stop", "pattern") and pending["direction"] == "for",
             "select an undated standing proposal in this scope")
+    require(_owner_visible(w, book, level, scope, book.owner_anchor_sources(scope, anchor)),
+            "date review source unavailable")
     raw = book.raw[pending["receipt"]]
     require(not raw.get("authority") and "attachment" not in raw, "owner text proposal required")
     identity = [w.identity, w.policy, level, scope, ticket]
@@ -124,6 +190,8 @@ def _date_candidate(w, store, book, level, scope, data):
             require(ticket == draft["ticket"] and cid in draft["card"]["active"], "stale date review ticket")
         w.owner_reserved(level, event, expected=book.version, expected_authority=authority)
         return {**result, "status": "dated_candidate"}
+    if w.security_enabled:
+        return {"status": "unavailable"}
     proposal = base+"-claim"
     # Retain the source and cited wording. The newly checked date is the
     # operator's evidence, not something retroactively attributed to the
@@ -161,6 +229,9 @@ def _partial_draft(w, book, level, scope, receipt, anchor):
             and anchor not in queued.get("partial_approved", []), "no such pending target")
     candidates = [row for row in queued.get("partial_candidates", []) if row["anchor"] == anchor]
     require(candidates, "no grounded candidates for this field")
+    require(_owner_version_visible(w, book, level, scope) and
+            _owner_visible(w, book, level, scope, book.owner_anchor_sources(scope, anchor) | {receipt}),
+            "partial review source unavailable")
     body = {"receipt": receipt, "scope": scope, "anchor": anchor, "version": book.version,
             "policy": w.policy, "level": level, "candidates": candidates, "original": raw["text"],
             "remaining": sorted(set(raw["targets"]) - set(queued.get("partial_approved", []))),
@@ -170,12 +241,16 @@ def _partial_draft(w, book, level, scope, receipt, anchor):
 
 
 def _partial_decide(w, book, level, scope, data):
+    if w.security_enabled:
+        return {"status": "unavailable"}
     exact(data, "receipt anchor ticket choose when reason")
     rid, anchor, ticket, select, when, reason = (data[k] for k in
         ("receipt", "anchor", "ticket", "choose", "when", "reason"))
     require(level == "private" and all(name(x) for x in (rid, anchor, select))
             and text(ticket) and len(ticket) <= 128 and text(reason) and len(reason) <= 4096
             and effective_time(when), "explicit partial decision, date and review reason required")
+    require(book.owner_sources_visible(book.owner_anchor_sources(scope, anchor) | {rid}),
+            "partial review source no longer available")
     base = "partial-owner-"+sha(stable([w.identity, level, scope, ticket]))[:40]
     source, proposal, decision = base+"-source", base+"-claim", base+"-review"
     if decision in book.events:
@@ -211,6 +286,9 @@ def _review_update(w, store, level, scope, data):
             "urgent update requires one key and effective boundary")
     oid, snapshot = git_bridge.pinned_snapshot(store.path)
     _, head, current = read_snapshot(snapshot)
+    if (not _owner_version_visible(w, current, level, scope) or
+            not _owner_visible(w, current, level, scope, current.owner_anchor_sources(scope, anchor))):
+        return {"status": "unavailable"}
 
     def cursor(version):
         prefix = snapshot["history"][version-1]["receipt"] if version else None
@@ -226,6 +304,8 @@ def _review_update(w, store, level, scope, data):
         require(type(version) is int and 0 <= version <= head.version and old == cursor(version),
                 "review cursor does not match this publication history or policy")
         before = current if version == head.version else read_snapshot(snapshot, version=version)[2]
+        if not _owner_visible(w, before, level, scope, before.owner_anchor_sources(scope, anchor), current=current):
+            return {"status": "unavailable"}
     result = urgent_update(before, current, scope, anchor, when)
     latest = cursor(head.version)
     require(git_bridge.still_published(store.path, oid) and w.active(),
@@ -240,6 +320,9 @@ def _urgent_list(w, store, level, scope, data):
     require(type(limit) is int and 1 <= limit <= 100, "urgent page limit must be 1–100")
     oid, snapshot = git_bridge.pinned_snapshot(store.path)
     book = read_snapshot(snapshot)[2]
+    if (not _owner_version_visible(w, book, level, scope) or
+            not _owner_visible(w, book, level, scope, book.owner_scope_sources(scope))):
+        return {"status": "unavailable"}
 
     def cursor(anchor, when):
         return {"anchor": anchor, "when": when, "digest": sha(stable([
@@ -263,6 +346,8 @@ def _owner_intake_ticket(w, b, level, scope, rid):
     require(level == "private" and name(rid) and b.events.get(rid, {}).get("scope") == scope
             and b.queue.get(rid, {}).get("status") == "owner_review_pending",
             "no such pending owner-reserved receipt")
+    require(_owner_version_visible(w, b, level, scope) and
+            _owner_visible(w, b, level, scope, {rid}), "owner intake source unavailable")
     raw = b.raw[rid]
     require(w.active(), "workspace changed during owner review")
     basis = sha(encode(raw))
@@ -284,6 +369,8 @@ def _prepare_owner_capture(w, store, level, scope, data):
     require(w.scope_active(scope), "owner intake scope changed")
     oid, snapshot = git_bridge.pinned_snapshot(store.path)
     book = read_snapshot(snapshot)[2]
+    if w.security_enabled or not _owner_visible(w, book, level, scope, book.owner_anchor_sources(scope, anchor)):
+        return {"status": "unavailable"}
     authority = w.owner_authority(scope)
     # Field status and version come from the same pinned publication.
     field = book.query(scope, anchor, when)
@@ -296,6 +383,8 @@ def _prepare_owner_capture(w, store, level, scope, data):
 def _owner_intake(w, b, level, scope, op, data):
     require(level == "private", "owner-reserved intake is private-only")
     if op == "owner-intake-capture":
+        if w.security_enabled:
+            return {"status": "unavailable"}
         exact(data, "id anchor source value rationale", "expected_version basis")
         guarded = "basis" in data
         expected = data.get("expected_version", b.version)
@@ -341,13 +430,15 @@ def _owner_intake(w, b, level, scope, op, data):
         require(w.active(), "workspace changed during owner review")
         return {"receipts": [{"receipt": rid, "field": b.raw[rid]["targets"][0]}
                              for rid, q in b.queue.items()
-                             if q["status"] == "owner_review_pending" and b.events[rid]["scope"] == scope]}
+                             if q["status"] == "owner_review_pending" and b.events[rid]["scope"] == scope
+                             and _owner_visible(w, b, level, scope, {rid})]}
     if op == "owner-intake-view":
         exact(data, "receipt")
         return _owner_intake_ticket(w, b, level, scope, data["receipt"])
     exact(data, "receipt ticket choice reason")
     rid = data["receipt"]
     require(name(rid) and text(data["ticket"]), "receipt and review ticket required")
+    require(b.owner_sources_visible({rid}), "owner intake source no longer available")
     # One review per source ticket. Replaying identical reviewed bytes is a
     # read of its receipt, not another nomination or a way to edit scope.
     uid = "owner-intake-" + sha(stable([w.identity, level, scope, rid, data["ticket"]]))[:44]
@@ -367,6 +458,18 @@ def _owner_intake(w, b, level, scope, op, data):
 
 def operate(w: Workspace, scope, request):
     """Operator only. Never pass an arbitrary client payload to this function."""
+    if (w.security_enabled and type(request) is dict and
+            type(request.get("action")) is str and request["action"] in _OWNER_READS):
+        try:
+            return _operate(w, scope, request)
+        except (Invalid, OSError, KeyError, TypeError, ValueError, AttributeError):
+            # Missing, forbidden, stale and unverifiable selected items
+            # have one outward answer; do not expose a lookup oracle.
+            return {"status": "unavailable"}
+    return _operate(w, scope, request)
+
+
+def _operate(w: Workspace, scope, request):
     require(type(request) is dict and name(request.get("action")), "administrative action required")
     op = request["action"]
     data = {k: v for k, v in request.items() if k != "action"}
@@ -395,6 +498,8 @@ def operate(w: Workspace, scope, request):
     level = data.pop("level", w.config["scopes"][scope])
     require(level in w.paths, "unknown partition")
     store = w.broker.stores[level]
+    if w.security_enabled and op in ("submit", "partial-decide"):
+        return {"status": "unavailable"}
     if op == "owner-intake-prepare":
         return _prepare_owner_capture(w, store, level, scope, data)
     if op == "review-update":
@@ -406,18 +511,44 @@ def operate(w: Workspace, scope, request):
         require(name(data["anchor"]) and effective_time(data["when"])
                 and type(data["version"]) is int and data["version"] >= 0,
                 "historical review requires one key and published version")
-        b = store.read(version=data["version"])
+        oid, snapshot = git_bridge.pinned_snapshot(store.path)
+        current = read_snapshot(snapshot)[2]
+        b = read_snapshot(snapshot, version=data["version"])[2]
+        if (not _owner_version_visible(w, b, level, scope, current=current) or
+                not _owner_visible(w, b, level, scope, b.owner_anchor_sources(scope, data["anchor"]),
+                                   current=current, governance=b.version)):
+            return {"status": "unavailable"}
         urgent = historical_urgent(b, scope, data["anchor"], data["when"])
-        require(w.active(), "workspace paused or policy changed during historical replay")
+        require(w.active() and git_bridge.still_published(store.path, oid),
+                "workspace or authority changed during historical replay")
         return {"status": "history", "version": b.version, "urgent": urgent}
-    b = store.read()
+    # Only the explicitly scoped read/review branches need an added
+    # publication check. Do not change ordinary submit/withdraw/index.
+    guarded_reads = {"owner-intake-list", "owner-intake-view", "receipt", "queue",
+                     "partial-review", "review", "calibration", "task"}
+    if w.security_enabled:
+        guarded_reads.add("status")
+    if op in guarded_reads:
+        read_oid, read_package = git_bridge.pinned_snapshot(store.path)
+        b = read_snapshot(read_package)[2]
+    else:
+        b = store.read()
+
+    def checked_reply(value):
+        return (value if w.scope_active(scope) and git_bridge.still_published(store.path, read_oid)
+                else {"status": "unavailable"})
+
     if op in ("owner-intake-capture", "owner-intake-list", "owner-intake-view", "owner-intake-review"):
-        return _owner_intake(w, b, level, scope, op, data)
+        result = _owner_intake(w, b, level, scope, op, data)
+        return checked_reply(result) if op in guarded_reads else result
     if op == "status":
         exact(data, "")
-        return {"scope": scope, "level": level, "version": b.version, "policy": w.policy,
-                "policy_version": POLICY, "authority": "markdown-git",
-                "progress": b.progress(), "tasks": sum(k[0] == scope for k in b.tasks)}
+        if not _owner_version_visible(w, b, level, scope):
+            return {"status": "unavailable"}
+        result = {"scope": scope, "level": level, "version": b.version, "policy": w.policy,
+                  "policy_version": POLICY, "authority": "markdown-git",
+                  "progress": b.progress(), "tasks": sum(k[0] == scope for k in b.tasks)}
+        return checked_reply(result) if w.security_enabled else result
     if op == "submit":
         exact(data, "events expected")
         require(type(data["events"]) is list and data["events"], "event list required")
@@ -428,10 +559,43 @@ def operate(w: Workspace, scope, request):
         return {"receipts": w.owner(level, events, expected=data["expected"])}
     if op == "receipt":
         exact(data, "id")
-        require(data["id"] in b.events and b.events[data["id"]]["scope"] == scope, "unknown source")
-        return b.events[data["id"]]
+        uid = data["id"]
+        require(uid in b.events and b.events[uid]["scope"] == scope, "unknown source")
+        roots = {uid}
+        if w.security_enabled:
+            # The full receipt exposes these reference identities even
+            # where they are chronology rather than content dependencies.
+            admission = b.events[uid].get("admission")
+            if admission is not None:
+                roots.update(admission["after"])
+                # The returned original includes a *global* acceptance
+                # position, not a count scoped to this binding, route or
+                # tier. Every earlier row contributes to that observation.
+                # The pinned Book is in authoritative acceptance order;
+                # verify the exact boundary and the current route for the
+                # entire disclosed prefix, without touching the original.
+                position = admission["acceptance_position"]
+                require(type(position) is int and 1 <= position <= b.version,
+                        "invalid acceptance position")
+                prefix = tuple(b.events)[:position]
+                require(len(prefix) == position and prefix[-1] == uid,
+                        "invalid acceptance prefix")
+                roots.update(prefix)
+            _receipt_governance_roots(b, roots)
+        if uid not in b.raw and b.events[uid]["op"] not in (
+                "security-observe", "security-owner-turn", "security-governance", "security-consume"):
+            # A non-source event can contain embedded claim/decision material.
+            # Until its own complete dependency closure is explicit, never
+            # allow it to revive an unavailable scope original.
+            roots.update(b.owner_scope_sources(scope))
+        if not _owner_visible(w, b, level, scope, roots):
+            return {"status": "unavailable"}
+        return checked_reply(b.events[uid])
     if op == "queue":
         exact(data, "", "focus quota ignored ranking alternate")
+        if (not _owner_version_visible(w, b, level, scope) or
+                not _owner_visible(w, b, level, scope, b.owner_scope_sources(scope))):
+            return {"status": "unavailable"}
         cards = review_queue(b, scope, **data)
         cards["spotchecks"] = [info for rid, info in b.spotchecks.items()
                               if b.events[rid]["scope"] == scope and info["outcome"] != "consistent"]
@@ -451,10 +615,10 @@ def operate(w: Workspace, scope, request):
             choice = b.claims[old["choose"]]
             if any(challenges(c, choice) for c in b.unreviewed(k)):
                 cards["new_evidence"].append({"anchor": k[1], "when": k[2]})
-        return cards
+        return checked_reply(cards)
     if op == "partial-review":
         exact(data, "receipt anchor")
-        return _partial_draft(w, b, level, scope, **data)
+        return checked_reply(_partial_draft(w, b, level, scope, **data))
     if op == "partial-decide":
         return _partial_decide(w, b, level, scope, data)
     if op == "review":
@@ -462,12 +626,14 @@ def operate(w: Workspace, scope, request):
         if "owner_nomination" in data:
             require(data["owner_nomination"] is True, "choose the owner nomination review explicitly")
             draft, _ = _owner_nomination_draft(w, b, level, scope, data["anchor"], data["when"])
-            return draft
-        return _draft(w, b, level, scope, **data)
+            return checked_reply(draft)
+        return checked_reply(_draft(w, b, level, scope, **data))
     if op == "date-candidate":
         return _date_candidate(w, store, b, level, scope, data)
     if op == "decide":
         exact(data, "anchor when ticket choose reason", "guard_version")
+        require(b.owner_sources_visible(b.owner_anchor_sources(scope, data["anchor"])),
+                "review source no longer available")
         require(text(data["ticket"]) and text(data["reason"]), "confirmation required")
         protected_review = "guard_version" in data
         identity = [w.identity, level, scope, data["ticket"]]
@@ -506,16 +672,35 @@ def operate(w: Workspace, scope, request):
         exact(data, "anchor")
         field = scope, data["anchor"]
         require(field in b.models, "not calibrated")
-        return {"parameters": b.parameters[field], **b.models[field].report()}
+        if (not _owner_version_visible(w, b, level, scope) or
+                not _owner_visible(w, b, level, scope, b.owner_anchor_sources(scope, data["anchor"]))):
+            return {"status": "unavailable"}
+        return checked_reply({"parameters": b.parameters[field], **b.models[field].report()})
     if op == "history":
         exact(data, "anchor", "version known_at")
-        cut = store.read(version=data.get("version"), known_at=data.get("known_at"))
+        oid, snapshot = git_bridge.pinned_snapshot(store.path)
+        current = read_snapshot(snapshot)[2]
+        cut = read_snapshot(snapshot, version=data.get("version"), known_at=data.get("known_at"))[2]
         key = scope, data["anchor"]
+        if (not _owner_version_visible(w, cut, level, scope, current=current) or
+                not _owner_visible(w, cut, level, scope, cut.owner_anchor_sources(scope, key[1]),
+                                   current=current, governance=cut.version)):
+            return {"status": "unavailable"}
+        require(w.active() and git_bridge.still_published(store.path, oid),
+                "workspace or authority changed during historical replay")
         return {"version": cut.version, "timeline": [cut.effective(k) for k in sorted(cut.cards) if k[:2] == key],
                 "transitions": [t for t in cut.transitions if tuple(t["key"][:2]) == key]}
     if op == "task":
         exact(data, "task day")
-        return status(b, scope, data["task"], data["day"])
+        row = b.tasks.get((scope, data["task"]))
+        if w.security_enabled:
+            # Existing task events do not carry independently classified
+            # control provenance; a task ID or physical private is not proof.
+            return {"status": "unavailable"}
+        if row and any(not b.owner_sources_visible(b.owner_anchor_sources(scope, anchor))
+                       for anchor in row["requirements"]):
+            return {"status": "unavailable"}
+        return checked_reply(status(b, scope, data["task"], data["day"]))
     if op == "index":
         exact(data, "profile day")
         require(not protected(level), "restricted disk index not enabled")

@@ -56,6 +56,77 @@ class HookRegistryPreflightTests(unittest.TestCase):
             with patch.object(engine_cli,"_request",return_value={"status":"received","receipt":receipt}):
                 self.assertEqual(self._emit(self._input()), (1, {"status":"invalid"}))
 
+    def test_exact_recorded_receipt_uses_existing_success_dialects(self):
+        from unittest.mock import patch
+        from memorystrata import engine_cli, engine_service, harness_plugins
+
+        frames = {
+            "codex": self._input(),
+            "claude-code": {"hook_event_name":"UserPromptSubmit", "session_id":"fictional-session",
+                            "prompt_id":"12345678-1234-4234-9234-123456789abc", "prompt":"Fictional original."},
+            "agy": {"hookEventName":"PreInvocation", "conversationId":"fictional-session",
+                    "invocationNum":0, "lastUserInput":"Fictional original."},
+        }
+        rid = "r-" + "a" * 52
+        self.assertNotIn("already_recorded", engine_cli._SERVICE_STATES)
+        for host, frame in frames.items():
+            key = "fixture-binding" if host == "codex" else "fixture-" + host
+            if host != "codex":
+                engine_service.register_binding(self.home, binding_id=key, host=host,
+                                                scope="fixture-a", auto_capture=True)
+            # Pure fixed response dialect checks. An actual AGY host still
+            # lacks independently verified turn ID; no live host is invoked.
+            for status in ("received", "already_recorded"):
+                with self.subTest(host=host, status=status), patch.object(engine_cli, "_request", return_value={
+                        "status":status, "receipt":rid, "text":"Fictional internal payload."}) as sent:
+                    self.assertEqual(engine_cli._capture_reply({"status":status, "receipt":rid}), {"status":status})
+                    self.assertEqual(self._emit(frame, host=host, binding_id=key),
+                                     (0, harness_plugins.encode_capture_success(host)))
+                    sent.assert_called_once()
+            for bad in (None, 12, "r-"+"a"*51, "r-"+"a"*53, "r-"+"A"*52, rid+"\n", "fake"):
+                with self.subTest(host=host, receipt=bad), patch.object(engine_cli, "_request", return_value={
+                        "status":"already_recorded", "receipt":bad, "text":"Fictional internal payload."}) as sent:
+                    self.assertEqual(self._emit(frame, host=host, binding_id=key), (1, {"status":"invalid"}))
+                    sent.assert_called_once()
+
+    def test_controlled_exact_replay_reaches_hook_success_without_new_write(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from memorystrata import engine_service
+        from memorystrata.workspace import Workspace
+        from test_engine_service import _controlled_native_config
+
+        # The ordinary in-process authority handles both real synthetic receipts.
+        # Replace only the transport seam; never launch a process/listener/host.
+        home = self.home.parent/"controlled"
+        workspace = Workspace.create(home, _controlled_native_config(), device_id="node-fixture")
+        engine_service.register_binding(home, binding_id="fictional-native", host="codex", scope="unit",
+                                        auto_capture=True, read_enabled=False)
+        _, digest = engine_service._program()
+        runtime = engine_service.EngineRuntime(home, program_digest=digest)
+        self.addCleanup(runtime.close)
+        replies = []
+        def dispatch(body):
+            reply = runtime.dispatch(body)
+            replies.append(reply)
+            return reply
+        client = SimpleNamespace(request=dispatch)
+        opts = {"home":home, "binding_id":"fictional-native", "scope":"unit"}
+        with patch.object(engine_service, "ensure_engine", side_effect=lambda *a, **kw: nullcontext(client)) as sent:
+            start = {"hook_event_name":"SessionStart", "source":"startup", "session_id":"fictional-session"}
+            self.assertEqual(self._emit(start, **opts), (0, None))
+            frame = self._input()
+            self.assertEqual(self._emit(frame, **opts), (0, None))
+            self.assertEqual(self._emit(frame, **opts), (0, None))
+            self.assertEqual(sent.call_count, 3)
+        self.assertEqual([r["status"] for r in replies], ["ready", "received", "already_recorded"])
+        self.assertEqual(replies[1]["receipt"], replies[2]["receipt"])
+        book = workspace.broker.stores["private"].read()
+        self.assertEqual(len(book.raw), 1)
+        self.assertEqual(book.raw[replies[1]["receipt"]]["text"], frame["prompt"])
+        self.assertEqual(runtime._state["digests"], {})
+
     def test_registered_hook_preflight_busy_does_not_send(self):
         from unittest.mock import patch
         from memorystrata import engine_cli, engine_service

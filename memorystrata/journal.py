@@ -14,7 +14,7 @@ from pathlib import Path
 from . import authority, git_bridge
 from .book import Book, POLICY, exact, name
 from .ledger import Ledger, attachment, empty, instant, package
-from .security import protected, rank, screen
+from .security import SECURITY_OPS, protected, rank, screen
 from .wire import DECISION_FORMAT, REJECTION_FORMAT, LEVELS, FORMAT, OWNER_REVIEW_FORMAT, Invalid, Reuse, Stale, canonical, decode, digest, encode, require, sha
 
 
@@ -86,6 +86,17 @@ def _project(book, event, changed, head):
                       "scan_to": head.version+1, "records": records, "decisions": decisions}, "mutation")
 
 
+def _validate_native_owner_new_source(book, event, previous_version):
+    """A new native receipt cannot upgrade a source accepted before this batch."""
+    data = event.get("data", {})
+    if event.get("op") != "security-owner-turn" or type(data) is not dict or data.get("ingress") != "native-hook":
+        return
+    source = book.security_history.admissions.get(data.get("source_receipt"))
+    require(source is not None and source["op"] == "capture"
+            and source["position"] > previous_version,
+            "native owner source was not newly accepted in this publication")
+
+
 def same_submission(event, recorded):
     """Allow the original request to retry a server-enriched review."""
     fields = {"review": "attestation", "task": "acceptance_clock"}
@@ -94,6 +105,10 @@ def same_submission(event, recorded):
         recorded = deepcopy(recorded)
         if isinstance(event.get("data"), dict) and fields[op] not in event["data"]:
             recorded["data"].pop(fields[op], None)
+    # Source acceptance metadata is server-authored. An exact retry of the
+    # earlier input may omit it but never replace or reinterpret it.
+    if "admission" not in event and "admission" in recorded:
+        recorded = {k: v for k, v in recorded.items() if k != "admission"}
     return stable(event) == stable(recorded)
 
 
@@ -165,6 +180,13 @@ def _append(snapshot, head, book, event, *, publish=False, expected_entry=None):
             # other field still retain their original validation.
             inspected = {**event, "data": {**event["data"], "attestation": {
                 k: v for k, v in expected.items() if k != "basis"}}}
+    if event.get("op") in SECURITY_OPS:
+        require(head.level == "private", "security control originals require the private partition")
+    # The protocol metadata has its own strict shape/value validation in
+    # SecurityHistory. Do not interpret the key authorization as a password.
+    # All business payload bytes remain screened by the existing boundary.
+    if "admission" in inspected:
+        inspected = {k: v for k, v in inspected.items() if k != "admission"}
     require(rank(screen(inspected)) <= rank(head.level), "requires a higher partition")
     if event.get("op") == "capture" and isinstance(event.get("data"), dict) and "attachment" in event["data"]:
         require(protected(head.level) and event["data"].get("authority") is True,
@@ -278,6 +300,10 @@ def verified_journal(data):
     return body
 
 
+class _CommitOutcomeUnknown(Invalid):
+    """Controlled publication was attempted but its result cannot be proved."""
+
+
 class Journal:
     """Owner-only interface. Broker sessions must use narrower operations."""
 
@@ -293,7 +319,43 @@ class Journal:
         _, snapshot = git_bridge.pinned_snapshot(self.path)
         return read_snapshot(snapshot, version=version, known_at=known_at)[2]
 
+    def security_view(self, *, accepted, governance):
+        """Project historical security visibility from the verified *full* head.
+
+        Do not first truncate the journal: a later tombstone must still mask
+        an earlier view. This returns metadata/status only, never raw turns
+        or payloads and never an action capability.
+        """
+        book = self.read()
+        require(type(accepted) is int and type(governance) is int
+                and 0 <= accepted <= book.version and 0 <= governance <= book.version,
+                "invalid security cutoffs")
+        return book.security_history.view(accepted=accepted, governance=governance)
+
     def commit(self, events, *, expected=None):
+        """Ordinary trusted operator entry; never an owner-turn issuance API."""
+        require(type(events) is list and events and all(type(event) is dict
+                and event.get("op") not in SECURITY_OPS and "admission" not in event
+                for event in events), "security originals require a controlled entry")
+        return self._commit(events, expected=expected)
+
+    def _commit_security(self, events, *, expected):
+        """Internal controlled-engine publication; not a CLI or model tool."""
+        require(type(expected) is int and type(events) is list and events
+                and all(type(item) is dict and (item.get("op") in SECURITY_OPS
+                    or (item.get("op") == "capture" and "admission" in item))
+                        for item in events), "invalid controlled security batch")
+        # Native ordinary OwnerTurnReceipt is a distinct protected receipt,
+        # but its exact original is accepted in the SAME atomic publication.
+        for index, item in enumerate(events):
+            data = item.get("data", {})
+            if item["op"] == "security-owner-turn" and type(data) is dict and data.get("ingress") == "native-hook":
+                require(index > 0 and events[index-1].get("op") == "capture"
+                        and events[index-1].get("id") == data.get("source_receipt"),
+                        "native owner source not in the same controlled batch")
+        return self._commit(events, expected=expected, controlled=True)
+
+    def _commit(self, events, *, expected=None, controlled=False):
         require(type(events) is list and events, "batch required")
         oid, raw_snapshot = git_bridge.pinned_snapshot(self.path)
         snapshot, head, book = read_snapshot(raw_snapshot)
@@ -310,6 +372,7 @@ class Journal:
             if expected is not None and (type(expected) is not int or expected != old):
                 raise Stale("refresh the project base before committing")
             event = parse(stable(event))
+            _validate_native_owner_new_source(book, event, old)
             validate_lineage(book, event)
             if event.get("op") == "review" and isinstance(event.get("data"), dict):
                 if "attestation" not in event["data"]:
@@ -324,6 +387,31 @@ class Journal:
         if old == head.version:
             return replies
         require(book.cards == book.rerun(), "affected-key mismatch")
+        if controlled:
+            # After entering the actual publisher, an exception alone can
+            # no longer prove absence of the write. Re-read the exact
+            # authoritative head; never issue a second publication here.
+            publish_attempted = False
+            try:
+                publish_attempted = True
+                git_bridge._publish_git(self.path, snapshot, oid, after=old)
+            except Exception:
+                try:
+                    current, verified = git_bridge.pinned_snapshot(self.path)
+                    _, new, winner = read_snapshot(verified)
+                    if current != oid:
+                        if all(item["id"] in winner.events and
+                               same_submission(item, winner.events[item["id"]]) for item in events):
+                            return [new.receipts[item["id"]] for item in events]
+                        raise _CommitOutcomeUnknown("controlled publication outcome unknown")
+                except Exception:
+                    if publish_attempted:
+                        raise _CommitOutcomeUnknown("controlled publication outcome unknown") from None
+                    raise
+                # A clean re-read of the unchanged authoritative base can
+                # establish a failed attempt. Preserve the original error.
+                raise
+            return replies
         try:
             git_bridge._publish_git(self.path, snapshot, oid, after=old)
         except Invalid:

@@ -368,3 +368,18 @@ class SynthesisTest(unittest.TestCase):
         cli("admin", {"action":"submit","expected":4,"events":[{k:extra[k] for k in ("id","op","data")}]})
         self.assertEqual(module("s.read_page(w,'sandbox','guide',expected=5)"), PENDING)
         self.assertEqual(module("s.read_page(w,'sandbox','markdown',expected=5)"), PENDING)
+
+
+@unittest.skipUnless(which("git"), "requires Git")
+class ControlledSynthesisProjectionTests(unittest.TestCase):
+    def test_missing_page_tier_cannot_inherit_the_physical_partition(self):
+        from test_security_local_bound import WorkspaceLocalBinding
+        cfg = WorkspaceLocalBinding().config()
+        cfg["profiles"]["local"]["raw_access"] = True
+        root = Path(self.enterContext(TemporaryDirectory()))
+        w = Workspace.create(root/"fixture", cfg, device_id="node-fixture")
+        s = w._issue_local_bound("local", "unit")
+        self.assertEqual(read_authorized_page(w.broker, s, scope="unit", page="missing"),
+                         {"status": "denied"})
+        self.assertEqual(read_page(w, "unit", "missing", expected=0), PENDING)
+        self.assertEqual(w.broker.stores["private"].read().version, 0)

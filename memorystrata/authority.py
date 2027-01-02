@@ -6,8 +6,8 @@ This is NOT the API to expose to an untrusted writer.
 from pathlib import Path
 
 from . import git_bridge as bridge
-from .ledger import empty, package, replay, unpackage
-from .wire import Invalid, Stale, canonical, require, sha
+from .ledger import attachment, empty, package, replay, unpackage
+from .wire import PROJECT_POLICY, Invalid, Stale, canonical, require, sha
 
 
 def default_path():
@@ -15,7 +15,26 @@ def default_path():
     return Path.home() / ".memorystrata.git"
 
 
+def _require_ordinary_restore(snapshot):
+    # The generic portable adapter cannot turn imported security metadata
+    # into local authority. An authenticated historical digest does not prove
+    # current revocations, consumed turns or the latest erasure frontier.
+    from .journal import parse
+    from .security import has_security_originals
+    for item in snapshot.get("history", []):
+        request = item["request"]
+        if request["policy"] != PROJECT_POLICY:
+            continue
+        sources = request["sources"]
+        require(len(sources) == 1, "invalid project restore history")
+        event = parse(attachment(sources[0]))
+        require(not has_security_originals([event]),
+                "security frontier unverified; preserve backup in isolation")
+
+
 def initialize(path, level="private", *, snapshot=None):
+    if snapshot is not None:
+        _require_ordinary_restore(snapshot)
     bridge.import_git(path, package(empty(level) if snapshot is None else snapshot))
 
 
@@ -30,6 +49,7 @@ def export(path):
 
 def restore(path, payload):
     s = unpackage(payload)
+    _require_ordinary_restore(s)
     bridge.import_git(path, payload)
     return {"published": len(s.get("history", [])), "level": s["level"]}
 

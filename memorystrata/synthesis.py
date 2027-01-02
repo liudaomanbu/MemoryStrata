@@ -57,7 +57,17 @@ def _pinned(workspace, scope, expected, level):
         proof = {}
         books, stamp = gate._snapshot(proof=proof)
         book = books[selected]
-        yield (book if book.version == expected and not _other_levels(books, scope, selected)
+        # A trusted human's read is not permission to revive a cleared
+        # original. Use the current full authority (not an old cutoff).
+        index = book.security_history.view(accepted=book.version, governance=book.version)
+        roots = [rid for rid in book.raw if book.events[rid]["scope"] == scope]
+        present = all((rid not in book.security_history.admissions or
+                       index.get(rid, {}).get("status") == "admitted") for rid in roots)
+        if gate._security_policy is not None:
+            # Existing synthesis records have no independently declared
+            # logical tier. Do not infer one from shared physical storage.
+            present = False
+        yield (book if present and book.version == expected and not _other_levels(books, scope, selected)
                else None), selected
         require(workspace.scope_active(scope) and gate._revalidate_request(stamp, proof),
                 "workspace changed; discard the result")
@@ -201,8 +211,45 @@ def read_authorized_page(broker, session, *, scope, page):
             before = access()
             # Do not compute a page body for any access-denied or mixed scope.
             result = PENDING.copy()
+            projection = None
+            roots = set()
             if before is None and not other:
                 book = books[selected]
+                projection = broker._source_projection(session, books, scope)
+                # Coverage and navigation depend on all same-scope originals,
+                # not just the convenient surviving citations.
+                roots = projection.sources(selected)
+                row = book.syntheses.get((scope, page))
+                if row:
+                    for ref in row["upstream"]:
+                        ident, kind = ref["id"], ref["kind"]
+                        if kind == "source":
+                            roots.add(ident)
+                        elif kind in ("state", "event"):
+                            claim = book.claims.get(ident)
+                            if not claim or claim["key"][0] != scope:
+                                return PENDING.copy()
+                            roots.add(claim["receipt"])
+                            roots.update(projection.anchor_sources(selected, claim["key"][1]))
+                        elif kind == "pattern":
+                            versions = book.patterns.get((scope, ident))
+                            if not versions:
+                                return PENDING.copy()
+                            pattern = versions[-1]
+                            fields = pattern["fields"]
+                            roots.add(pattern["basis"]["receipt"])
+                            roots.add(fields["statement"]["receipt"])
+                            roots.update(r["receipt"] for k in ("conditions", "exceptions") for r in fields[k])
+                            if pattern["rule_claim"] is not None:
+                                claim = book.claims.get(pattern["rule_claim"])
+                                if not claim:
+                                    return PENDING.copy()
+                                roots.add(claim["receipt"])
+                                roots.update(projection.anchor_sources(selected, claim["key"][1]))
+                # The existing page itself has no new explicit logical
+                # tier. Its content cannot inherit permission from roots.
+                if broker._security_policy is not None or not projection.permits(selected, roots):
+                    return DENIED.copy()
                 result = book.synthesis_view(scope, page)
                 if result["status"] == "pending" and _disputed(book, scope, page):
                     result = {**PENDING, "warning": "disputed"}
@@ -219,6 +266,8 @@ def read_authorized_page(broker, session, *, scope, page):
             if before:
                 # A new grant cannot turn an unchecked read into a response.
                 return PENDING.copy()
+            if projection is not None and not projection.remember({selected: roots}):
+                return DENIED.copy()
             if result["status"] == "ready":
                 session.taint = highest(session.taint, selected)
                 return {**result, "level": selected, "untrusted": True, "view_only": True}

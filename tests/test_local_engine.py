@@ -371,3 +371,64 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(self.book().version, 0)
         self.assertTrue(self.w.active())  # no independent authority policy write
         self.assertFalse(e.idle_ready(1))
+
+
+class ControlledQueueTests(unittest.TestCase):
+    def test_controlled_queue_rechecks_currentness_at_real_write(self):
+        from test_engine_service import _controlled_native_config
+        from memorystrata.harness_plugins import Binding, CaptureOffer
+        from memorystrata.journal import stable
+        from memorystrata.wire import sha
+
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        w = Workspace.create(root/"fixture", _controlled_native_config(), device_id="node-fixture")
+        core = LocalEngineCore(w)
+        self.addCleanup(core.close)
+        generation = "1" * 32
+        client = Client._from_native_binding(w, "unit", binding_id="fictional-native", host="codex",
+                                             generation=generation, native_session="synthetic-session",
+                                             current=lambda: True)
+        token = core.bind(client)
+        binding = Binding("codex", "unit", "fictional-native", "synthetic-session", False, True)
+        occurrence = "h-"+sha(stable(["native-capture", "unit", "fictional-native", "codex",
+                                      "synthetic-session", "synthetic-turn"]))[:52]
+        offer = CaptureOffer(occurrence, binding, int(generation,16), "synthetic-turn",
+                             "Fictional plain queue input.", object())
+        state = [True]
+        checked = []
+        def validate():
+            checked.append(True)
+            return state[0]
+        def current():
+            return state[0]
+        store = w.broker.stores["private"]
+        self.assertEqual(core.submit_capture(token, occurrence, offer.original, automatic=True),
+                         (None, {"status":"denied"}))
+        ticket, queued = core.submit_capture(token, occurrence, offer.original, automatic=True,
+                                             native_offer=offer, native_validate=validate, native_current=current)
+        self.assertEqual(queued, {"status":"queued"})
+        self.assertEqual(store.read().version, 0)
+        self.assertEqual(len(checked), 1)
+
+        original = Client._commit_native_capture
+        # Pure fixture state changes between initial complete validation and
+        # the actual authority entry. No real permission change or host call.
+        def stale(c, candidate, **kw):
+            state[0] = False
+            return original(c, candidate, **kw)
+        with patch.object(Client, "_commit_native_capture", stale):
+            self.assertEqual(core.tick(), {"status":"capture_dispatched", "outcome":"denied"})
+        self.assertEqual(len(checked), 2)
+        self.assertEqual(core.result(token, ticket), {"status":"denied"})
+        self.assertEqual(store.read().version, 0)
+        self.assertEqual(core.tick(), {"status":"idle"})
+        # An explicitly selected fresh, current fixture offer is required;
+        # the prior discarded FIFO ticket was never autonomously replayed.
+        state[0] = True
+        next_ticket, queued = core.submit_capture(token, occurrence, offer.original, automatic=True,
+                                                  native_offer=offer,native_validate=validate,native_current=current)
+        self.assertEqual(queued, {"status":"queued"})
+        self.assertIsNot(next_ticket, ticket)
+        self.assertEqual(core.tick(), {"status":"capture_dispatched", "outcome":"received"})
+        receipt = core.result(token, next_ticket)["receipt"]
+        self.assertEqual(store.read().raw[receipt]["text"], offer.original)

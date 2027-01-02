@@ -138,7 +138,11 @@ def _ordinary(client):
     return level
 
 
-def _order(rows, room, book, scope, day, navigation):
+def _order(rows, room, book, scope, day, navigation, *, projection=None):
+    # Signals have no per-source declaration yet in the controlled format;
+    # they must not move the order of a new security-aware view.
+    if projection is not None and projection.gate._security_policy is not None:
+        return rows
     days = navigation.get("half_life")
     if not days or days > timedelta.max.days or room <= 0 or not rows:
         return rows
@@ -172,11 +176,13 @@ def _order(rows, room, book, scope, day, navigation):
     return [row for _, row in known] + [row for heat, row in scored if heat is None]
 
 
-def _tasks(book, scope, day, parents, level):
+def _tasks(book, scope, day, parents, level, *, projection=None, consulted=None):
     rows = []
     for uid in parents:
         task = book.tasks.get((scope, uid))
         if not task or task["phase"] not in _PHASE_ORDER:
+            continue
+        if projection is not None and not projection.task_allowed(level, task):
             continue
         # A known generated round cannot be selected as a parent even by
         # a mistaken trusted caller. No parsing of free-form task reasons.
@@ -187,6 +193,9 @@ def _tasks(book, scope, day, parents, level):
             row = {"task": uid, "phase": phase, "goal": task["goal"]}
             require(rank(screen(row)) <= rank(level), "task visibility")
             rows.append(("事务路标", row))
+            if projection is not None and consulted is not None:
+                for anchor in task["requirements"]:
+                    consulted.update(projection.anchor_sources(level, anchor))
     rows.sort(key=lambda item: (_PHASE_ORDER[item[1]["phase"]], item[1]["task"]))
     return rows
 
@@ -205,17 +214,23 @@ def _known_dispute(book, scope, anchor, day):
     return bool(points) and max(points)[1] == "disputed"
 
 
-def _project(client, book, books, day, level, budget, parents, hint_anchors):
+def _project(client, book, books, day, level, budget, parents, hint_anchors, *, projection, consulted):
     g, s, scope = client.gate, client.session, client.scope
     nav = client.w.config.get("navigation", {}).get(scope, {})
     pinned = set(nav.get("pinned", ()))
     keys = {key[1] for key in book.by_key if key[0] == scope} | pinned
     alerts, fixed, rows, routes = [], [], [], {}
-    if any(book.events[rid]["scope"] == scope for rid in book.queue):
+    pending = {rid for rid in book.queue if book.events[rid]["scope"] == scope
+               and projection.permits(level, {rid})}
+    consulted.update(pending)
+    if pending:
         alerts.append(("警示", {"status": "pending", "notice": "本作用域有未消化原件；相关项必须核验。"}))
     for key in sorted(keys):
-        answer, needed = g._resolve(s, books, scope, key, day)
+        answer, needed = g._resolve(s, books, scope, key, day, projection=projection)
         decision = answer["status"]
+        roots = projection.anchor_sources(level, key)
+        if decision != "denied" and projection.permits(level, roots):
+            consulted.update(roots)
         if needed is not None:
             require(needed == level, "unexpected partition")
         if decision in ("ready", "absent"):
@@ -256,7 +271,8 @@ def _project(client, book, books, day, level, budget, parents, hint_anchors):
         require(rank(screen(row)) <= rank(level), "navigation visibility")
         target.append((label, row))
 
-    tasks = _tasks(book, scope, day, parents, level)
+    tasks = _tasks(book, scope, day, parents, level,
+                   projection=projection, consulted=consulted)
     hints = []
     if budget.hint_lines and not budget.fatigued:
         for anchor in sorted(hint_anchors):
@@ -266,12 +282,16 @@ def _project(client, book, books, day, level, budget, parents, hint_anchors):
             # Existing per-source origin/owner-only, effective interval and
             # topic checks run on the same authorized book. Neither the
             # proposed value nor intake ID enters the navigation.
-            if _candidate_hints({level: book}, scope, day, anchor, (), {anchor: route}, s.profile):
+            choices = _candidate_hints({level: book}, scope, day, anchor, (), {anchor: route},
+                                       s.profile, projection=projection)
+            if choices:
+                consulted.update(item["intake_id"] for item, _ in choices)
                 row = {"anchor": anchor, "status": "candidate_hint", "notice": _HINT}
                 require(rank(screen(row)) <= rank(level), "hint visibility")
                 hints.append(("候选待核", row))
     result = _compose(alerts+fixed, tasks, rows, hints, budget,
-                      lambda items, room: _order(items, room, book, scope, day, nav))
+                      lambda items, room: _order(items, room, book, scope, day, nav,
+                                                 projection=projection))
     require(rank(screen(result)) <= rank(level), "rendered navigation visibility")
     return result
 
@@ -281,7 +301,16 @@ def _verified(client, day, budget, parents, hints, level):
     proof = {}
     books, stamp = g._snapshot(proof=proof)
     require(set(books) == {level}, "partition changed")
-    result = _project(client, books[level], books, day, level, budget, parents, hints)
+    view = g._source_projection(client.session, books, client.scope)
+    require(view.permits(level, set()), "navigation route unavailable")
+    consulted = set()
+    result = _project(client, books[level], books, day, level, budget, parents, hints,
+                      projection=view, consulted=consulted)
+    # Controlled cache storage is not yet bound, so a controlled request
+    # here is only the live in-memory rendering. The existing legacy
+    # store-only path remains free of new provenance/taint effects.
+    require(g._current(stamp) and view.remember({level: consulted}),
+            "navigation sources changed")
     return result, stamp, proof
 
 
@@ -540,6 +569,10 @@ def _cache_request(client, effective_day, budget, parents, hints, *, write):
     try:
         _arguments(client, effective_day, budget, parents, hints)
         with locked(client.w.lockfile), client.gate.lock:
+            if client.gate._security_policy is not None:
+                # The local memory route is not permission to persist or
+                # open a derived cache in another storage route.
+                return _cache_status("stale")
             root_identity = client.w.root.lstat()
             if not _plain(root_identity, directory=True) or root_identity.st_ino == 0:
                 return _cache_status("stale")
