@@ -120,12 +120,13 @@ class Client:
                          mount_scopes=mount_scopes, harness=harness)
 
     @classmethod
-    def _from_native_binding(cls, workspace, scope, *, binding_id, host, generation, current, native_session):
+    def _from_native_binding(cls, workspace, scope, *, binding_id, host, generation, current,
+                             native_session, owner_verifier=None):
         """Only the trusted owner dispatcher calls this, never a wire field."""
         require(cls is Client and workspace.security_enabled, "native security binding unavailable")
         session = workspace._issue_local_bound("local", scope, binding_id=binding_id, host=host,
                                                 generation=generation, current=current,
-                                                native_session=native_session)
+                                                native_session=native_session, owner_verifier=owner_verifier)
         result = cls.__new__(cls)
         try:
             result._initialize(workspace, scope, "local", session, harness=host)

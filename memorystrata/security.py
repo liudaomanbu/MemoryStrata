@@ -425,9 +425,20 @@ def validate_action_scope(value):
     return value
 
 
+NATIVE_TURN_FIELDS = frozenset(("source_receipt", "native_binding_id", "native_host", "native_occurrence_id"))
+
+
+def native_owner_turn_id(source_receipt, binding_id, occurrence_id):
+    # Distinct occurrence identity, not a producer/authentication proof.
+    from .journal import stable
+    from .wire import sha
+    return "native-"+sha(stable([source_receipt,binding_id,occurrence_id]))[:52]
+
+
 def validate_owner_turn(value):
-    _exact_security(value, TURN_FIELDS)
-    require(value["ingress"] == "console" and value["principal_id"] == "owner"
+    native = type(value) is dict and value.get("ingress") == "native-hook"
+    _exact_security(value, TURN_FIELDS | NATIVE_TURN_FIELDS if native else TURN_FIELDS)
+    require(value["ingress"] in ("console", "native-hook") and value["principal_id"] == "owner"
             and all(_known_id(value[k]) for k in ("device_id", "binding_epoch",
                                                  "policy_epoch", "governance_frontier", "native_id"))
             and type(value["text"]) is str and value["text"].strip()
@@ -437,6 +448,13 @@ def validate_owner_turn(value):
     require(sha(value["text"].encode()) == value["text_sha256"], "changed native turn")
     proposal = value["proposal"]
     action = validate_action_scope(value["action_scope"])
+    if native:
+        require(action == "none" and all(_known_id(value[k]) for k in ("source_receipt",
+                    "native_binding_id", "native_occurrence_id"))
+                and value["native_host"] in ("agy", "codex", "claude-code")
+                and value["native_id"] == native_owner_turn_id(value["source_receipt"],
+                    value["native_binding_id"], value["native_occurrence_id"]),
+                "native ordinary input is not an authorization or an unlinked observation")
     if action == "none":
         require(proposal is None, "ordinary turn cannot mint a proposal")
     else:
@@ -504,6 +522,7 @@ class SecurityHistory:
         self.quarantine = {}
         self.governance = {}
         self.native_ids = {}
+        self.native_owner_sources = {}
 
     def accept(self, event, position):
         uid, op, scope, data = (event[k] for k in ("id", "op", "scope", "data"))
@@ -536,8 +555,17 @@ class SecurityHistory:
             require(occurrence not in self.native_ids and uid not in self.quarantine,
                     "duplicate or quarantined admitted occurrence")
             self.native_ids[occurrence] = uid
-            self.admissions[uid] = {"position": position, "scope": scope, "op": op,
-                                    "event_head": event_head(), "admission": deepcopy(meta)}
+            row = {"position": position, "scope": scope, "op": op,
+                   "event_head": event_head(), "admission": deepcopy(meta)}
+            if op == "capture":
+                from .wire import sha
+                require(type(data.get("text")) is str, "invalid native source")
+                # Replay integrity links the separately observed owner
+                # receipt to its exact original; the digest is not a proof
+                # of subject identity or authorization.
+                row["source_text_sha256"] = sha(data["text"].encode())
+                row["native_host"] = data.get("harness")
+            self.admissions[uid] = row
         if op == "security-observe":
             require("admission" in event, "security observation requires acceptance metadata")
             _exact_security(data, ("payload",))
@@ -549,11 +577,27 @@ class SecurityHistory:
             turn = validate_owner_turn(data)
             require(turn["governance_frontier"] == current_frontier(turn),
                     "owner turn does not name its actual acceptance frontier")
+            if turn["ingress"] == "native-hook":
+                rid = turn["source_receipt"]
+                source = self.admissions.get(rid)
+                require(source and source["position"] == position-1 and source["scope"] == scope
+                        and source["op"] == "capture" and rid not in self.native_owner_sources
+                        and source["source_text_sha256"] == turn["text_sha256"]
+                        and source["native_host"] == turn["native_host"], "native owner source is unlinked")
+                meta = source["admission"]
+                require(meta["principal_id"] == "owner" and meta["proof"]["observation"] == "local_bound"
+                        and meta["binding_id"] == turn["native_binding_id"]
+                        and meta["occurrence_id"] == turn["native_occurrence_id"]
+                        and all(meta[key] == turn[key] for key in ("device_id", "binding_epoch",
+                                                   "policy_epoch", "governance_frontier")),
+                        "native owner source binding changed")
             occurrence = ("owner", turn["native_id"])
             require(occurrence not in self.native_ids, "duplicate owner native occurrence")
             self.native_ids[occurrence] = uid
             self.turns[uid] = {"position": position, "scope": scope,
                                "event_head": event_head(), "turn": deepcopy(turn)}
+            if turn["ingress"] == "native-hook":
+                self.native_owner_sources[turn["source_receipt"]] = uid
         elif op == "security-consume":
             _exact_security(data, ("receipt", "proposal", "action_scope", "policy_epoch",
                                   "binding_epoch", "governance_frontier", "operation_id"))

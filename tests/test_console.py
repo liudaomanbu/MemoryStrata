@@ -172,6 +172,48 @@ class OperatorConsole(unittest.TestCase):
         self.assertEqual(console.known_fields("agenda", 6), "agenda.own")
         self.assertNotIn("agenda.foreign", "\n".join(output))
 
+    def test_known_field_projection_refuses_latest_clear_dependency(self):
+        from copy import deepcopy
+        from unittest.mock import patch
+        from memorystrata.book import Book
+        from test_journal import receipt, review
+        from test_security_local_bound import BASE, admission, event, governance_events
+        prefix = Book()
+        ancestor = event("upstream","security-observe",{"payload":"fictional upstream"},
+                         admission=admission(1,"upstream"))
+        prefix.accept(ancestor)
+        rows = receipt("field","fictional old","agenda.masked") + [
+            review("field",["field"],uid="review-field",anchor="agenda.masked")]
+        for n, existing in enumerate(rows,2):
+            row = {**deepcopy(existing),"at":BASE}
+            if row["op"] == "capture":
+                row["admission"] = admission(n,"masked",C=["upstream"])
+            prefix.accept(row)
+        latest = deepcopy(prefix)
+        for row in governance_events("mask","upstream","tombstone","fictional",None,
+                                     target_event=ancestor):
+            latest.accept(row)
+        shown = []
+        console = Console(self.w,"unit",ask=lambda _:self.fail("must not select hidden field"),say=shown.append)
+        # Only a pure replay view is injected, no governance write or native
+        # control is performed. The current tombstone takes precedence.
+        with patch("memorystrata.console.read_snapshot",
+                   side_effect=lambda _data,version=None:(None,None,latest if version is None else prefix)):
+            self.assertIsNone(console.known_fields("agenda",prefix.version))
+        self.assertNotIn("agenda.masked",chr(10).join(shown))
+
+    def test_controlled_task_metadata_stops_before_old_display_or_creation(self):
+        from test_security_local_bound import WorkspaceLocalBinding
+        cfg = WorkspaceLocalBinding.config(None)
+        w = Workspace.create(self.root/"controlled-task",cfg,device_id="node-fixture")
+        shown = []
+        console = Console(w,"unit",ask=lambda _:"fragment",say=shown.append)
+        from memorystrata.wire import Invalid
+        with self.assertRaises(Invalid):
+            console.task()
+        self.assertFalse(shown)
+        self.assertEqual(w.broker.stores["private"].read().version,0)
+
     def test_manual_passage_can_propose_an_explicit_utc_second_but_not_guess_one(self):
         at = "2032-03-18T10:11:12Z"
         original = "Final theatre schedule takes effect at "+at+"."

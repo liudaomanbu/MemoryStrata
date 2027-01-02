@@ -330,6 +330,14 @@ class Journal:
                 and all(type(item) is dict and (item.get("op") in SECURITY_OPS
                     or (item.get("op") == "capture" and "admission" in item))
                         for item in events), "invalid controlled security batch")
+        # Native ordinary OwnerTurnReceipt is a distinct protected receipt,
+        # but its exact original is accepted in the SAME atomic publication.
+        for index, item in enumerate(events):
+            data = item.get("data", {})
+            if item["op"] == "security-owner-turn" and type(data) is dict and data.get("ingress") == "native-hook":
+                require(index > 0 and events[index-1].get("op") == "capture"
+                        and events[index-1].get("id") == data.get("source_receipt"),
+                        "native owner source not in the same controlled batch")
         return self._commit(events, expected=expected)
 
     def _commit(self, events, *, expected=None):

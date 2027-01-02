@@ -236,6 +236,35 @@ class LocalSecurityHistory(unittest.TestCase):
         self.assertEqual(h.view(accepted=4, governance=1)["z"]["status"], "isolated")
         self.assertEqual(h.view(accepted=4, governance=7), h.view(accepted=4, governance=7))
 
+    def test_native_ordinary_receipt_links_exact_source_and_never_authorizes(self):
+        from memorystrata.security import native_owner_turn_id
+        h = SecurityHistory()
+        meta = admission(1, "fictional-native-occurrence")
+        meta.update(principal_id="owner", roles={**meta["roles"],"observer":"owner"})
+        source = event("native-source","capture",{"text":"fictional original","harness":"codex"},
+                       admission=meta)
+        h.accept(source,1)
+        receipt = {**turn(authorized=False), "ingress":"native-hook",
+                   "source_receipt":"native-source","native_binding_id":meta["binding_id"],
+                   "native_occurrence_id":meta["occurrence_id"],"native_host":"codex",
+                   "text":source["data"]["text"],"text_sha256":sha(source["data"]["text"].encode()),
+                   "native_id":native_owner_turn_id("native-source",meta["binding_id"],meta["occurrence_id"])}
+        # Pure grammar/replay fixture, not a claim about a living person's
+        # submission, and never sent to Journal or the native verifier.
+        with self.assertRaises(Invalid):
+            h.accept(event("bad-native-text","security-owner-turn",
+                           {**receipt,"text":"fictional other","text_sha256":sha(b"fictional other")}),2)
+        with self.assertRaises(Invalid):
+            validate_owner_turn({**receipt,"action_scope":action()})
+        h.accept(event("native-receipt","security-owner-turn",receipt),2)
+        self.assertEqual(h.native_owner_sources,{"native-source":"native-receipt"})
+        self.assertEqual(h.admissions["native-source"]["admission"],meta)
+        self.assertFalse(owner_turn_matches(receipt,proposal=None,action_scope=action(),
+                         policy_epoch=meta["policy_epoch"],binding_epoch=meta["binding_epoch"],
+                         governance_frontier=meta["governance_frontier"],now=BASE))
+        with self.assertRaises(Invalid):
+            h.accept(event("duplicate-native","security-owner-turn",receipt),3)
+
     def test_replay_rejects_old_frontier_and_a_changed_governance_target(self):
         from memorystrata.journal import stable
         h = SecurityHistory()
@@ -568,6 +597,62 @@ class WorkspaceLocalBinding(unittest.TestCase):
         self.assertEqual(c._commit_native_capture(offer,current=current), {"status":"denied"})
         self.assertEqual(store.read().version,2)
         self.assertEqual(store.read().events[first["receipt"]],record)
+
+    @unittest.skipUnless(which("git"), "git is required")
+    def test_legacy_raw_prediction_and_scalar_permits_unavailable_in_controlled_mode(self):
+        from memorystrata.workspace import Workspace
+        root = Path(self.enterContext(TemporaryDirectory()))
+        w = Workspace.create(root/"fixture",self.config(),device_id="node-fixture")
+        g = w.broker
+        s = w.issue("local")
+        # These are new-mode refusal preconditions on fictional local
+        # material, with no outbound transport, owner action or approval
+        # created. No legacy approval/guard workflow is exercised.
+        with self.assertRaises(Invalid):
+            g._capture_fields(s,"unit","fictional","fictional original")
+        with self.assertRaises(Invalid):
+            g.approve(s,"unit","send","fictional-destination","private","fictional text",ttl=1)
+        self.assertEqual(g.release(s,"unit","send","fictional-destination","private","fictional text"),
+                         {"status":"denied"})
+        self.assertEqual(g.approvals,{})
+        self.assertEqual(w.broker.stores["private"].read().version,0)
+
+    @unittest.skipUnless(which("git"), "git is required")
+    def test_configured_owner_does_not_make_an_unverified_hook_owner_proof(self):
+        from memorystrata.client import Client
+        from memorystrata.harness_plugins import Binding, CaptureOffer
+        from memorystrata.workspace import Workspace, _local_route
+        from memorystrata.journal import stable
+        cfg = self.config()
+        binding = cfg["local_security"]["bindings"][0]
+        binding.update(host="codex",principal_id="owner",owner_turns=True)
+        root = Path(self.enterContext(TemporaryDirectory()))
+        w = Workspace.create(root/"fixture",cfg,device_id="node-fixture")
+        generation, session, turn_id = "b"*32, "fictional-owner-session", "sample-turn"
+        c = Client._from_native_binding(w,"unit",binding_id=binding["id"],host="codex",
+                   generation=generation,current=lambda:True,native_session=session)
+        self.addCleanup(c.close)
+        pair = Binding("codex","unit",binding["id"],session,True,True)
+        occurrence = "h-"+sha(stable(["native-capture","unit",binding["id"],"codex",session,turn_id]))[:52]
+        offer = CaptureOffer(occurrence,pair,int(generation,16),turn_id,"fictional original",object())
+        store = w.broker.stores["private"]
+        # A self-reporting fixture indicates NO verified human witness.
+        def self_report(_offer):
+            self.fail("a per-request self-reporter is not the bound independent native verifier")
+        for fake in (True,self_report,lambda _offer: {"role":"user"}):
+            self.assertEqual(c._commit_native_capture(offer,current=lambda:True,owner_evidence=fake),
+                             {"status":"denied"})
+        self.assertEqual(store.read().version,0)
+        observed = c._commit_native_capture(offer,current=lambda:True)
+        self.assertEqual(observed["status"],"received")
+        book = store.read()
+        self.assertEqual(book.events[observed["receipt"]]["admission"]["proof"],OBS)
+        self.assertEqual(book.security_history.turns,{})
+        # A later claimed source cannot upgrade the original on replay.
+        self.assertEqual(c._commit_native_capture(offer,current=lambda:True,owner_evidence=lambda _: True),
+                         {"status":"already_recorded","receipt":observed["receipt"]})
+        self.assertEqual(store.read().version,1)
+        self.assertEqual(store.read().security_history.turns,{})
 
     @unittest.skipUnless(which("git"), "git is required")
     def test_non_native_console_cannot_supply_governance_selection(self):

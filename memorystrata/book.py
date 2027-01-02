@@ -269,8 +269,11 @@ class Book:
             parent = self.raw.get(rid, {}).get("owner_source")
             if parent:
                 pending.append(parent)
-            if event["op"] == "security-owner-turn" and type(event["data"]["action_scope"]) is dict:
-                pending.append(event["data"]["action_scope"]["target"])
+            if event["op"] == "security-owner-turn":
+                if type(event["data"]["action_scope"]) is dict:
+                    pending.append(event["data"]["action_scope"]["target"])
+                elif event["data"].get("source_receipt"):
+                    pending.append(event["data"]["source_receipt"])
             elif event["op"] == "security-consume":
                 pending.append(event["data"]["receipt"])
             elif event["op"] == "security-governance":

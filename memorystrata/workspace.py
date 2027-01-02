@@ -476,6 +476,7 @@ class Workspace:
                         and binding.policy_epoch == self.security_epoch
                         and configured.get("host") == binding.native_host
                         and configured.get("owner_turns", False) == binding.owner_turns
+                        and (binding.owner_verifier is None or binding.owner_turns and callable(binding.owner_verifier))
                         and (binding.native_host is None or (callable(binding.registration_current)
                              and binding.registration_current() is True))
                         and binding.binding_epoch == self._security_binding_epoch(scope, device, configured["id"],
@@ -487,7 +488,7 @@ class Workspace:
         return next(reversed(book.security_history.governance), self.security_epoch)
 
     def _issue_local_bound(self, profile, scope, *, binding_id=None, host=None,
-                           generation=None, current=None, native_session=None):
+                           generation=None, current=None, native_session=None, owner_verifier=None):
         """Trusted selection of the exact declared local or live native binding.
 
         Generic Client/CLI profile selection never calls this method. Native
@@ -503,14 +504,16 @@ class Workspace:
                         and callable(current) and current() is True and _opaque(native_session),
                         "native registration unavailable")
             else:
-                require(host is generation is current is native_session is None,
+                require(host is generation is current is native_session is owner_verifier is None,
                         "incomplete native registration")
             configured = next((x for x in self._security_bindings
                                if (x["profile"], x["scope"]) == (profile, scope)
                                and (x["id"] == binding_id and x.get("host") == host if native
                                     else x.get("host") is None)), None)
             device = self._security_device()
-            require(configured is not None and configured["device_id"] == device,
+            require(configured is not None and configured["device_id"] == device
+                    and (owner_verifier is None or native and configured.get("owner_turns", False)
+                         and configured["principal_id"] == "owner" and callable(owner_verifier)),
                     "local binding unavailable")
             p = profile_for(self.config, profile)
             bound = replace(p, scopes=(scope,), device_id=device,
@@ -525,6 +528,7 @@ class Workspace:
                 tier_id=configured["tier_id"], route=_local_route(configured["id"]),
                 native_host=host, native_generation=generation, native_session=native_session,
                 owner_turns=configured.get("owner_turns", False), registration_current=current,
+                owner_verifier=owner_verifier,
             )
             require(self.broker._current(stamp) and self._security_binding_live(binding, scope),
                     "controlled local generation changed")

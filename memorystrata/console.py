@@ -13,11 +13,12 @@ import unicodedata
 from . import git_bridge, redact
 from .book import name, text
 from .ledger import effective_time
+from .journal import read_snapshot
 from .client import Client
 from .operator import operate
 from .wire import DEFAULT_EDITION, Invalid, require
-from .security import screen, validate_action_scope
-from .workspace import Workspace, locked
+from .security import PHYSICAL_MINIMUM, route_allowed, screen, validate_action_scope
+from .workspace import Workspace, _local_route, locked
 
 
 def show(value):
@@ -217,21 +218,49 @@ class Console:
 
     def known_fields(self, prefix, version):
         require(name(prefix) and len(prefix) >= 3, "请至少输入 3 位有效的字段前缀")
-        require(self.w.active(), "此工作区的授权已变更，请重新打开")
-        b = self.w.broker.stores["private"].read(version=version)
-        keys = sorted({key[1] for key, uid in b.reviews.items()
-                       if key[0] == self.scope and key[1].startswith(prefix)
-                       and b.events[uid]["data"]["choose"] is not None})
-        require(self.w.active(), "此工作区的授权已变更，请重新打开")
-        if not keys:
-            self.say("没有匹配的已审字段。可以换个前缀或直接输入字段名。")
-            return None
-        self.say("这些只是本作用域曾人工采信的字段，不代表本原件与它们相关。")
-        for i, key in enumerate(keys[:12], 1):
-            self.say(f"{i}. {key}")
-        if len(keys) > 12:
-            self.say("只列前 12 个匹配，可以换更具体的前缀。")
-        return self.choose(keys[:12], "明确选用已有字段的编号，留空返回手输：")
+        path = self.w.broker.stores["private"].path
+        with locked(self.w.lockfile):
+            require(self.w.scope_active(self.scope), "此工作区的授权已变更，请重新打开")
+            oid, snapshot = git_bridge.pinned_snapshot(path)
+            full = read_snapshot(snapshot)[2]
+            cut = read_snapshot(snapshot, version=version)[2]
+            if self.w.security_enabled:
+                self._require_native_console()
+                index = full.security_history.view(accepted=full.version, governance=full.version)
+
+            def visible(key):
+                roots = cut.owner_anchor_sources(self.scope, key)
+                if not cut.owner_sources_visible(roots, current=full, governance=cut.version):
+                    return False
+                if not self.w.security_enabled:
+                    return True
+                return route_allowed(self.w.security_policy, _local_route("",console=True),
+                                     own_tier="private", payload=key, sources=index,
+                                     source_closure={"C":sorted(roots),"K_c":[],"K_i":[]},
+                                     live=True,evidence_ok=True,authority_ok=True,sink="sink-0",
+                                     protection_by_partition={"private":PHYSICAL_MINIMUM["private"]},
+                                     assigning=False)
+
+            keys = sorted({key[1] for key, uid in cut.reviews.items()
+                           if key[0] == self.scope and key[1].startswith(prefix)
+                           and cut.events[uid]["data"]["choose"] is not None and visible(key[1])})
+            require(self.w.scope_active(self.scope) and git_bridge.still_published(path, oid),
+                    "此工作区的授权已变更，请重新打开")
+            if not keys:
+                self.say("没有匹配的已审字段。可以换个前缀或直接输入字段名。")
+                return None
+            self.say("这些只是本作用域曾人工采信的字段，不代表本原件与它们相关。")
+            for i, key in enumerate(keys[:12], 1):
+                self.say(f"{i}. {key}")
+            if len(keys) > 12:
+                self.say("只列前 12 个匹配，可以换更具体的前缀。")
+        selected = self.choose(keys[:12], "明确选用已有字段的编号，留空返回手输：")
+        # Do not hold the writer lock while a person considers a choice.
+        if selected is not None:
+            with locked(self.w.lockfile):
+                require(self.w.scope_active(self.scope) and git_bridge.still_published(path, oid),
+                        "此工作区的授权已变更，请重新打开")
+        return selected
 
     def choose(self, items, prompt="输入编号，留空返回："):
         value = self.ask(prompt).strip()
@@ -641,16 +670,29 @@ class Console:
         version = self.version()
         tid = self.ask("任务键：").strip()
         require(name(tid), "任务键无效")
-        book = self.w.broker.stores["private"].read(version=version)
-        task = book.tasks.get((self.scope, tid))
+        path = self.w.broker.stores["private"].path
         extra = {}
-        if task:
-            state = self.owner("task", task=tid, day=date.today().isoformat())
-            self.say("目标："+show(task["goal"])+"；当前："+state["effective_phase"])
-            self.say("仍缺："+show(state["missing"]))
-            if task["phase"] in ("completed", "dropped"):
-                extra["reopen"] = True
-        else:
+        with locked(self.w.lockfile):
+            # Existing task metadata has no independently classified tier
+            # or complete source route in the new security mode.
+            require(self.w.scope_active(self.scope) and not self.w.security_enabled,
+                    "任务的受控来源尚不可用")
+            oid, snapshot = git_bridge.pinned_snapshot(path)
+            book = read_snapshot(snapshot)[2]
+            require(book.version == version, "任务状态已变更，请重新打开")
+            task = book.tasks.get((self.scope, tid))
+            if task:
+                require(all(book.owner_sources_visible(book.owner_anchor_sources(self.scope, key))
+                            for key in task["requirements"]), "任务来源尚不可用")
+                from .tasks import status
+                state = status(book, self.scope, tid, date.today().isoformat())
+                require(self.w.scope_active(self.scope) and git_bridge.still_published(path, oid),
+                        "任务状态已变更，请重新打开")
+                self.say("目标："+show(task["goal"])+"；当前："+state["effective_phase"])
+                self.say("仍缺："+show(state["missing"]))
+                if task["phase"] in ("completed", "dropped"):
+                    extra["reopen"] = True
+        if not task:
             goal = self.ask("新任务的完整目标：")
             require(text(goal), "目标不能为空")
             extra = {"goal": goal, "requirements": {}}

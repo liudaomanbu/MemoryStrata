@@ -85,6 +85,25 @@ class LocalBinding:
     native_session: str | None = field(default=None, repr=False)
     owner_turns: bool = False
     registration_current: object = field(default=None, compare=False, repr=False)
+    owner_verifier: object = field(default=None, compare=False, repr=False)
+
+
+@dataclass(frozen=True)
+class _VerifiedNativeOwnerInput:
+    """Return contract for an independent, trusted native-human verifier.
+
+    The record alone is not a proof factory. No model, wire argument, role,
+    or hash can invoke this verifier. A dispatcher without a genuine native
+    human input witness must not supply the verifier at all.
+    """
+    offer: object = field(repr=False, compare=False)
+    binding_epoch: str
+    device_id: str
+    native_host: str
+    native_generation: str
+    native_session: str = field(repr=False)
+    occurrence_id: str
+    original_sha256: str
 
 
 @dataclass
@@ -735,9 +754,9 @@ class Broker:
 
     def _native_capture_details(self, session, scope, offer, *, current, context=None):
         """Valid only under the original workspace -> Broker locks."""
-        from .harness_plugins import CaptureOffer, _opaque
+        from .harness_plugins import Binding, CaptureOffer, _opaque
         binding = self._security_local_scope(session, scope)
-        require(type(offer) is CaptureOffer and binding.native_host is not None
+        require(type(offer) is CaptureOffer and type(offer.binding) is Binding and binding.native_host is not None
                 and offer.binding.target == binding.native_host
                 and offer.binding.binding_id == binding.binding_id
                 and offer.binding.scope == scope
@@ -791,10 +810,11 @@ class Broker:
         """The sole typed native FIFO write input; never a Client wire action."""
         try:
             require(self._security_locker is not None, "native capture unavailable")
-            # Phase A interface accepts no unproved human evidence. The
-            # independent native-human evidence contract is not a Boolean
-            # or a self-reported label; only the actual verifier may supply it.
-            require(owner_evidence is None, "native owner evidence not integrated")
+            # An independent verifier is an in-process capability of the
+            # trusted dispatcher, never a typed wire assertion. Hosts with
+            # no actual native-human witness leave this absent.
+            require(owner_evidence is None or callable(owner_evidence),
+                    "native owner evidence requires an independent verifier")
             with self._security_locker(scope), self.lock:
                 binding, book, stamp, uid, data, existing = self._native_capture_details(
                     session, scope, offer, current=current, context=context)
@@ -818,11 +838,47 @@ class Broker:
                              "tier_id":binding.tier_id, "after":[previous] if previous else [],
                              "C":seen, "K_c":seen, "K_i":seen, "W_lock":None}
                 validate_admission(admission)
+                at = utc()
+                batch = [{"id":uid,"op":"capture","scope":scope,"at":at,"data":data,
+                          "admission":admission}]
+                if owner_evidence is not None:
+                    # The callback supplies actual independently verified
+                    # human evidence for the very same already validated
+                    # offer. It is lock-free/side-effect-free here; a mere
+                    # Boolean, hash, EventProof with "user" role, or another
+                    # session's evidence can never stand in for it.
+                    require(binding.owner_turns and binding.principal_id == "owner"
+                            and callable(binding.owner_verifier)
+                            and owner_evidence is binding.owner_verifier,
+                            "owner native verifier not independently bound")
+                    try:
+                        proof = owner_evidence(offer)
+                    except Exception:
+                        raise Invalid("native human verifier unavailable") from None
+                    require(type(proof) is _VerifiedNativeOwnerInput and proof.offer is offer
+                            and proof.binding_epoch == binding.binding_epoch
+                            and proof.device_id == binding.device_id and proof.native_host == binding.native_host
+                            and proof.native_generation == binding.native_generation
+                            and proof.native_session == binding.native_session
+                            and proof.occurrence_id == offer.capture_id
+                            and proof.original_sha256 == sha(offer.original.encode()),
+                            "unverified native human input")
+                    from .security import validate_owner_turn, native_owner_turn_id
+                    native_id = native_owner_turn_id(uid, binding.binding_id, offer.capture_id)
+                    turn = {"ingress":"native-hook","principal_id":"owner","device_id":binding.device_id,
+                            "binding_epoch":binding.binding_epoch,"policy_epoch":binding.policy_epoch,
+                            "governance_frontier":binding.governance_frontier,
+                            "native_id":native_id,"text":offer.original,"text_sha256":proof.original_sha256,
+                            "proposal":None,"action_scope":"none","source_receipt":uid,
+                            "native_binding_id":binding.binding_id,"native_host":binding.native_host,
+                            "native_occurrence_id":offer.capture_id}
+                    validate_owner_turn(turn)
+                    receipt = "turn-"+sha(stable([binding.vault, native_id]))[:52]
+                    require(receipt not in book.events, "native owner receipt identity changed")
+                    batch.append({"id":receipt,"op":"security-owner-turn","scope":scope,"at":at,"data":turn})
                 require(self._current(stamp) and self._security_local_scope(session, scope) == binding
                         and current() is True, "native capture changed before write")
-                self.stores["private"]._commit_security(
-                    [{"id":uid,"op":"capture","scope":scope,"at":utc(),"data":data,
-                      "admission":admission}], expected=book.version)
+                self.stores["private"]._commit_security(batch, expected=book.version)
                 session._security_seen.add(uid)
                 session.taint = highest(session.taint, "private")
                 return {"status":"received","receipt":uid}
