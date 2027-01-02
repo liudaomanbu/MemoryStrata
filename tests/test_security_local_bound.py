@@ -817,6 +817,129 @@ class WorkspaceLocalBinding(unittest.TestCase):
         self.assertEqual(read(clear,prior)["admission"]["acceptance_position"],1)
         self.assertEqual(read(clear,second)["admission"]["acceptance_position"],2)
 
+    @unittest.skipUnless(which("git"), "ordinary local read fixture required")
+    def test_owner_receipt_governance_frontier_checks_cross_scope_and_transitive_history(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from memorystrata import git_bridge
+        from memorystrata.book import Book
+        from memorystrata.journal import reconstruct, stable
+        from memorystrata.operator import operate
+        from memorystrata.project_cli import run
+        from memorystrata.workspace import Workspace, _local_route
+
+        cfg = self.config()
+        cfg["scopes"]["other"] = "private"
+        root = Path(self.enterContext(TemporaryDirectory()))
+        w = Workspace.create(root/"read-fixture",cfg,device_id="node-fixture")
+        actual_route = _local_route("",console=True)
+        denied = {"status":"unavailable"}
+
+        def original(rows, ident, scope="unit", frontier="policy-1"):
+            row = event(ident,"security-observe",{"payload":"fictional "+ident},
+                        scope=scope,admission=admission(len(rows)+1,ident,frontier=frontier))
+            rows.append(row)
+            return row
+
+        def ordinary(ident, frontier="policy-1"):
+            return event(ident,"security-owner-turn",turn(authorized=False,ident=ident,
+                                                        frontier=frontier))
+
+        def governance(uid, target, previous=None, *, kind="tombstone"):
+            # Pure event grammar/replay fixture only. No Workspace native
+            # human-confirmation or governance method is invoked.
+            reason = "fictional reason "+uid
+            action_scope = action(route_value=actual_route,head=sha(stable(target)),
+                                  target=target["id"],kind=kind,effect=reason)
+            selected = turn(ident=uid+"-native",frontier=previous or "policy-1",
+                            scope_action=action_scope)
+            receipt, operation = uid+"-turn", uid+"-operation"
+            scope = target["scope"]
+            return [event(receipt,"security-owner-turn",selected,scope=scope),
+                    event(uid+"-consume","security-consume",consume(receipt,selected,operation),scope=scope),
+                    event(uid,"security-governance",{"target":target["id"],"action":kind,
+                        "reason":reason,"previous":previous,"receipt":receipt,"operation_id":operation},scope=scope)]
+
+        observed = []
+        original_visibility = Book.owner_console_visible
+        def observe(book, policy, route, scope, roots, **kw):
+            observed.append(set(roots))
+            return original_visibility(book,policy,route,scope,roots,**kw)
+
+        def read(rows, rid):
+            # Reconstruct authentic, validated ledger bytes entirely in
+            # memory. Substitute only the already pinned read result; no
+            # governance commit, physical target or action is performed.
+            snapshot, _, replayed = reconstruct("private",rows)
+            snapshot_before = stable(snapshot)
+            request = {"action":"receipt","id":rid}
+            path = root/"receipt-read.json"
+            path.write_bytes(stable(request))
+            with patch.object(git_bridge,"pinned_snapshot",return_value=(HEAD,snapshot)),                  patch.object(git_bridge,"still_published",return_value=True),                  patch.object(Book,"owner_console_visible",observe):
+                direct = operate(w,"unit",request)
+                cli = run(SimpleNamespace(verb="admin",home=w.root,scope="unit",input=path))
+            self.assertEqual(direct,cli)
+            self.assertEqual(stable(snapshot),snapshot_before)
+            return direct, replayed
+
+        rows = [ordinary("initial")]
+        self.assertEqual(read(rows,"initial")[0]["data"]["governance_frontier"],"policy-1")
+        foreign = original(rows,"foreign-source","other")
+        rows.extend(governance("foreign-g",foreign))
+        rows.append(ordinary("after-foreign",frontier="foreign-g"))
+        target = original(rows,"local-source",frontier="foreign-g")
+        local = governance("local-g",target,"foreign-g")
+        rows.extend(local[:2])
+        for rid in ("after-foreign","local-g-consume"):
+            result, replayed = read(rows,rid)
+            # The old generic predicate is intentionally unchanged;
+            # these receipt-only fields require the additional read gate.
+            self.assertTrue(replayed.owner_console_visible(w.security_policy,actual_route,"unit",{rid}))
+            self.assertEqual(result,denied)
+            self.assertIn("foreign-g",observed[-1])
+        rows.append(local[2])
+        rows.append(ordinary("after-local",frontier="local-g"))
+        self.assertEqual(read(rows,"local-g")[0],denied)
+        self.assertTrue({"local-g","foreign-g"} <= observed[-1])
+        result, replayed = read(rows,"after-local")
+        self.assertTrue(replayed.owner_console_visible(w.security_policy,actual_route,"unit",{"after-local"}))
+        self.assertEqual(result,denied)
+        self.assertTrue({"local-g","foreign-g"} <= observed[-1])
+        self.assertEqual(read(rows,"missing")[0],denied)
+
+        same = [ordinary("initial")]
+        source = original(same,"same-source")
+        same.extend(governance("same-g",source))
+        same.append(ordinary("after-same",frontier="same-g"))
+        result, replayed = read(same,"after-same")
+        # Same-scope original remains unchanged; the current tombstone
+        # deliberately closes the display of its referencing frontier.
+        self.assertEqual(replayed.events["same-source"],source)
+        self.assertTrue(replayed.owner_console_visible(w.security_policy,actual_route,"unit",{"after-same"}))
+        self.assertEqual(result,denied)
+        self.assertIn("same-g",observed[-1])
+        self.assertEqual(read(same,"initial")[0]["data"]["governance_frontier"],"policy-1")
+        self.assertEqual(w.broker.stores["private"].read().version,0)
+
+    def test_owner_receipt_governance_reference_requires_shape_and_existing_event(self):
+        from types import SimpleNamespace
+        from memorystrata.operator import _receipt_governance_roots
+        for op in ("security-owner-turn","security-consume"):
+            for fields in ({"policy_epoch":"policy-1"},
+                           {"governance_frontier":"policy-1"},
+                           {"governance_frontier":False,"policy_epoch":"policy-1"},
+                           {"governance_frontier":"missing","policy_epoch":"policy-1"}):
+                # Pure invalid input shape; no journal/owner operation.
+                b = SimpleNamespace(events={"fixture":{"op":op,"data":fields}})
+                with self.subTest(op=op,fields=fields), self.assertRaises(Invalid):
+                    _receipt_governance_roots(b,{"fixture"})
+        for previous in (False, "missing", "not-governance"):
+            b = SimpleNamespace(events={
+                "fixture":{"op":"security-governance","data":{"previous":previous}},
+                "not-governance":{"op":"security-observe","data":{}}})
+            with self.subTest(previous=previous), self.assertRaises(Invalid):
+                _receipt_governance_roots(b,{"fixture"})
+
     def test_owner_console_route_uses_each_current_control_and_content_source(self):
         from memorystrata.book import Book
         from memorystrata.workspace import _local_route

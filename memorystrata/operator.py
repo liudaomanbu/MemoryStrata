@@ -37,6 +37,40 @@ def _owner_version_visible(w, book, level, scope, *, current=None):
             _owner_visible(w, full, level, scope, set(full.events)))
 
 
+def _receipt_governance_roots(book, roots):
+    """Include governance identities exposed by an original receipt.
+
+    Only receipt display uses these chronology references as additional
+    route dependencies. Other Book projections keep their existing
+    historical semantics.
+    """
+    pending, seen = list(roots), set()
+    while pending:
+        rid = pending.pop()
+        if rid in seen:
+            continue
+        seen.add(rid)
+        row = book.events.get(rid)
+        require(row is not None, "unavailable receipt reference")
+        op, data = row["op"], row["data"]
+        if op in ("security-owner-turn", "security-consume"):
+            frontier, epoch = data.get("governance_frontier"), data.get("policy_epoch")
+            require(type(frontier) is str and bool(frontier)
+                    and type(epoch) is str and bool(epoch), "invalid governance frontier")
+            ref = frontier if frontier != epoch else None
+        elif op == "security-governance":
+            ref = data["previous"]
+        else:
+            continue
+        if ref is not None:
+            require(type(ref) is str and bool(ref)
+                    and book.events.get(ref, {}).get("op") == "security-governance",
+                    "unavailable governance reference")
+            roots.add(ref)
+            pending.append(ref)
+    return roots
+
+
 def _draft(w, book, level, scope, anchor, when):
     key = scope, anchor, when
     require(key in book.by_key, "no such review slot")
@@ -547,10 +581,7 @@ def _operate(w: Workspace, scope, request):
                 require(len(prefix) == position and prefix[-1] == uid,
                         "invalid acceptance prefix")
                 roots.update(prefix)
-            if b.events[uid]["op"] == "security-governance":
-                previous = b.events[uid]["data"]["previous"]
-                if previous is not None:
-                    roots.add(previous)
+            _receipt_governance_roots(b, roots)
         if uid not in b.raw and b.events[uid]["op"] not in (
                 "security-observe", "security-owner-turn", "security-governance", "security-consume"):
             # A non-source event can contain embedded claim/decision material.
